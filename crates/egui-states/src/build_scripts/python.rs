@@ -995,8 +995,8 @@ class StatesServer(_StateServerBase[{root_name}]):
             signals_workers (int, optional): Number of callback worker threads.
                 Defaults to 3.
             error_handler (Callable[[Exception], None] | None, optional):
-                Handler for callback and signal-worker exceptions. Defaults to
-                the traceback-printing handler.
+                Handler for callback and signal-worker exceptions. Without
+                one they are logged as errors to the ``egui_states`` logger.
             version (int | None, optional): Application version required from
                 the client.
             heartbeat_timeout (float | None, optional): Seconds either side

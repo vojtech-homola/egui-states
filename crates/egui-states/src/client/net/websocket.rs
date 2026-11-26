@@ -9,6 +9,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, protocol::WebSocketConfig};
 
+use crate::LOG_TARGET;
 use crate::client::messages::{ReadError, ServerFrames, ServerReader};
 use crate::client::net::Target;
 use crate::protocol::{FastVec, WEBSOCKET_MAX_SIZE};
@@ -167,21 +168,17 @@ impl ServerFrames for WsFrames {
             Some(Ok(Message::Close(frame))) => Err(ReadError::Closed(
                 frame.map(|frame| (frame.code.into(), frame.reason.to_string())),
             )),
-            Some(Ok(_message)) => {
-                #[cfg(debug_assertions)]
-                println!("Unexpected message from server: {:?}", _message);
+            // The client reports the end of the connection; these are the
+            // details its description leaves out.
+            Some(Ok(message)) => {
+                log::debug!(target: LOG_TARGET, "unexpected message from server: {message:?}");
                 Err(ReadError::Failed("Unexpected message from server"))
             }
-            Some(Err(_e)) => {
-                #[cfg(debug_assertions)]
-                println!("Reading message from server failed: {:?}", _e);
+            Some(Err(error)) => {
+                log::debug!(target: LOG_TARGET, "reading message from server failed: {error}");
                 Err(ReadError::Failed("Reading message from server failed"))
             }
-            None => {
-                #[cfg(debug_assertions)]
-                println!("Connection closed by server");
-                Err(ReadError::Closed(None))
-            }
+            None => Err(ReadError::Closed(None)),
         }
     }
 }
@@ -200,8 +197,7 @@ impl WsClientSend {
     pub(crate) async fn send(&mut self, data: FastVec<64>) -> Result<(), String> {
         let message = Message::Binary(data.into_bytes());
         self.sink.send(message).await.map_err(|e| {
-            #[cfg(debug_assertions)]
-            println!("Sending message to socket failed: {:?}", e);
+            log::debug!(target: LOG_TARGET, "sending message to server failed: {e}");
             e.to_string()
         })
     }

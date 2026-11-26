@@ -7,6 +7,7 @@ use futures_util::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
 use pharos::{Events, Observable, ObserveConfig};
 use ws_stream_wasm::{WsEvent, WsMessage, WsMeta, WsStream};
 
+use crate::LOG_TARGET;
 use crate::client::messages::{ReadError, ServerFrames, ServerReader};
 use crate::client::net::{Target, timer};
 use crate::protocol::FastVec;
@@ -69,16 +70,13 @@ impl ServerFrames for WsFrames {
     async fn next_frame(&mut self) -> Result<Bytes, ReadError> {
         match self.stream.next().await {
             Some(WsMessage::Binary(data)) => Ok(Bytes::from_owner(data)),
-            Some(_message) => {
-                #[cfg(debug_assertions)]
-                log::error!("Unexpected message from server: {:?}", _message);
+            // The client reports the end of the connection; this is the
+            // detail its description leaves out.
+            Some(message) => {
+                log::debug!(target: LOG_TARGET, "unexpected message from server: {message:?}");
                 Err(ReadError::Failed("Unexpected message from server"))
             }
-            None => {
-                #[cfg(debug_assertions)]
-                log::info!("Connection closed by server");
-                Err(ReadError::Closed(self.close_frame().await))
-            }
+            None => Err(ReadError::Closed(self.close_frame().await)),
         }
     }
 }
@@ -97,8 +95,7 @@ impl WsClientSend {
     pub(crate) async fn send(&mut self, data: FastVec<64>) -> Result<(), String> {
         let message = WsMessage::Binary(data.into_vec());
         self.sink.send(message).await.map_err(|e| {
-            #[cfg(debug_assertions)]
-            log::error!("Sending message to socket failed: {:?}", e);
+            log::debug!(target: LOG_TARGET, "sending message to server failed: {e}");
             e.to_string()
         })
     }

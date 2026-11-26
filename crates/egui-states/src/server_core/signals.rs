@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::collections::{VecDeque, hash_map::Entry};
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -7,9 +8,10 @@ use std::time::Instant;
 use bytes::Bytes;
 use parking_lot::Mutex;
 
+use crate::LOG_TARGET;
 use crate::event::{Event, WaitOutcome};
 use crate::hashing::{MAX_RESERVED_ID, NoHashMap, NoHashSet};
-use crate::protocol::{FastVec, serialize, serialize_to_data};
+use crate::protocol::{FastVec, deserialize_value, serialize, serialize_to_data};
 
 pub(crate) const LOGGING_ID: u64 = 0;
 pub(crate) const ON_CONNECT_ID: u64 = 1;
@@ -269,6 +271,9 @@ pub(crate) struct SignalsManager {
     event: Event,
     values: Arc<Mutex<ChangedInner>>,
     closed: Arc<AtomicBool>,
+    /// Whether a consumer is registered for [`LOGGING_ID`], kept beside the
+    /// registrations so that logging can ask without their lock.
+    log_consumer: Arc<AtomicBool>,
 }
 
 impl SignalsManager {
@@ -288,6 +293,7 @@ impl SignalsManager {
             event: Event::new(),
             values: Arc::new(Mutex::new(values)),
             closed: Arc::new(AtomicBool::new(false)),
+            log_consumer: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -327,12 +333,16 @@ impl SignalsManager {
     /// Logs one of the server's diagnostics with the `log` crate, target
     /// `egui_states`, and passes it to a registered consumer: the Python
     /// server forwards it to Python's `logging`.
-    fn log(&self, level: log::Level, message: impl ToString) {
-        let text = message.to_string();
-        log::log!(target: "egui_states", level, "{text}");
-        if !self.is_registered(LOGGING_ID) {
+    ///
+    /// The message is formatted only for someone who takes it: without a
+    /// consumer and an enabled logger, a call costs two atomic loads.
+    fn log(&self, level: log::Level, message: &dyn fmt::Display) {
+        if !self.log_consumer.load(Ordering::Relaxed) {
+            log::log!(target: LOG_TARGET, level, "{message}");
             return;
         }
+        let text = message.to_string();
+        log::log!(target: LOG_TARGET, level, "{text}");
         // The level ids the Python server maps to its own levels.
         let id: u8 = match level {
             log::Level::Trace | log::Level::Debug => 0,
@@ -347,25 +357,29 @@ impl SignalsManager {
         }
     }
 
-    #[allow(dead_code)]
+    /// A routine detail of a connection, for tracing a problem.
     #[inline]
-    pub(crate) fn debug(&self, message: impl ToString) {
-        self.log(log::Level::Debug, message);
+    pub(crate) fn debug(&self, message: impl fmt::Display) {
+        self.log(log::Level::Debug, &message);
     }
 
+    /// A connection's life cycle: a client came, left or was turned away by
+    /// the application.
     #[inline]
-    pub(crate) fn info(&self, message: impl ToString) {
-        self.log(log::Level::Info, message);
+    pub(crate) fn info(&self, message: impl fmt::Display) {
+        self.log(log::Level::Info, &message);
     }
 
+    /// A client misbehaved, was refused or was lost; the server goes on.
     #[inline]
-    pub(crate) fn warning(&self, message: impl ToString) {
-        self.log(log::Level::Warn, message);
+    pub(crate) fn warning(&self, message: impl fmt::Display) {
+        self.log(log::Level::Warn, &message);
     }
 
+    /// The server or the application failed at something it should manage.
     #[inline]
-    pub(crate) fn error(&self, message: impl ToString) {
-        self.log(log::Level::Error, message);
+    pub(crate) fn error(&self, message: impl fmt::Display) {
+        self.log(log::Level::Error, &message);
     }
 
     #[inline]
@@ -380,9 +394,18 @@ impl SignalsManager {
         self.set(ON_DISCONNECT_ID, Bytes::new());
     }
 
-    #[inline]
+    /// Passes a diagnostic message of the client to the application's
+    /// callback. Without one it is logged as a warning: the message is how a
+    /// client reports its errors, and they must not get lost.
     pub(crate) fn client_message(&self, message: Bytes) {
-        self.set(CLIENT_MESSAGE_ID, message);
+        if self.is_registered(CLIENT_MESSAGE_ID) {
+            self.set(CLIENT_MESSAGE_ID, message);
+            return;
+        }
+        match deserialize_value::<String>(&message) {
+            Ok((text, _)) => self.warning(format_args!("the client reported: {text}")),
+            Err(()) => self.warning("the client sent a message that cannot be read"),
+        }
     }
 
     /// Claims the next registered change, waiting until `deadline` (`None`
@@ -455,13 +478,17 @@ impl SignalsManager {
     /// they never pay to decode it. Callers with several consumers per id must pass
     /// the aggregate -- `true` if any of them wants the previous value.
     pub(crate) fn set_register(&self, id: u64, register: bool, with_previous: bool) {
+        let mut w = self.values.lock();
         if register {
-            self.values.lock().registered.insert(id, with_previous);
+            w.registered.insert(id, with_previous);
         } else {
-            let mut w = self.values.lock();
             w.registered.remove(&id);
             w.drop_pending(id);
             w.indexes.retain(|queued_id| *queued_id != id);
+        }
+        if id == LOGGING_ID {
+            // Stored under the lock, so it follows the registration.
+            self.log_consumer.store(register, Ordering::Relaxed);
         }
     }
 
@@ -749,6 +776,68 @@ mod tests {
             last = Some(id);
         }
         assert_eq!(claimed, [LOGGING_ID, ON_DISCONNECT_ID]);
+    }
+
+    /// Logging must cost nothing when nobody listens: a message is formatted
+    /// only for a consumer, or for a logger the application installed.
+    #[test]
+    fn a_message_nobody_takes_is_not_formatted() {
+        // No other test may install a logger in this process.
+        if crate::test_support::isolated() {
+            return;
+        }
+        struct Message<'a>(&'a AtomicBool);
+        impl fmt::Display for Message<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.store(true, Ordering::Relaxed);
+                f.write_str("message")
+            }
+        }
+        let manager = SignalsManager::new();
+        let formatted = AtomicBool::new(false);
+
+        manager.error(Message(&formatted));
+        assert!(!formatted.load(Ordering::Relaxed));
+        assert!(manager.try_claim(None).is_none());
+
+        manager.set_register(LOGGING_ID, true, false);
+        manager.error(Message(&formatted));
+        assert!(formatted.swap(false, Ordering::Relaxed));
+        let (id, value, _) = next(&manager, None);
+        // The level id of an error, then the text with its length.
+        assert_eq!((id, &value[..]), (LOGGING_ID, &b"\x03\x07message"[..]));
+
+        manager.set_register(LOGGING_ID, false, false);
+        manager.error(Message(&formatted));
+        assert!(!formatted.load(Ordering::Relaxed));
+    }
+
+    /// A client reports its errors with a message. The application's callback
+    /// takes it; without one it is logged, so it is never dropped unseen.
+    #[test]
+    fn a_client_message_without_a_callback_is_logged() {
+        let manager = SignalsManager::new();
+        manager.set_register(LOGGING_ID, true, false);
+        let report = serialize::<String, 32>(&"too large".to_string())
+            .unwrap()
+            .into_bytes();
+
+        manager.client_message(report.clone());
+        let (id, logged, _) = next(&manager, None);
+        assert_eq!(id, LOGGING_ID);
+        let (level, used) = deserialize_value::<u8>(&logged).unwrap();
+        let (text, _) = deserialize_value::<String>(&logged[used..]).unwrap();
+        // 2 is the level id of a warning.
+        assert_eq!(
+            (level, text.as_str()),
+            (2, "the client reported: too large")
+        );
+
+        manager.set_register(CLIENT_MESSAGE_ID, true, false);
+        manager.client_message(report.clone());
+        let (id, delivered, _) = next(&manager, Some(LOGGING_ID));
+        assert_eq!((id, delivered), (CLIENT_MESSAGE_ID, report));
+        assert!(manager.try_claim(Some(CLIENT_MESSAGE_ID)).is_none());
     }
 
     /// Queue mode survives a disconnect: changes after the reconnect are all

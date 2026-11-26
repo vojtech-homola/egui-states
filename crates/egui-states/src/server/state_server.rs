@@ -1,5 +1,6 @@
 //! Native server lifecycle and callback-worker management.
 
+use std::any::Any;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -37,7 +38,6 @@ use crate::{ObjectType, Typed};
 use super::ConnectRequest;
 use super::callbacks::{CallbackHandle, CallbackRegistry};
 use super::data::DataElement;
-use super::options::ErrorHandler;
 use super::{Result, ServerError, ServerOptions};
 
 #[derive(Clone)]
@@ -66,14 +66,6 @@ pub(super) struct ServerInner {
     worker_exit: Mutex<Option<mpsc::Receiver<()>>>,
     worker_count: usize,
     shutdown_timeout: Duration,
-    error_handler: RwLock<ErrorHandler>,
-}
-
-impl ServerInner {
-    fn handle_error(&self, error: ServerError) {
-        let handler = self.error_handler.read().clone();
-        let _ = catch_unwind(AssertUnwindSafe(|| handler(error)));
-    }
 }
 
 impl Drop for ServerInner {
@@ -161,12 +153,6 @@ impl StateServer {
         let server = CoreServer::new(config);
         let signals = server.get_signals_manager();
 
-        let error_handler = options.error_handler.unwrap_or_else(|| {
-            Arc::new(|error: ServerError| {
-                eprintln!("egui-states server callback error: {error}");
-            })
-        });
-
         Ok(Self {
             inner: Arc::new(ServerInner {
                 server: RwLock::new(server),
@@ -176,7 +162,6 @@ impl StateServer {
                 worker_exit: Mutex::new(None),
                 worker_count: options.signal_workers.max(1),
                 shutdown_timeout: options.shutdown_timeout,
-                error_handler: RwLock::new(error_handler),
             }),
         })
     }
@@ -334,11 +319,6 @@ impl StateServer {
             .map_err(|_| ServerError::new("failed to send update"))
     }
 
-    /// Replaces the handler for callback decoding failures and callback panics.
-    pub fn set_error_handler(&self, handler: impl Fn(ServerError) + Send + Sync + 'static) {
-        *self.inner.error_handler.write() = Arc::new(handler);
-    }
-
     /// Registers a callback receiving the remote address after a client connects.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
@@ -410,6 +390,9 @@ impl StateServer {
     }
 
     /// Registers a callback for diagnostic text messages sent by the client.
+    ///
+    /// A client reports its own errors this way, such as a value it could not
+    /// send. Without a callback, the server logs each message as a warning.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     pub fn on_client_message(
@@ -513,9 +496,10 @@ impl StateServer {
                 });
             match worker {
                 Ok(worker) => workers.push(worker),
-                Err(error) => self.inner.handle_error(ServerError::new(format!(
-                    "failed to start signal worker: {error}"
-                ))),
+                Err(error) => self
+                    .inner
+                    .signals
+                    .error(format_args!("failed to start signal worker: {error}")),
             }
         }
         // Only the workers may hold a sender, otherwise the channel never
@@ -857,7 +841,6 @@ fn run_signal_worker(inner: Weak<ServerInner>, signals: CoreSignalsManager) {
             return;
         };
         let callbacks = server.callbacks.get(value_id);
-        let error_handler = server.error_handler.read().clone();
         drop(server);
 
         for entry in callbacks.iter() {
@@ -866,22 +849,28 @@ fn run_signal_worker(inner: Weak<ServerInner>, signals: CoreSignalsManager) {
             let result = catch_unwind(AssertUnwindSafe(|| (entry.callback)(data, previous)));
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => handle_error(&error_handler, error),
-                Err(_) => handle_error(
-                    &error_handler,
-                    ServerError::new(format!(
-                        "callback {} for value {} panicked",
-                        entry.id, value_id
-                    )),
-                ),
+                Ok(Err(error)) => signals.error(format_args!(
+                    "callback {} for value {value_id} failed: {error}",
+                    entry.id
+                )),
+                Err(payload) => signals.error(format_args!(
+                    "callback {} for value {value_id} panicked: {}",
+                    entry.id,
+                    panic_message(payload.as_ref())
+                )),
             }
         }
     }
 }
 
-fn handle_error(handler: &ErrorHandler, error: ServerError) {
-    let handler = handler.clone();
-    let _ = catch_unwind(AssertUnwindSafe(|| handler(error)));
+/// The message a panic was raised with.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    match payload.downcast_ref::<&'static str>() {
+        Some(message) => message,
+        None => payload
+            .downcast_ref::<String>()
+            .map_or("unknown panic payload", String::as_str),
+    }
 }
 
 pub(super) fn serialize_bytes<T>(value: &T) -> Result<Bytes>
@@ -1656,15 +1645,9 @@ mod tests {
     }
 
     #[test]
-    fn panicking_callbacks_and_error_handlers_do_not_stop_the_worker() {
-        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = handled.clone();
+    fn panicking_callbacks_do_not_stop_the_worker() {
         let mut options = ServerOptions::new();
         options.signal_workers = 1;
-        options.error_handler = Some(Arc::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            panic!("error handler failed");
-        }));
         let server = StateServer::with_options(options).unwrap();
         let (id, signal) = server
             .add_signal::<u32>("root.signal".to_string(), true)
@@ -1685,7 +1668,26 @@ mod tests {
             .map(|_| receiver.recv_timeout(Duration::from_secs(5)).unwrap())
             .collect();
         assert_eq!(received, [1, 2, 3]);
-        assert_eq!(handled.load(Ordering::SeqCst), 2);
+    }
+
+    /// A callback that panics is logged as an error with its message.
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_panicking_callback_is_logged() {
+        if crate::test_support::isolated() {
+            return;
+        }
+        let error = crate::test_support::server_logs(log::Level::Error);
+        let server = StateServer::new().unwrap();
+        let (id, signal) = server
+            .add_signal::<u32>("root.signal".to_string(), true)
+            .unwrap();
+        let _handle = server.add_typed_callback(id, |value: u32| panic!("bad value {value}"));
+
+        server.start_signal_workers();
+        signal.set(serialize_bytes(&7_u32).unwrap());
+        let message = error.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(message.contains("panicked: bad value 7"), "{message}");
     }
 
     /// Callbacks of one state run one at a time and in order, even when other
@@ -2773,14 +2775,8 @@ mod connection_tests {
         if crate::test_support::isolated() {
             return;
         }
-        let (errors, error) = mpsc::channel();
-        let options = ServerOptions {
-            error_handler: Some(Arc::new(move |e: ServerError| {
-                let _ = errors.send(e.to_string());
-            })),
-            ..ServerOptions::new()
-        };
-        let (server, _value, port) = server(options, None);
+        let error = crate::test_support::server_logs(log::Level::Error);
+        let (server, _value, port) = server(ServerOptions::new(), None);
         let _decide = server.on_connect_request(|_| panic!("deciding failed"));
         let (_state, client) =
             ClientBuilder::<ClientTestState>::new(egui::Context::default(), port).build();

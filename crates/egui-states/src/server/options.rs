@@ -1,18 +1,11 @@
-//! Native server configuration and asynchronous error handling.
+//! Native server configuration.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
-use super::{ClientPolicy, ServerError, TransferProfile};
+use super::{ClientPolicy, TransferProfile};
 use crate::server_core::admission::DEFAULT_CONNECT_REQUEST_TIMEOUT;
 use crate::server_core::net::heartbeat;
-
-/// Thread-safe callback used for asynchronous server errors.
-///
-/// It runs on a signal-worker thread. Panics from the handler are caught so
-/// they cannot unwind out of that worker.
-pub type ErrorHandler = Arc<dyn Fn(ServerError) + Send + Sync + 'static>;
 
 /// Configuration used to construct a [`StateServer`](super::StateServer).
 pub struct ServerOptions {
@@ -30,8 +23,6 @@ pub struct ServerOptions {
     /// also bounds how long dropping the final [`StateServer`](super::StateServer)
     /// handle waits for callback workers.
     pub shutdown_timeout: Duration,
-    /// Handler for asynchronous errors, or `None` to print them to stderr.
-    pub error_handler: Option<ErrorHandler>,
     /// How long either side of the connection may hear nothing from the
     /// other before it treats the connection as lost. Default 20 s.
     ///
@@ -147,7 +138,6 @@ impl Default for ServerOptions {
             version: None,
             signal_workers: 3,
             shutdown_timeout: Duration::from_secs(2),
-            error_handler: None,
             heartbeat_timeout: Some(heartbeat::DEFAULT_TIMEOUT),
             web_path: None,
             allowed_origins: Vec::new(),

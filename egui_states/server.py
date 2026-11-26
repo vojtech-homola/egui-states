@@ -152,6 +152,8 @@ class StateServerBase[T: StatesBase]:
                 invoke callbacks.
             error_handler (Callable[[Exception], None] | None, optional):
                 Handler for exceptions raised while processing callbacks.
+                Without one they are logged as errors, with their traceback,
+                to the ``egui_states`` logger.
             version (int | None, optional): Application version required from
                 the client.
             heartbeat_timeout (float | None, optional): Seconds either side
@@ -434,10 +436,10 @@ class StateServerBase[T: StatesBase]:
     def set_error_handler(self, error_handler: Callable[[Exception], None] | None) -> None:
         """Set the handler for callback and signal-worker errors.
 
-        The default handler prints a traceback. Exceptions raised by the
-        handler while processing a callback error are ignored; the handler
-        should return normally so errors from the native signal loop do not
-        terminate that worker.
+        The default handler logs each error with its traceback to the
+        ``egui_states`` logger, where the server's other diagnostics go. A
+        handler that raises does not stop the worker: its exception is logged
+        as an error instead.
 
         Args:
             error_handler (Callable[[Exception], None] | None): Handler to
@@ -536,6 +538,9 @@ class StateServerBase[T: StatesBase]:
 
     def on_client_message[F: Callable[[str], Any] | None](self, func: F) -> F:
         """Replace the callback for diagnostic messages from the client.
+
+        A client reports its own errors this way, such as a value it could not
+        send. Without a callback, the server logs each message as a warning.
 
         Args:
             func (Callable[[str], Any] | None): Callback receiving the

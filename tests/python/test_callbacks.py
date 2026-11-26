@@ -403,6 +403,13 @@ def test_failing_error_handler_does_not_stop_dispatch(server_bundle):
         drain_callbacks(states)
         assert received == ["one", "two"]
         assert [str(error) for error in handled] == ["bad one", "bad two"]
+        # Neither error is lost: the failing handler is logged with the
+        # error it was given.
+        assert [str(error) for error in unexpected] == [
+            "The error handler failed for ValueError('bad one')",
+            "The error handler failed for ValueError('bad two')",
+        ]
+        unexpected.clear()
     finally:
         server.set_error_handler(unexpected.append)
 
@@ -457,7 +464,7 @@ def test_worker_does_not_pass_back_a_released_claim_after_a_failed_get():
         def _dispatch(self, value_id, arg, has_previous, previous):
             self.dispatched.append(value_id)
 
-        def _error_handler(self, error):
+        def _report(self, error):
             self.errors.append(error)
 
     server, manager = FakeServer(), FakeManager()
@@ -465,6 +472,8 @@ def test_worker_does_not_pass_back_a_released_claim_after_a_failed_get():
     assert server.calls == [None, 5, None]
     assert manager.dispatched == [5]
     assert [str(error) for error in manager.errors] == ["Error while getting signal from server: decode failed"]
+    # The cause keeps the traceback of the failed decode for the log.
+    assert [str(error.__cause__) for error in manager.errors] == ["decode failed"]
 
 
 def test_registration_methods_work_as_decorators(

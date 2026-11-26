@@ -16,6 +16,7 @@ use futures_util::future::{AbortHandle, Abortable, Either, select};
 use parking_lot::RwLock;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+use crate::LOG_TARGET;
 use crate::PROTOCOL_VERSION;
 use crate::State;
 use crate::client::messages::{
@@ -152,7 +153,9 @@ impl Retry {
     ) -> Option<Duration> {
         let next = self.after(reason);
         match next {
-            Some(_) => client.reconnecting(reason, Some(error)),
+            // Attempts repeat until the server is there, so only the end
+            // of the retries is more than a detail.
+            Some(_) => client.reconnecting(log::Level::Debug, reason, Some(error)),
             None => client.fail(reason, error),
         }
         next
@@ -191,7 +194,7 @@ impl Retry {
     ) -> Option<Duration> {
         let next = self.after(reason);
         match next {
-            Some(_) => client.reconnecting(reason, error),
+            Some(_) => client.reconnecting(log::Level::Warn, reason, error),
             None => client.disconnected(reason, error),
         }
         next
@@ -672,7 +675,7 @@ async fn receive(
         if let Err(e) = handle_message(message, vals, client).await {
             let error = format!("handling message from server failed: {:?}", e);
             sender.send_message(&error);
-            print_error(&error);
+            log::error!(target: LOG_TARGET, "{error}");
             // break; TODO: decide if we want to break the loop on error
         }
         if repaint && socket_read.frame_done() {
@@ -687,7 +690,6 @@ async fn receive(
                     Some(read) => read,
                     None => {
                         let error = format!("The server sent nothing for {timeout:?}");
-                        print_error(&error);
                         return SessionEnd::Closed(Some(CloseReason::ConnectionLost), Some(error));
                     }
                 }
@@ -700,7 +702,6 @@ async fn receive(
         }
     };
 
-    print_error(&format!("Connection with server failed: {:?}", error));
     let (reason, error) = close_cause(error);
     SessionEnd::Closed(Some(reason), Some(error))
 }
@@ -803,14 +804,6 @@ fn join_error_message(error: tokio::task::JoinError) -> String {
         Ok(payload) => panic_message(payload),
         Err(error) => error.to_string(),
     }
-}
-
-pub(crate) fn print_error(error: &str) {
-    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
-    println!("{}", error);
-    #[cfg(all(debug_assertions, target_arch = "wasm32"))]
-    log::error!("{}", error);
-    let _ = error;
 }
 
 /// Current client connection status.
@@ -1055,7 +1048,7 @@ impl ClientCore {
 
     /// Ends the attempt or connection in `Failed`.
     pub(crate) fn fail(&self, reason: Option<CloseReason>, error: String) {
-        print_error(&error);
+        log::error!(target: LOG_TARGET, "{error}");
         self.set_status(Status {
             state: ConnectionState::Failed,
             reason,
@@ -1064,9 +1057,9 @@ impl ClientCore {
     }
 
     /// Ends the attempt or connection in `Reconnecting`.
-    fn reconnecting(&self, reason: Option<CloseReason>, error: Option<String>) {
+    fn reconnecting(&self, level: log::Level, reason: Option<CloseReason>, error: Option<String>) {
         if let Some(error) = &error {
-            print_error(error);
+            log::log!(target: LOG_TARGET, level, "{error}; reconnecting");
         }
         self.set_status(Status {
             state: ConnectionState::Reconnecting,
@@ -1095,6 +1088,9 @@ impl ClientCore {
 
     /// Ends an established connection in `Disconnected`.
     fn disconnected(&self, reason: Option<CloseReason>, error: Option<String>) {
+        if let Some(error) = &error {
+            log::warn!(target: LOG_TARGET, "{error}");
+        }
         self.set_status(Status {
             state: ConnectionState::Disconnected,
             reason,

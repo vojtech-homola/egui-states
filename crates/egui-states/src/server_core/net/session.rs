@@ -235,7 +235,7 @@ pub(crate) async fn run<L: Listener>(
         // between it and the takeover below.
         if !approved && policy == ClientPolicy::Reject && connected.load(Ordering::Acquire) {
             let reason = "refused a client: another client is connected";
-            signals.warning(format!("{reason} ({peer_addr})"));
+            signals.warning(format_args!("{reason} ({peer_addr})"));
             close_unread(&mut pending, socket_tx, Close::new(close::BUSY, reason));
             continue;
         }
@@ -243,7 +243,6 @@ pub(crate) async fn run<L: Listener>(
         let mut rx = match holder {
             // disconnect previous client
             ChannelHolder::Transfer(handler) => {
-                #[cfg(debug_assertions)]
                 signals.debug("terminating previous connection");
                 if connected.load(Ordering::Acquire) {
                     *close_slot.lock() = Some(Close::new(
@@ -367,6 +366,7 @@ pub(crate) async fn run<L: Listener>(
         };
 
         // After the transfers are attached, so a connect callback can send.
+        signals.info(format_args!("client connected ({peer_addr})"));
         signals.on_connect(peer_addr);
 
         let activity = socket_reader.activity();
@@ -388,7 +388,6 @@ pub(crate) async fn run<L: Listener>(
     match holder {
         // disconnect previous client
         ChannelHolder::Transfer(handler) => {
-            #[cfg(debug_assertions)]
             signals.debug("terminating previous connection");
             if connected.load(Ordering::Acquire) {
                 close_slot
@@ -540,26 +539,25 @@ async fn decide<L: Listener>(
             return Some(client);
         }
         Decision::Left => {
-            #[cfg(debug_assertions)]
             signals.debug("a client left while its connect request was decided");
             return None;
         }
         Decision::Sent => {
-            signals.warning(format!(
+            signals.warning(format_args!(
                 "refused a client that sent messages before it was accepted ({})",
                 client.peer_addr
             ));
             "the client sent messages before the server accepted it".to_string()
         }
         Decision::Refused => {
-            signals.info(format!(
+            signals.info(format_args!(
                 "the connect-request callback refused a client ({})",
                 client.peer_addr
             ));
             "the server refused the connection".to_string()
         }
         Decision::TimedOut => {
-            signals.error(format!(
+            signals.error(format_args!(
                 "the connect-request callback did not answer within {:?}; refused the client ({})",
                 admission.timeout, client.peer_addr
             ));
@@ -586,7 +584,7 @@ async fn handshake_client<L: Listener>(
     match socket_reader.next().await {
         Err(e) => {
             if let Some(e) = e {
-                signals.error(e);
+                signals.warning(e);
             }
             None
         }
@@ -606,7 +604,7 @@ async fn handshake_client<L: Listener>(
             })
         }
         Ok(_) => {
-            signals.error("expected handshake message from client");
+            signals.warning("expected handshake message from client");
             None
         }
     }
@@ -737,7 +735,6 @@ async fn reader<S: FrameSource>(
 
         // check if not connected
         if !connected.load(Ordering::Acquire) {
-            #[cfg(debug_assertions)]
             signals.debug("read thread is closing");
             signals.reset();
             break;
@@ -746,7 +743,7 @@ async fn reader<S: FrameSource>(
         match result_message {
             Err(e) => {
                 if let Some(e) = e {
-                    signals.error(e);
+                    signals.warning(e);
                 }
                 connected.store(false, Ordering::Release);
                 signals.reset();
@@ -754,27 +751,33 @@ async fn reader<S: FrameSource>(
             }
             Ok(ClientMessage::Ack(id)) => match values.ack.get(&id) {
                 Some(val) => val.acknowledge(),
-                None => signals.error(format!("value with id {} not found for Acknowledge", id)),
+                None => signals.error(format_args!(
+                    "value with id {} not found for Acknowledge",
+                    id
+                )),
             },
             Ok(ClientMessage::AckKey(id, key)) => match values.ack.get(&id) {
                 Some(val) => val.acknowledge_key(key),
-                None => signals.error(format!("value with id {} not found for Acknowledge", id)),
+                None => signals.error(format_args!(
+                    "value with id {} not found for Acknowledge",
+                    id
+                )),
             },
             Ok(ClientMessage::Value(id, type_id, signal, data)) => match values.values.get(&id) {
                 Some(val) => {
                     if let Err(e) = val.update_value(type_id, signal, data) {
-                        signals.error(format!("value updating failed: {}", e));
+                        signals.error(format_args!("value updating failed: {}", e));
                     }
                 }
-                None => signals.error(format!("value with id {} not found", id)),
+                None => signals.error(format_args!("value with id {} not found", id)),
             },
             Ok(ClientMessage::Signal(id, type_id, data)) => match values.signals.get(&id) {
                 Some(val) => {
                     if let Err(e) = val.update_signal(type_id, data) {
-                        signals.error(format!("signal updating failed: {}", e));
+                        signals.error(format_args!("signal updating failed: {}", e));
                     }
                 }
-                None => signals.error(format!("value with id {} not found", id)),
+                None => signals.error(format_args!("value with id {} not found", id)),
             },
             Ok(ClientMessage::Message(data)) => {
                 signals.client_message(data);
@@ -791,7 +794,6 @@ async fn reader<S: FrameSource>(
     }
 
     // send close signal to writing thread if reading fails
-    #[cfg(debug_assertions)]
     signals.debug("terminating write thread");
     sender.close();
 }
@@ -1034,7 +1036,7 @@ async fn writer<K: FrameSink>(
             }
             // check if message is terminate signal
             Next::Message(None) => {
-                signals.info("writer is closing connection");
+                signals.debug("closing the connection");
                 unless_silent(websocket.close(close()), heartbeat, &activity).await;
                 break;
             }
@@ -1091,6 +1093,7 @@ async fn writer<K: FrameSink>(
     // otherwise run after the disconnect.
     signals.reset();
 
+    signals.info("client disconnected");
     connected.store(false, Ordering::Release);
     signals.on_disconnect();
 
@@ -1119,7 +1122,7 @@ async fn send<K: FrameSink>(
     match unless_silent(websocket.send_frame(frame), heartbeat, activity).await {
         Some(Ok(())) => true,
         Some(Err(e)) => {
-            signals.error(format!("sending message to client failed: {}", e));
+            signals.warning(format_args!("sending message to client failed: {e}"));
             false
         }
         None => {
@@ -1158,7 +1161,7 @@ async fn unless_silent<T>(
 }
 
 fn report_silent(signals: &SignalsManager, heartbeat: Heartbeat) {
-    signals.warning(format!(
+    signals.warning(format_args!(
         "client sent nothing for {:?}, disconnecting it",
         heartbeat.timeout
     ));
@@ -2279,7 +2282,12 @@ mod run_tests {
                 connected_at.elapsed() >= TEST_HEARTBEAT.timeout / 2,
                 "the client was disconnected before the timeout"
             );
-            assert!(server.released(), "pending states were not released");
+            // The states are released right after the connection is reported
+            // as gone, so wait for it.
+            assert!(
+                until(DEADLINE, || server.released()).await,
+                "pending states were not released"
+            );
             server.stop().await;
         });
     }
@@ -2528,7 +2536,12 @@ mod run_tests {
                 until(DEADLINE, || !server.connected()).await,
                 "the blocked send to the silent client did not end"
             );
-            assert!(server.released(), "pending states were not released");
+            // The states are released right after the connection is reported
+            // as gone, so wait for it.
+            assert!(
+                until(DEADLINE, || server.released()).await,
+                "pending states were not released"
+            );
             drop(client);
             server.stop().await;
         });

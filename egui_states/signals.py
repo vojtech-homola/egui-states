@@ -1,12 +1,12 @@
 """Internal callback dispatch used by generated Python state servers."""
 
 import threading
-import traceback
 import weakref
 from collections.abc import Callable
 from typing import Any
 
 from egui_states._core import StateServerCore
+from egui_states._log import logger
 
 
 def _run(manager_ref: "weakref.ref[SignalsManager]", server: StateServerCore) -> None:
@@ -33,8 +33,10 @@ def _run(manager_ref: "weakref.ref[SignalsManager]", server: StateServerCore) ->
             manager = manager_ref()
             if manager is None:
                 return
-            manager._error_handler(RuntimeError(f"Error while getting signal from server: {e}"))
-            del manager
+            error = RuntimeError(f"Error while getting signal from server: {e}")
+            error.__cause__ = e
+            manager._report(error)
+            del manager, error
             continue
         if event is None:
             return
@@ -62,8 +64,8 @@ class SignalsManager:
                 claimed.
             workers (int): Number of callback worker threads.
             error_handler (Callable[[Exception], None] | None): Handler for
-                callback and signal-worker exceptions, or ``None`` to print
-                tracebacks.
+                callback and signal-worker exceptions, or ``None`` to log them
+                as errors to the ``egui_states`` logger.
         """
         self._callbacks: dict[int, list[Callable[..., Any]]] = {}
         self._callbacks_previous: dict[int, list[Callable[..., Any]]] = {}
@@ -97,10 +99,21 @@ class SignalsManager:
         try:
             callback(*args)
         except Exception as e:
-            try:
-                self._error_handler(e)
-            except Exception:  # safety
-                pass
+            self._report(e)
+
+    def _report(self, error: Exception) -> None:
+        """Pass an error to the error handler without allowing it to stop the worker.
+
+        A handler that raises is logged as an error with the error it was
+        given, so neither of the two is lost.
+
+        Args:
+            error (Exception): Exception of a callback or of the worker.
+        """
+        try:
+            self._error_handler(error)
+        except Exception:
+            logger.exception("The error handler failed for %r", error)
 
     def _dispatch(self, value_id: int, arg: Any, has_previous: bool, previous: Any) -> None:
         """Invoke the callbacks registered for one claimed event.
@@ -120,15 +133,15 @@ class SignalsManager:
                 self._invoke(callback, arg, previous)
 
     @staticmethod
-    def _default_error_handler(_e: Exception) -> None:
-        traceback.print_exc()
+    def _default_error_handler(error: Exception) -> None:
+        logger.error("Callback error: %r", error, exc_info=error)
 
     def set_error_handler(self, error_handler: Callable[[Exception], None] | None) -> None:
         """Set the callback and worker error handler.
 
         Args:
             error_handler (Callable[[Exception], None] | None): Handler to use,
-                or ``None`` to restore traceback printing.
+                or ``None`` to log the errors again.
         """
         self._error_handler = error_handler or self._default_error_handler
 
