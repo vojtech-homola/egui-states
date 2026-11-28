@@ -541,19 +541,27 @@ class StateServerBase[T: StatesBase]:
         if request is None or not request.is_pending():
             return
         accept = False
+        failure = None
         try:
-            # A callback that raises is reported and refuses the client.
-            accept = func is not None and bool(
-                self._signals_manager._invoke(_ON_CONNECT_REQUEST_ID, func, ConnectRequest(request))
-            )
+            if func is not None:
+                argument = ConnectRequest(request)
+                try:
+                    accept = bool(func(argument))
+                except Exception as e:
+                    failure = self._signals_manager._callback_error(_ON_CONNECT_REQUEST_ID, func, (argument,), e)
         finally:
+            # A callback that raises refuses the client at once; the error
+            # handler, which may take its time, runs after that.
             request.answer(accept)
+        if failure is not None:
+            self._signals_manager._report(failure)
 
     def on_client_message[F: Callable[[str], Any] | None](self, func: F) -> F:
         """Replace the callback for diagnostic messages from the client.
 
         A client reports its own errors this way, such as a value it could not
-        send. Without a callback, the server logs each message as a warning.
+        send. Without a callback, the server logs each message as a warning,
+        cut to 300 characters.
 
         Args:
             func (Callable[[str], Any] | None): Callback receiving the

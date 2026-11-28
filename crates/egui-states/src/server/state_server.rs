@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 use std::path::PathBuf;
@@ -38,8 +39,8 @@ use crate::{ObjectType, Typed};
 
 use super::ConnectRequest;
 use super::callbacks::{
-    Argument, CallbackFailure, CallbackHandle, CallbackRegistry, CallbackResult, Describe,
-    StateName,
+    Argument, CallbackEntry, CallbackFailure, CallbackHandle, CallbackRegistry, CallbackResult,
+    Describe, StateName,
 };
 use super::data::DataElement;
 use super::{Result, ServerError, ServerOptions};
@@ -427,7 +428,8 @@ impl StateServer {
     /// Registers a callback for diagnostic text messages sent by the client.
     ///
     /// A client reports its own errors this way, such as a value it could not
-    /// send. Without a callback, the server logs each message as a warning.
+    /// send. Without a callback, the server logs each message as a warning,
+    /// cut to 300 characters.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
@@ -924,28 +926,56 @@ fn run_signal_worker(inner: Weak<ServerInner>, signals: CoreSignalsManager) {
         for entry in callbacks.iter() {
             let (value, replaced) = (data.clone(), previous.clone());
             let result = catch_unwind(AssertUnwindSafe(|| (entry.callback)(value, replaced)));
-            let (state, location) = (&entry.state.label, entry.location);
-            // Read only when the message is written, so neither a callback
-            // that succeeds nor a failure nobody logs pays for it.
-            let argument =
-                std::fmt::from_fn(|f| match entry.argument_text(&data, previous.as_deref()) {
-                    Some(text) => write!(f, " for {text}"),
-                    None => Ok(()),
-                });
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(CallbackFailure::Returned(error))) => signals.error(format_args!(
-                    "Callback error in {state}: callback at {location} failed{argument}: {error}"
-                )),
-                Ok(Err(CallbackFailure::Decode(error))) => signals.error(format_args!(
-                    "Callback error in {state}: its value could not be decoded: {error}"
-                )),
-                Err(payload) => signals.error(format_args!(
-                    "Callback error in {state}: callback at {location} panicked{argument}: {}",
-                    panic_message(payload.as_ref())
-                )),
+            if !matches!(result, Ok(Ok(()))) {
+                report_failure(&signals, entry, &data, previous.as_deref(), result);
             }
         }
+    }
+}
+
+/// Logs the failure of a callback.
+///
+/// Nothing may unwind out of here: the worker still holds the claim of the
+/// state, so ending it would stop the later callbacks of that state. A logger
+/// that panics, as one that prints to a closed stdout does, gets the message
+/// written to stderr instead.
+#[cold]
+fn report_failure(
+    signals: &CoreSignalsManager,
+    entry: &CallbackEntry,
+    data: &[u8],
+    previous: Option<&[u8]>,
+    result: std::thread::Result<RawResult>,
+) {
+    let (state, location) = (&entry.state.label, entry.location);
+    // Read only when the message is written, so a failure nobody logs does
+    // not pay for it.
+    let argument = std::fmt::from_fn(|f| match entry.argument_text(data, previous) {
+        Some(text) => write!(f, " for {text}"),
+        None => Ok(()),
+    });
+    let message = std::fmt::from_fn(|f| match &result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(CallbackFailure::Returned(error))) => write!(
+            f,
+            "Callback error in {state}: callback at {location} failed{argument}: {error}"
+        ),
+        Ok(Err(CallbackFailure::Decode(error))) => write!(
+            f,
+            "Callback error in {state}: its value could not be decoded: {error}"
+        ),
+        Err(payload) => write!(
+            f,
+            "Callback error in {state}: callback at {location} panicked{argument}: {}",
+            panic_message(payload.as_ref())
+        ),
+    });
+    if catch_unwind(AssertUnwindSafe(|| signals.error(&message))).is_err() {
+        // Writing the message again may panic as well, if reading the value
+        // did; then it is lost, but the worker goes on.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _ = writeln!(std::io::stderr(), "egui_states: {message}");
+        }));
     }
 }
 
@@ -1752,6 +1782,57 @@ mod tests {
             sender.send(value).unwrap();
             if value < 3 {
                 panic!("callback failed");
+            }
+        });
+
+        server.start_signal_workers();
+        for value in 1..=3_u32 {
+            signal.set(serialize_bytes(&value).unwrap());
+        }
+        let received: Vec<_> = (0..3)
+            .map(|_| receiver.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        assert_eq!(received, [1, 2, 3]);
+    }
+
+    /// A logger that panics while a failure is reported, as one that prints to
+    /// a closed stdout does, does not end the worker. Otherwise the state would
+    /// stay claimed and its later callbacks would never run.
+    #[test]
+    fn a_panicking_logger_does_not_stop_the_worker() {
+        struct Panicking;
+
+        impl log::Log for Panicking {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+
+            fn log(&self, _: &log::Record) {
+                panic!("stdout is closed");
+            }
+
+            fn flush(&self) {}
+        }
+
+        // No other test may install a logger in this process.
+        if crate::test_support::isolated() {
+            return;
+        }
+        log::set_logger(&Panicking).unwrap();
+        log::set_max_level(log::LevelFilter::Error);
+        let mut options = ServerOptions::new();
+        options.signal_workers = 1;
+        let server = StateServer::with_options(options).unwrap();
+        let (id, signal) = server
+            .add_signal::<u32>("root.signal".to_string(), true)
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let _handle = server.add_typed_callback(id, Location::caller(), move |value: u32| {
+            sender.send(value).unwrap();
+            match value {
+                1 => Err(ServerError::new("callback failed")),
+                2 => panic!("callback panicked"),
+                _ => Ok(()),
             }
         });
 

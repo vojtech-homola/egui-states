@@ -130,6 +130,51 @@ def test_connect_request_callback_is_not_asked_about_an_ended_request():
         server._server = core
 
 
+def test_a_failing_connect_request_callback_refuses_before_the_error_is_reported(request):
+    """Refuse the client at once; a slow error handler must not leave it waiting."""
+    import time
+
+    from egui_states_test_bindings import StatesServer  # ty: ignore[import-not-found]
+    from tests.python.integration_server import configure
+    from tests.python_test_helpers.logs import server_logs
+    from tests.python_test_helpers.network import free_port
+
+    errors, handled, asked = [], [], []
+
+    def decide(connect_request):
+        # Fails for the first client and accepts the next one.
+        asked.append(connect_request)
+        if len(asked) == 1:
+            raise ValueError("cannot decide")
+        return True
+
+    def slow_handler(error):
+        # Slow for as long as the failed request is pending, past its timeout.
+        handled.append((error, asked[0].is_pending()))
+        deadline = time.monotonic() + 2
+        while asked[0].is_pending() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    server = StatesServer(signals_workers=2, connect_request_timeout=0.5, error_handler=slow_handler)
+    # What the probe's scenario expects of the states.
+    configure(server.states)
+    server.on_connect_request(decide)
+    with server_logs(errors):
+        port = free_port()
+        try:
+            server.start(port, (127, 0, 0, 1))
+            run([request.config._client_probe, port, "connect-request"], timeout=30)
+        finally:
+            server.stop()
+    ((error, pending),) = handled
+    assert not pending, "the request was still pending while its error was reported"
+    message = str(error)
+    assert message.startswith("Callback error in server event on_connect_request: "), message
+    assert message.endswith(" raised ValueError: cannot decide"), message
+    assert len(asked) == 2
+    assert not errors, errors
+
+
 def test_server_restarts_on_a_different_port():
     """Restart a server with a new port and release the previous listener."""
     import socket

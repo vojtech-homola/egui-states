@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use crate::LOG_TARGET;
 use crate::event::{Event, WaitOutcome};
 use crate::hashing::{MAX_RESERVED_ID, NoHashMap, NoHashSet};
-use crate::protocol::{FastVec, deserialize_value, serialize, serialize_to_data};
+use crate::protocol::{FastVec, serialize, serialize_to_data};
 
 pub(crate) const LOGGING_ID: u64 = 0;
 pub(crate) const ON_CONNECT_ID: u64 = 1;
@@ -19,6 +19,10 @@ pub(crate) const ON_DISCONNECT_ID: u64 = 2;
 pub(crate) const CLIENT_MESSAGE_ID: u64 = 3;
 /// A client asks to connect; the change carries the request as attachment.
 pub(crate) const ON_CONNECT_REQUEST_ID: u64 = 4;
+
+/// Characters of a client's message logged without a callback, the ellipsis
+/// that marks the cut included.
+const MAX_CLIENT_MESSAGE: usize = 300;
 
 /// What a change carries for its callbacks besides its bytes.
 pub(crate) type Attachment = Arc<dyn Any + Send + Sync>;
@@ -410,10 +414,23 @@ impl SignalsManager {
         else {
             return;
         };
-        match deserialize_value::<String>(&message) {
-            Ok((text, _)) => self.warning(format_args!("the client reported: {text}")),
-            Err(()) => self.warning("the client sent a message that cannot be read"),
-        }
+        // Read only when it is logged, and shown cut: the text comes from the
+        // client, which may send a whole WebSocket frame of it.
+        self.warning(fmt::from_fn(|f| {
+            match postcard::take_from_bytes::<&str>(&message) {
+                Ok((text, _)) => {
+                    f.write_str("the client reported: ")?;
+                    // A longer text shows the ellipsis in place of its last
+                    // character that fits.
+                    let mut chars = text.char_indices();
+                    match chars.nth(MAX_CLIENT_MESSAGE - 1).zip(chars.next()) {
+                        Some(((cut, _), _)) => write!(f, "{}…", &text[..cut]),
+                        None => f.write_str(text),
+                    }
+                }
+                Err(_) => f.write_str("the client sent a message that cannot be read"),
+            }
+        }));
     }
 
     /// Claims the next registered change, waiting until `deadline` (`None`
@@ -531,6 +548,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::protocol::deserialize_value;
 
     /// A caller that fails before passing an id back to `claim` must not
     /// strand it: `release` is what keeps signals queued behind it reachable.
@@ -853,6 +871,40 @@ mod tests {
         let (id, _, _) = next(&manager, None);
         assert_eq!(id, LOGGING_ID);
         assert!(manager.try_claim(Some(LOGGING_ID)).is_none());
+    }
+
+    /// The text of a client's message is the client's to choose, so a long
+    /// one is cut before it is logged. A callback receives all of it.
+    #[test]
+    fn a_long_client_message_is_cut_in_the_log() {
+        let manager = SignalsManager::new();
+        manager.set_register(LOGGING_ID, true, false);
+        let logged = |text: &str| {
+            let report = serialize::<String, 32>(&text.to_string()).unwrap();
+            manager.client_message(report.into_bytes());
+            let (id, logged, _) = next(&manager, None);
+            assert_eq!(id, LOGGING_ID);
+            let (_, used) = deserialize_value::<u8>(&logged).unwrap();
+            let (text, _) = deserialize_value::<String>(&logged[used..]).unwrap();
+            manager.release(LOGGING_ID);
+            text.strip_prefix("the client reported: ")
+                .unwrap()
+                .to_owned()
+        };
+
+        // Characters count, not bytes.
+        let fits = "é".repeat(MAX_CLIENT_MESSAGE);
+        assert_eq!(logged(&fits), fits);
+        let long = "é".repeat(100_000);
+        let shown = logged(&long);
+        assert_eq!(shown.chars().count(), MAX_CLIENT_MESSAGE);
+        assert_eq!(shown, format!("{}…", &fits[..fits.len() - 2]));
+
+        manager.set_register(CLIENT_MESSAGE_ID, true, false);
+        let report = serialize::<String, 32>(&long).unwrap().into_bytes();
+        manager.client_message(report.clone());
+        let (id, delivered, _) = next(&manager, None);
+        assert_eq!((id, delivered), (CLIENT_MESSAGE_ID, report));
     }
 
     /// Queue mode survives a disconnect: changes after the reconnect are all

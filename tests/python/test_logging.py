@@ -4,7 +4,9 @@ That a native warning reaches the logger is checked by the rejected-client
 integration scenario.
 """
 
+import copy
 import logging
+import pickle
 from typing import Any
 
 from egui_states import _log  # noqa: PLC2701 - the forwarder has no public name
@@ -119,3 +121,18 @@ def test_a_failing_error_handler_is_logged_with_the_error_it_was_given(caplog):
         "The error handler failed for: Callback error in state with id 9: _broken() raised ValueError: bad"
     )
     assert "handler failed" in caplog.text
+
+
+def test_a_callback_error_survives_copy_and_pickle():
+    """Keep the message, the state and the callback when copied or unpickled."""
+    errors: list[CallbackError] = []
+    manager = _manager(errors.append)
+    manager._name_state(7, "Value", "root.values.title")
+    manager._invoke(7, _broken, "hello")
+    (error,) = errors
+    error.add_note("seen by the test")
+    for restored in (copy.copy(error), pickle.loads(pickle.dumps(error))):
+        assert type(restored) is CallbackError
+        assert str(restored) == str(error)
+        assert (restored.state, restored.callback) == ("root.values.title", _broken)
+        assert restored.__notes__ == ["seen by the test"]

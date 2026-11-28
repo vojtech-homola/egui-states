@@ -4,7 +4,7 @@
 import logging
 import threading
 import time
-from typing import override
+from typing import Any, override
 import weakref
 
 import pytest
@@ -452,21 +452,139 @@ def test_failing_logging_does_not_stop_dispatch(server_bundle, capsys):
     finally:
         logger.removeHandler(raising)
         server.set_error_handler(unexpected.append)
-    # The fixture's log collector ran before the raising handler.
+    errors = [
+        "Callback error in Value root.values.title: "
+        f"test_failing_logging_does_not_stop_dispatch.<locals>.broken('{value}') raised ValueError: bad {value}"
+        for value in ("one", "two")
+    ]
+    # The fixture's log collector ran before the raising handler and got each
+    # error once; no error handler failed.
+    assert [str(error) for error in unexpected] == errors
     unexpected.clear()
 
-    # Neither error is lost: they are written to stderr instead.
-    err = capsys.readouterr().err
-    for value in ("one", "two"):
-        assert "egui_states: Callback error in Value root.values.title: " in err
-        assert f"('{value}') raised ValueError: bad {value}\n" in err
-    assert err.count("(not logged: logging raised OSError: log storage is gone)") == 2
+    # The raising handler and those after it miss the errors, so they are
+    # written to stderr as well, each once.
+    assert capsys.readouterr().err == "".join(
+        f"egui_states: {error}\n(not logged: logging raised OSError: log storage is gone)\n" for error in errors
+    )
 
     # The worker and the state's claim are still alive.
     states.values.title.disconnect(broken)
     states.values.title.set("three", set_signal=True)
     drain_callbacks(states)
     assert received == ["one", "two", "three"]
+
+
+def test_failing_error_handler_and_logging_are_written_to_stderr(server_bundle, capsys):
+    """When a handler raises and logging that raises too, nothing of the three is lost."""
+    server, states, unexpected = server_bundle
+
+    def failing_handler(error):
+        raise RuntimeError("error handler failed")
+
+    def broken(value):
+        raise ValueError(f"bad {value}")
+
+    server.set_error_handler(failing_handler)
+    raising = _RaisingLogHandler()
+    logger = logging.getLogger("egui_states")
+    logger.addHandler(raising)
+    states.values.title.connect(broken)
+    try:
+        states.values.title.set("one", set_signal=True)
+        drain_callbacks(states)
+    finally:
+        logger.removeHandler(raising)
+        server.set_error_handler(unexpected.append)
+    error = (
+        "Callback error in Value root.values.title: "
+        "test_failing_error_handler_and_logging_are_written_to_stderr.<locals>.broken('one') "
+        "raised ValueError: bad one"
+    )
+    # The fixture's log collector ran before the raising handler.
+    assert [str(record) for record in unexpected] == [f"The error handler failed for: {error}"]
+    unexpected.clear()
+    assert capsys.readouterr().err == (
+        f"egui_states: {error}\n"
+        "(the error handler raised RuntimeError: error handler failed)\n"
+        "(not logged: logging raised OSError: log storage is gone)\n"
+    )
+
+
+class _Nameless:
+    """A callback whose name cannot be looked up, with something else than ``AttributeError``."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def __call__(self, value: str) -> None:
+        self.calls.append(value)
+        raise ValueError(f"bad {value}")
+
+    @override
+    def __getattribute__(self, name: str) -> Any:
+        if name == "__qualname__":
+            raise RuntimeError("no name")
+        return super().__getattribute__(name)
+
+
+def test_a_callback_without_a_readable_name_is_reported_by_its_type(server_bundle):
+    """Describing a failed callback never raises, so the worker survives it."""
+    server, states, unexpected = server_bundle
+    handled, received = [], []
+    nameless = _Nameless()
+
+    server.set_error_handler(handled.append)
+    states.values.title.signal_set_to_queue()
+    states.values.title.connect(nameless)
+    states.values.title.connect(received.append)
+    try:
+        states.values.title.set("one", set_signal=True)
+        states.values.title.set("two", set_signal=True)
+        drain_callbacks(states)
+    finally:
+        server.set_error_handler(unexpected.append)
+    assert received == ["one", "two"]
+    assert [str(error) for error in handled] == [
+        f"Callback error in Value root.values.title: _Nameless('{value}') raised ValueError: bad {value}"
+        for value in ("one", "two")
+    ]
+    assert all(error.callback is nameless for error in handled)
+
+
+def test_a_failure_while_dispatching_does_not_end_the_worker(capsys):
+    """Whatever escapes dispatching an event is written to stderr, and the worker claims the next one."""
+
+    class FakeServer:
+        def __init__(self) -> None:
+            self.calls: list[int | None] = []
+            self.results: list[object] = [(5, "first", False, None), (6, "second", False, None), None]
+
+        def signal_get(self, last_id):
+            self.calls.append(last_id)
+            return self.results.pop(0)
+
+    class FakeManager:
+        def __init__(self) -> None:
+            self.dispatched: list[int] = []
+
+        def _dispatch(self, value_id, arg, has_previous, previous):
+            self.dispatched.append(value_id)
+            if value_id == 5:
+                raise RuntimeError("dispatch failed")
+
+        _names: dict[int, tuple[str, str]] = {5: ("Value", "root.values.title")}
+        _name = signals.SignalsManager._name
+
+    server, manager = FakeServer(), FakeManager()
+    signals._run(weakref.ref(manager), server)  # ty: ignore[invalid-argument-type]
+    # The claim of 5 is passed back with the next claim.
+    assert server.calls == [None, 5, 6]
+    assert manager.dispatched == [5, 6]
+    assert capsys.readouterr().err == (
+        "egui_states: Callback error in Value root.values.title: "
+        "dispatching its event raised RuntimeError: dispatch failed\n"
+    )
 
 
 def test_single_mode_signal_coalesces_while_its_callback_runs(server_bundle):

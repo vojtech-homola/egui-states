@@ -38,6 +38,16 @@ class CallbackError(Exception):
         self.state = state
         self.callback = callback
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Rebuild the error with its state and callback when copied or unpickled.
+
+        Returns:
+            tuple[Any, ...]: The class, the arguments of ``__init__`` and the
+                attributes, such as notes, to restore.
+        """
+        message = self.args[0] if self.args else ""
+        return (type(self), (message, self.state, self.callback), self.__dict__)
+
 
 # Arguments are shown short: a long value would bury the error, and the log
 # should not carry whole lists or texts.
@@ -92,21 +102,45 @@ def _exception(error: BaseException) -> str:
     return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
-def _write_stderr(error: CallbackError, logging_error: Exception) -> None:
+def _callable_name(callback: Callable[..., Any]) -> str:
+    """Return the name of a callback for the message of its failure.
+
+    Args:
+        callback (Callable[..., Any]): The callback.
+
+    Returns:
+        str: Its qualified name, or the name of its type when it has no usable
+            one; looking the name up never raises.
+    """
+    try:
+        name = getattr(callback, "__qualname__", None)
+        if isinstance(name, str) and name:
+            return name
+    except Exception:
+        pass
+    return type(callback).__name__
+
+
+def _write_stderr(error: object, *notes: str) -> None:
     """Write an error that could not be logged to stderr, without raising.
 
     Args:
-        error (CallbackError): The failed callback.
-        logging_error (Exception): What logging it raised.
+        error (object): The error, written after ``egui_states:``.
+        *notes (str): Why it could not be logged, each written on a line of
+            its own in parentheses.
     """
     try:
         stream = sys.stderr
         if stream is not None:
-            stream.write(f"egui_states: {error}\n(not logged: logging raised {_exception(logging_error)})\n")
+            stream.write("".join([f"egui_states: {error}\n", *(f"({note})\n" for note in notes)]))
             stream.flush()
     except Exception:
         # Nowhere is left to report it; the worker must go on.
         pass
+
+
+def _not_logged(logging_error: Exception) -> str:
+    return f"not logged: logging raised {_exception(logging_error)}"
 
 
 def _run(manager_ref: "weakref.ref[SignalsManager]", server: StateServerCore) -> None:
@@ -133,7 +167,10 @@ def _run(manager_ref: "weakref.ref[SignalsManager]", server: StateServerCore) ->
             manager = manager_ref()
             if manager is None:
                 return
-            manager._report(manager._decode_error(e))
+            try:
+                manager._report(manager._decode_error(e))
+            except Exception as failure:
+                _write_stderr(e, f"not reported: reporting it raised {_exception(failure)}")
             del manager
             continue
         if event is None:
@@ -142,7 +179,13 @@ def _run(manager_ref: "weakref.ref[SignalsManager]", server: StateServerCore) ->
         if manager is None:
             return
         last_id, arg, has_previous, previous = event
-        manager._dispatch(last_id, arg, has_previous, previous)
+        # Nothing may end the worker before its next claim releases this
+        # one: the state's later callbacks would never run.
+        try:
+            manager._dispatch(last_id, arg, has_previous, previous)
+        except Exception as e:
+            kind, path = manager._name(last_id)
+            _write_stderr(f"Callback error in {kind} {path}: dispatching its event raised {_exception(e)}")
         del manager, event, arg, previous
 
 
@@ -173,7 +216,8 @@ class SignalsManager:
         self._workers: list[threading.Thread] = []
         # Kind and path of each state with callbacks, for error messages.
         self._names: dict[int, tuple[str, str]] = {}
-        self._error_handler: Callable[[CallbackError], None] = error_handler or self._default_error_handler
+        # `None` logs the errors.
+        self._error_handler: Callable[[CallbackError], None] | None = error_handler
         # Only the native server is referenced, so the finalizer does not keep the manager alive.
         weakref.finalize(self, server.signals_close)
 
@@ -234,12 +278,16 @@ class SignalsManager:
             error (Exception): What it raised.
 
         Returns:
-            CallbackError: The error, with ``error`` as its cause.
+            CallbackError: The error, with ``error`` as its cause. Describing
+                the call never raises; should it fail, the message names only
+                the state and the type of ``error``.
         """
         kind, path = self._name(value_id)
-        name = getattr(callback, "__qualname__", None) or type(callback).__name__
-        call = f"{name}({', '.join(_argument(arg) for arg in args)})"
-        message = f"Callback error in {kind} {path}: {call} raised {_exception(error)}"
+        try:
+            call = f"{_callable_name(callback)}({', '.join(_argument(arg) for arg in args)})"
+            message = f"Callback error in {kind} {path}: {call} raised {_exception(error)}"
+        except Exception:
+            message = f"Callback error in {kind} {path}: a callback raised {type(error).__name__}"
         callback_error = CallbackError(message, path, callback)
         callback_error.__cause__ = error
         return callback_error
@@ -264,21 +312,31 @@ class SignalsManager:
     def _report(self, error: CallbackError) -> None:
         """Pass an error to the error handler without allowing it to stop the worker.
 
-        A handler that raises is logged as an error with the error it was
-        given, so neither of the two is lost. Logging does not catch what a
-        logging handler raises, so when logging fails as well, both are
-        written to stderr instead.
+        Without a handler the error is logged. A handler that raises is
+        logged as an error with the error it was given, so neither of the two
+        is lost. Logging does not catch what a logging handler raises, so
+        when logging fails, what it was to log is written to stderr instead:
+        the error, the exception of a failed handler, and the logging failure.
 
         Args:
             error (CallbackError): The failed callback.
         """
+        handler = self._error_handler
+        if handler is None:
+            try:
+                self._default_error_handler(error)
+            except Exception as logging_error:
+                _write_stderr(error, _not_logged(logging_error))
+            return
         try:
-            self._error_handler(error)
-        except Exception:
+            handler(error)
+        except Exception as handler_error:
             try:
                 logger.exception("The error handler failed for: %s", error)
             except Exception as logging_error:
-                _write_stderr(error, logging_error)
+                _write_stderr(
+                    error, f"the error handler raised {_exception(handler_error)}", _not_logged(logging_error)
+                )
 
     def _dispatch(self, value_id: int, arg: Any, has_previous: bool, previous: Any) -> None:
         """Invoke the callbacks registered for one claimed event.
@@ -310,7 +368,7 @@ class SignalsManager:
             error_handler (Callable[[CallbackError], None] | None): Handler to use,
                 or ``None`` to log the errors again.
         """
-        self._error_handler = error_handler or self._default_error_handler
+        self._error_handler = error_handler
 
     def _register(self, value_id: int) -> None:
         """Update native registration for the callbacks on one state.

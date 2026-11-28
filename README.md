@@ -465,7 +465,7 @@ same description for the UI.
 
 The client also reports its own errors to the server, such as a value it
 could not send. They arrive through `on_client_message`, or are logged as
-warnings when no callback is registered.
+warnings, cut to 300 characters, when no callback is registered.
 
 ## Examples
 
