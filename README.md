@@ -432,10 +432,18 @@ failed TLS handshake.
   (`RUST_LOG=egui_states=warn`), `fern` or `tracing-subscriber`, and nowhere
   without one.
 
-A callback that fails is logged as an error: in Python the exception with its
-traceback, in Rust the panic message. A Python server can take these
-exceptions itself with `error_handler`, for example to show them in the UI;
-they are then not logged.
+A callback that fails is logged as an error: in Python with the state, the
+call with its arguments (shortened) and the traceback, in Rust with the panic
+message:
+
+```text
+Callback error in Value root.values.title: on_title('hello') raised ValueError: bad title
+```
+
+A Python server can take these errors itself with `error_handler`, for example
+to show them in the UI; they are then not logged. The handler receives a
+`CallbackError` with this message, the state's path as `state`, the callback
+as `callback` and the raised exception as its cause.
 
 The Rust client logs to the same `log` target, natively and in the browser: a
 connection that failed is an error, one that was lost a warning, and the

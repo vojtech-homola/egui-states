@@ -2391,7 +2391,7 @@ class _TransferEndpoint(_CallbackBase):
             handle = self._server.transfer_finished(self._value_id, self._download)
             if handle is not None:
                 for callback in list(self._finished):
-                    self._signals_manager._invoke(callback, TransferHandle(handle))
+                    self._signals_manager._invoke(self._value_id, callback, TransferHandle(handle))
         else:
             self._dispatch_offer()
 
@@ -2746,7 +2746,7 @@ class Upload(_TransferEndpoint):
             return
         try:
             if receiver is not None:
-                self._signals_manager._invoke(receiver, TransferOffer(offer))
+                self._signals_manager._invoke(self._value_id, receiver, TransferOffer(offer))
         finally:
             offer.close("the offer was not answered")
 

@@ -30,4 +30,5 @@ def forward_logs(signals_manager: "SignalsManager") -> None:
     Args:
         signals_manager (SignalsManager): Callback dispatcher of the server.
     """
+    signals_manager._name_state(_LOGGING_ID, "server event", "logging")
     signals_manager.add_callback(_LOGGING_ID, _forward)

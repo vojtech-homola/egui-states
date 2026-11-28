@@ -301,8 +301,13 @@ def test_callback_exception_does_not_stop_dispatch_or_later_events(server_bundle
         states.values.title.set("three", set_signal=True)
         drain_callbacks(states)
         assert received == ["one", "two", "three"]
-        assert [str(e) for e in first_errors] == ["bad one"]
-        assert [str(e) for e in second_errors] == ["bad two"]
+        assert [str(e.__cause__) for e in first_errors] == ["bad one"]
+        assert [str(e.__cause__) for e in second_errors] == ["bad two"]
+        assert str(first_errors[0]) == (
+            "Callback error in Value root.values.title: "
+            "test_callback_exception_does_not_stop_dispatch_or_later_events.<locals>.broken('one') "
+            "raised ValueError: bad one"
+        )
     finally:
         server.set_error_handler(unexpected.append)
 
@@ -402,12 +407,13 @@ def test_failing_error_handler_does_not_stop_dispatch(server_bundle):
         states.values.title.set("two", set_signal=True)
         drain_callbacks(states)
         assert received == ["one", "two"]
-        assert [str(error) for error in handled] == ["bad one", "bad two"]
+        assert [str(error.__cause__) for error in handled] == ["bad one", "bad two"]
         # Neither error is lost: the failing handler is logged with the
         # error it was given.
-        assert [str(error) for error in unexpected] == [
-            "The error handler failed for ValueError('bad one')",
-            "The error handler failed for ValueError('bad two')",
+        prefix = "The error handler failed for: Callback error in Value root.values.title: "
+        assert [str(error).removeprefix(prefix).split("(")[1] for error in unexpected] == [
+            "'one') raised ValueError: bad one",
+            "'two') raised ValueError: bad two",
         ]
         unexpected.clear()
     finally:
@@ -467,11 +473,18 @@ def test_worker_does_not_pass_back_a_released_claim_after_a_failed_get():
         def _report(self, error):
             self.errors.append(error)
 
+        # How the real manager describes a failed decode.
+        _names: dict[int, tuple[str, str]] = {}
+        _name = signals.SignalsManager._name
+        _decode_error = signals.SignalsManager._decode_error
+
     server, manager = FakeServer(), FakeManager()
     signals._run(weakref.ref(manager), server)  # ty: ignore[invalid-argument-type]
     assert server.calls == [None, 5, None]
     assert manager.dispatched == [5]
-    assert [str(error) for error in manager.errors] == ["Error while getting signal from server: decode failed"]
+    assert [str(error) for error in manager.errors] == [
+        "Callback error in state with an unknown id: its value could not be decoded: RuntimeError: decode failed"
+    ]
     # The cause keeps the traceback of the failed decode for the log.
     assert [str(error.__cause__) for error in manager.errors] == ["decode failed"]
 

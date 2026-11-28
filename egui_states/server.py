@@ -10,7 +10,7 @@ from typing import Any
 
 from egui_states._core import PyObjectType, StateServerCore, _ConnectRequest
 from egui_states._log import forward_logs
-from egui_states.signals import SignalsManager
+from egui_states.signals import CallbackError, SignalsManager
 from egui_states.structures import ISubStates, _CallbackBase, _StaticBase
 from egui_states.transfer import TransferProfile
 
@@ -101,6 +101,8 @@ def _initialize(
             if isinstance(o, _CallbackBase):
                 o._initialize_signal(signals_manager)
             o._initialize(full_name, types)
+            if isinstance(o, _CallbackBase):
+                signals_manager._name_state(o._value_id, type(o).__name__, full_name)
         elif isinstance(o, ISubStates):
             _initialize(o, full_name, server, signals_manager, types)
 
@@ -132,7 +134,7 @@ class StateServerBase[T: StatesBase]:
         self,
         state_class: type[T],
         signals_workers: int = 3,
-        error_handler: Callable[[Exception], None] | None = None,
+        error_handler: Callable[[CallbackError], None] | None = None,
         version: int | None = None,
         heartbeat_timeout: float | None = 20.0,
         web_path: str | PathLike[str] | None = None,
@@ -150,10 +152,11 @@ class StateServerBase[T: StatesBase]:
             state_class (type[T]): Generated root-state class.
             signals_workers (int, optional): Number of worker threads that
                 invoke callbacks.
-            error_handler (Callable[[Exception], None] | None, optional):
-                Handler for exceptions raised while processing callbacks.
-                Without one they are logged as errors, with their traceback,
-                to the ``egui_states`` logger.
+            error_handler (Callable[[CallbackError], None] | None, optional):
+                Handler for failed callbacks. It receives a
+                :class:`CallbackError` that names the state and the call, with
+                the raised exception as its cause. Without one the errors are
+                logged, with the traceback, to the ``egui_states`` logger.
             version (int | None, optional): Application version required from
                 the client.
             heartbeat_timeout (float | None, optional): Seconds either side
@@ -264,6 +267,13 @@ class StateServerBase[T: StatesBase]:
         _initialize(self._states, "root", self._server, self._signals_manager, self._states._get_obj_types())
         self._server.finalize()
         forward_logs(self._signals_manager)
+        for event_id, event in (
+            (_ON_CONNECT_ID, "on_connect"),
+            (_ON_DISCONNECT_ID, "on_disconnect"),
+            (_CLIENT_MESSAGE_ID, "on_client_message"),
+            (_ON_CONNECT_REQUEST_ID, "on_connect_request"),
+        ):
+            self._signals_manager._name_state(event_id, "server event", event)
         self._on_connect: Callable[[str], Any] | None = None
         self._on_disconnect: Callable[[], Any] | None = None
         self._on_client_message: Callable[[str], Any] | None = None
@@ -433,16 +443,17 @@ class StateServerBase[T: StatesBase]:
         path = self._server.web_path()
         return None if path is None else Path(path)
 
-    def set_error_handler(self, error_handler: Callable[[Exception], None] | None) -> None:
-        """Set the handler for callback and signal-worker errors.
+    def set_error_handler(self, error_handler: Callable[[CallbackError], None] | None) -> None:
+        """Set the handler for failed callbacks.
 
-        The default handler logs each error with its traceback to the
-        ``egui_states`` logger, where the server's other diagnostics go. A
-        handler that raises does not stop the worker: its exception is logged
-        as an error instead.
+        The handler receives a :class:`CallbackError` that names the state and
+        the call, with the raised exception as its cause. The default handler
+        logs it with the cause's traceback to the ``egui_states`` logger,
+        where the server's other diagnostics go. A handler that raises does
+        not stop the worker: its exception is logged as an error instead.
 
         Args:
-            error_handler (Callable[[Exception], None] | None): Handler to
+            error_handler (Callable[[CallbackError], None] | None): Handler to
                 install, or ``None`` to restore the default.
         """
         self._signals_manager.set_error_handler(error_handler)
@@ -531,9 +542,11 @@ class StateServerBase[T: StatesBase]:
             return
         accept = False
         try:
-            accept = func is not None and bool(func(ConnectRequest(request)))
+            # A callback that raises is reported and refuses the client.
+            accept = func is not None and bool(
+                self._signals_manager._invoke(_ON_CONNECT_REQUEST_ID, func, ConnectRequest(request))
+            )
         finally:
-            # An exception refuses the client; the worker then reports it.
             request.answer(accept)
 
     def on_client_message[F: Callable[[str], Any] | None](self, func: F) -> F:
