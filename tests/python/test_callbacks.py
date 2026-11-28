@@ -1,8 +1,10 @@
 # ruff: noqa: D103
 """Callback registration, delivery, and removal through generated state handles."""
 
+import logging
 import threading
 import time
+from typing import override
 import weakref
 
 import pytest
@@ -418,6 +420,53 @@ def test_failing_error_handler_does_not_stop_dispatch(server_bundle):
         unexpected.clear()
     finally:
         server.set_error_handler(unexpected.append)
+
+
+class _RaisingLogHandler(logging.Handler):
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        raise OSError("log storage is gone")
+
+
+def test_failing_logging_does_not_stop_dispatch(server_bundle, capsys):
+    """Logging does not catch what a handler raises; the worker must survive it."""
+    server, states, unexpected = server_bundle
+    received = []
+
+    def broken(value):
+        raise ValueError(f"bad {value}")
+
+    # The default handler logs the error, and logging the error raises.
+    server.set_error_handler(None)
+    raising = _RaisingLogHandler()
+    logger = logging.getLogger("egui_states")
+    logger.addHandler(raising)
+    states.values.title.signal_set_to_queue()
+    states.values.title.connect(broken)
+    states.values.title.connect(received.append)
+    try:
+        states.values.title.set("one", set_signal=True)
+        states.values.title.set("two", set_signal=True)
+        drain_callbacks(states)
+        assert received == ["one", "two"]
+    finally:
+        logger.removeHandler(raising)
+        server.set_error_handler(unexpected.append)
+    # The fixture's log collector ran before the raising handler.
+    unexpected.clear()
+
+    # Neither error is lost: they are written to stderr instead.
+    err = capsys.readouterr().err
+    for value in ("one", "two"):
+        assert "egui_states: Callback error in Value root.values.title: " in err
+        assert f"('{value}') raised ValueError: bad {value}\n" in err
+    assert err.count("(not logged: logging raised OSError: log storage is gone)") == 2
+
+    # The worker and the state's claim are still alive.
+    states.values.title.disconnect(broken)
+    states.values.title.set("three", set_signal=True)
+    drain_callbacks(states)
+    assert received == ["one", "two", "three"]
 
 
 def test_single_mode_signal_coalesces_while_its_callback_runs(server_bundle):

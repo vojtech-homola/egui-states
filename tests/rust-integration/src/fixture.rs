@@ -728,15 +728,21 @@ impl Fixture {
 
     /// Waits for a logged warning containing `text`.
     pub fn assert_warning(&self, text: &str) {
+        self.wait_for_log(log::Level::Warn, text);
+    }
+
+    /// Waits for a message logged at `level` containing `text`, and returns
+    /// it.
+    pub fn wait_for_log(&self, level: log::Level, text: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let warnings = logged(log::Level::Warn, self.logged_before);
-            if warnings.iter().any(|w| w.contains(text)) {
-                break;
+            let messages = logged(level, self.logged_before);
+            if let Some(message) = messages.iter().find(|m| m.contains(text)) {
+                return message.clone();
             }
             assert!(
                 Instant::now() < deadline,
-                "no warning containing {text:?}: {warnings:?}"
+                "no {level} message containing {text:?}: {messages:?}"
             );
             std::thread::sleep(Duration::from_millis(5));
         }

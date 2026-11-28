@@ -87,6 +87,8 @@ impl ChangedInner {
         // released when the worker passes the id back.
     }
 
+    /// Stores a change of `id`. Gives `value` back if `id` is not
+    /// registered, so the change is dropped.
     fn set(
         &mut self,
         id: u64,
@@ -94,9 +96,9 @@ impl ChangedInner {
         previous: Option<Bytes>,
         attachment: Option<Attachment>,
         event: &Event,
-    ) {
+    ) -> Option<Bytes> {
         if !self.registered.contains_key(&id) {
-            return;
+            return Some(value);
         }
 
         match self.values.entry(id) {
@@ -139,6 +141,7 @@ impl ChangedInner {
         if !self.blocked_list.contains(&id) {
             event.set_one();
         }
+        None
     }
 
     /// Drops the pending changes of `id` and keeps its mode: an empty queue
@@ -398,10 +401,15 @@ impl SignalsManager {
     /// callback. Without one it is logged as a warning: the message is how a
     /// client reports its errors, and they must not get lost.
     pub(crate) fn client_message(&self, message: Bytes) {
-        if self.is_registered(CLIENT_MESSAGE_ID) {
-            self.set(CLIENT_MESSAGE_ID, message);
+        // Checked and stored under one lock: a callback unregistered in
+        // between would drop the message without a warning.
+        let Some(message) =
+            self.values
+                .lock()
+                .set(CLIENT_MESSAGE_ID, message, None, None, &self.event)
+        else {
             return;
-        }
+        };
         match deserialize_value::<String>(&message) {
             Ok((text, _)) => self.warning(format_args!("the client reported: {text}")),
             Err(()) => self.warning("the client sent a message that cannot be read"),
@@ -836,8 +844,15 @@ mod tests {
         manager.set_register(CLIENT_MESSAGE_ID, true, false);
         manager.client_message(report.clone());
         let (id, delivered, _) = next(&manager, Some(LOGGING_ID));
-        assert_eq!((id, delivered), (CLIENT_MESSAGE_ID, report));
+        assert_eq!((id, delivered), (CLIENT_MESSAGE_ID, report.clone()));
         assert!(manager.try_claim(Some(CLIENT_MESSAGE_ID)).is_none());
+
+        // Once the callback is gone, the messages are logged again.
+        manager.set_register(CLIENT_MESSAGE_ID, false, false);
+        manager.client_message(report);
+        let (id, _, _) = next(&manager, None);
+        assert_eq!(id, LOGGING_ID);
+        assert!(manager.try_claim(Some(LOGGING_ID)).is_none());
     }
 
     /// Queue mode survives a disconnect: changes after the reconnect are all

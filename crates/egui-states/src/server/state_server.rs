@@ -925,25 +925,23 @@ fn run_signal_worker(inner: Weak<ServerInner>, signals: CoreSignalsManager) {
             let (value, replaced) = (data.clone(), previous.clone());
             let result = catch_unwind(AssertUnwindSafe(|| (entry.callback)(value, replaced)));
             let (state, location) = (&entry.state.label, entry.location);
-            // Shown only for a failure, so a callback that succeeds pays nothing.
-            let argument = || {
-                entry
-                    .argument_text(&data, previous.as_deref())
-                    .map(|text| format!(" for {text}"))
-                    .unwrap_or_default()
-            };
+            // Read only when the message is written, so neither a callback
+            // that succeeds nor a failure nobody logs pays for it.
+            let argument =
+                std::fmt::from_fn(|f| match entry.argument_text(&data, previous.as_deref()) {
+                    Some(text) => write!(f, " for {text}"),
+                    None => Ok(()),
+                });
             match result {
                 Ok(Ok(())) => {}
                 Ok(Err(CallbackFailure::Returned(error))) => signals.error(format_args!(
-                    "Callback error in {state}: callback at {location} failed{}: {error}",
-                    argument()
+                    "Callback error in {state}: callback at {location} failed{argument}: {error}"
                 )),
                 Ok(Err(CallbackFailure::Decode(error))) => signals.error(format_args!(
                     "Callback error in {state}: its value could not be decoded: {error}"
                 )),
                 Err(payload) => signals.error(format_args!(
-                    "Callback error in {state}: callback at {location} panicked{}: {}",
-                    argument(),
+                    "Callback error in {state}: callback at {location} panicked{argument}: {}",
                     panic_message(payload.as_ref())
                 )),
             }
@@ -1858,6 +1856,58 @@ mod tests {
             " failed: not running",
         );
         assert!(error.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    /// The value of a failed callback is read for the message only when
+    /// someone logs it.
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_failure_nobody_logs_does_not_read_the_value() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::server::Signal;
+        use crate::typed::ObjectType;
+
+        static DESCRIBED: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Serialize, Deserialize)]
+        struct Counted(u32);
+
+        unsafe impl crate::Typed for Counted {
+            fn get_type() -> ObjectType {
+                DESCRIBED.fetch_add(1, Ordering::SeqCst);
+                ObjectType::U32
+            }
+        }
+
+        // No logger is installed until this test installs one.
+        if crate::test_support::isolated() {
+            return;
+        }
+        let mut options = ServerOptions::new();
+        options.signal_workers = 1;
+        let server = StateServer::with_options(options).unwrap();
+        let signal = Signal::<Counted>::new(&server, "root.counted", true).unwrap();
+        let _failing = signal.connect(|_| Err("cannot count".into()));
+        // Runs after the failure of the first is reported.
+        let (done, ran) = std::sync::mpsc::channel();
+        let _after = signal.connect(move |_| done.send(()).unwrap());
+        server.start_signal_workers();
+
+        let described = DESCRIBED.load(Ordering::SeqCst);
+        signal.emit(Counted(1)).unwrap();
+        ran.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(DESCRIBED.load(Ordering::SeqCst), described);
+
+        let error = crate::test_support::server_logs(log::Level::Error);
+        signal.emit(Counted(2)).unwrap();
+        ran.recv_timeout(Duration::from_secs(5)).unwrap();
+        let message = error.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            message.ends_with(" failed for 2: cannot count"),
+            "{message}"
+        );
+        assert!(DESCRIBED.load(Ordering::SeqCst) > described);
     }
 
     /// Callbacks of one state run one at a time and in order, even when other
@@ -2958,8 +3008,20 @@ mod connection_tests {
             "the refusal waited for the timeout"
         );
         assert_eq!(client.last_reason(), Some(CloseReason::Refused));
-        let message = error.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(message.contains("panicked"), "{message}");
+        // The client is refused before the worker reports the panic, so other
+        // errors may come first.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut logged = Vec::new();
+        while !logged
+            .iter()
+            .any(|message: &String| message.contains("panicked"))
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match error.recv_timeout(left) {
+                Ok(message) => logged.push(message),
+                Err(_) => panic!("no panic was logged: {logged:?}"),
+            }
+        }
         server.stop();
     }
 

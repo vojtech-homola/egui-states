@@ -1,6 +1,7 @@
 """Internal callback dispatch used by generated Python state servers."""
 
 import reprlib
+import sys
 import threading
 import weakref
 from collections.abc import Callable
@@ -89,6 +90,23 @@ def _exception(error: BaseException) -> str:
     except Exception:
         message = ""
     return f"{type(error).__name__}: {message}" if message else type(error).__name__
+
+
+def _write_stderr(error: CallbackError, logging_error: Exception) -> None:
+    """Write an error that could not be logged to stderr, without raising.
+
+    Args:
+        error (CallbackError): The failed callback.
+        logging_error (Exception): What logging it raised.
+    """
+    try:
+        stream = sys.stderr
+        if stream is not None:
+            stream.write(f"egui_states: {error}\n(not logged: logging raised {_exception(logging_error)})\n")
+            stream.flush()
+    except Exception:
+        # Nowhere is left to report it; the worker must go on.
+        pass
 
 
 def _run(manager_ref: "weakref.ref[SignalsManager]", server: StateServerCore) -> None:
@@ -247,7 +265,9 @@ class SignalsManager:
         """Pass an error to the error handler without allowing it to stop the worker.
 
         A handler that raises is logged as an error with the error it was
-        given, so neither of the two is lost.
+        given, so neither of the two is lost. Logging does not catch what a
+        logging handler raises, so when logging fails as well, both are
+        written to stderr instead.
 
         Args:
             error (CallbackError): The failed callback.
@@ -255,7 +275,10 @@ class SignalsManager:
         try:
             self._error_handler(error)
         except Exception:
-            logger.exception("The error handler failed for: %s", error)
+            try:
+                logger.exception("The error handler failed for: %s", error)
+            except Exception as logging_error:
+                _write_stderr(error, logging_error)
 
     def _dispatch(self, value_id: int, arg: Any, has_previous: bool, previous: Any) -> None:
         """Invoke the callbacks registered for one claimed event.

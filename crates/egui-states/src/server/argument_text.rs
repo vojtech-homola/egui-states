@@ -142,6 +142,7 @@ impl<'a> Reader<'a> {
                     MAX_ITEMS,
                     level,
                     show,
+                    false,
                     |reader, index, level, show| reader.value(&items[index as usize], level, show),
                 )?;
                 if show && count == 1 && level > 0 {
@@ -158,6 +159,7 @@ impl<'a> Reader<'a> {
                     MAX_ITEMS,
                     level,
                     show,
+                    true,
                     |reader, _, level, show| reader.value(item, level, show),
                 )
             }
@@ -170,6 +172,7 @@ impl<'a> Reader<'a> {
                     MAX_ITEMS,
                     level,
                     show,
+                    true,
                     |reader, _, level, show| reader.value(item, level, show),
                 )
             }
@@ -182,6 +185,7 @@ impl<'a> Reader<'a> {
                     MAX_ENTRIES,
                     level,
                     show,
+                    true,
                     |reader, _, level, show| {
                         reader.value(key, level, show)?;
                         reader.push(show, ": ");
@@ -205,6 +209,7 @@ impl<'a> Reader<'a> {
                             usize::MAX,
                             level,
                             show,
+                            false,
                             |reader, index, level, show| {
                                 reader.value(&items[index as usize], level, show)
                             },
@@ -251,6 +256,7 @@ impl<'a> Reader<'a> {
             usize::MAX,
             level,
             show,
+            false,
             |reader, index, level, show| {
                 let (name, field_type) = &fields[index as usize];
                 reader.push(show, name);
@@ -262,7 +268,9 @@ impl<'a> Reader<'a> {
 
     /// Reads the `count` items of a container whose opening was written,
     /// showing the first `limit` of them if the container shows its contents,
-    /// and writes `close`.
+    /// and writes `close`. `uniform` tells that all items have one type, as in
+    /// a list, a vector or a map, and not each its own, as in a tuple.
+    #[allow(clippy::too_many_arguments)]
     fn items(
         &mut self,
         close: &str,
@@ -270,6 +278,7 @@ impl<'a> Reader<'a> {
         limit: usize,
         level: usize,
         show: bool,
+        uniform: bool,
         mut item: impl FnMut(&mut Self, u64, usize, bool) -> Option<()>,
     ) -> Option<()> {
         let open = show && level > 0;
@@ -286,9 +295,11 @@ impl<'a> Reader<'a> {
             }
             let before = self.data.len();
             item(self, index, level.saturating_sub(1), shown)?;
-            // An item of no bytes has a type of no bytes, so the hidden rest
-            // need not be read, however many the count claims.
-            if !shown && self.data.len() == before {
+            // An item of no bytes has a type of no bytes, so when all items
+            // have that type the hidden rest need not be read, however many
+            // the count claims. The items of a tuple or a struct each have
+            // their own type, and their count is that of the type.
+            if uniform && !shown && self.data.len() == before {
                 break;
             }
         }
@@ -333,12 +344,30 @@ mod tests {
         }
     }
 
-    #[derive(Serialize)]
+    #[derive(Clone, Serialize)]
     struct Marker {}
 
     unsafe impl Typed for Marker {
         fn get_type() -> ObjectType {
             ObjectType::Struct("Marker".into(), vec![])
+        }
+    }
+
+    #[derive(Clone, Serialize)]
+    struct Item {
+        marker: Marker,
+        value: u8,
+    }
+
+    unsafe impl Typed for Item {
+        fn get_type() -> ObjectType {
+            ObjectType::Struct(
+                "Item".into(),
+                vec![
+                    ("marker".into(), Marker::get_type()),
+                    ("value".into(), ObjectType::U8),
+                ],
+            )
         }
     }
 
@@ -541,5 +570,43 @@ mod tests {
         data.extend(postcard::to_stdvec(&1_u8).unwrap());
         data.extend(postcard::to_stdvec(&u64::MAX).unwrap());
         assert_eq!(argument_text(&nested, &data).as_deref(), Some("[[[…]]]"));
+    }
+
+    /// The fields of a tuple, a struct or a variant each have their own type,
+    /// so a hidden one of no bytes does not end the reading of the others.
+    #[test]
+    fn hidden_fields_after_one_of_no_bytes_are_read() {
+        assert_eq!(
+            shown(&(vec![((), 9_u8)], vec![11_u8; 8])),
+            "([(…)], [11, 11, 11, 11, 11, 11, …])"
+        );
+        let item = Item {
+            marker: Marker {},
+            value: 1,
+        };
+        assert_eq!(
+            shown(&vec![item.clone(); 7]),
+            "[Item { marker: Marker, value: 1 }, Item { marker: Marker, value: 1 }, \
+             Item { marker: Marker, value…"
+        );
+        assert_eq!(shown(&(vec![vec![item]], Vec::<u8>::new())), "([[…]], [])");
+        assert_eq!(
+            shown(&(1, 2, 3, 4, 5, 6, Marker {}, 7)),
+            "(1, 2, 3, 4, 5, 6, …)"
+        );
+
+        let variant = ObjectType::DataEnum(
+            "Tagged".into(),
+            vec![(
+                "Value".into(),
+                VariantFields::Tuple(vec![ObjectType::Empty, ObjectType::U8]),
+            )],
+        );
+        let nested = ObjectType::Vec(Box::new(ObjectType::Vec(Box::new(variant))));
+        // One vector of one vector of `Value((), 5)`.
+        assert_eq!(
+            argument_text(&nested, &[1, 1, 0, 5]).as_deref(),
+            Some("[[Value(…)]]")
+        );
     }
 }
