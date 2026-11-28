@@ -15,6 +15,7 @@
 //! dropped.
 
 mod admission;
+mod argument_text;
 mod callbacks;
 mod collections;
 mod data;
@@ -31,6 +32,7 @@ pub use crate::file_transfer::{
 pub use crate::server_core::admission::ClientPolicy;
 pub use admission::ConnectRequest;
 pub use callbacks::CallbackHandle;
+pub use callbacks::CallbackResult;
 pub use collections::{MapState, VecState};
 pub use data::{Data, DataElement, DataMulti, DataMultiTake, DataTake, HeaderValue};
 pub use error::{Result, ServerError};

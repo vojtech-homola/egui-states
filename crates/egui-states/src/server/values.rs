@@ -1,6 +1,7 @@
 //! Server handles for synchronized scalar values and events.
 
 use std::marker::PhantomData;
+use std::panic::Location;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::Typed;
 use crate::server_core::states::value::{SignalCore, ValueCore, ValueStaticCore, ValueTakeCore};
 
-use super::callbacks::CallbackHandle;
+use super::callbacks::{CallbackHandle, CallbackResult};
 use super::state_server::{StateServer, WeakServer, deserialize_bytes, serialize_bytes};
 use super::{Result, ServerError};
 
@@ -105,8 +106,17 @@ where
     /// Registers a callback for signaled changes from either peer.
     ///
     /// Retain the returned handle to keep the callback connected.
-    pub fn connect(&self, callback: impl Fn(T) + Send + Sync + 'static) -> CallbackHandle {
-        self.server.add_typed_callback(self.id, callback)
+    ///
+    /// The callback may return nothing or a [`Result`]; the server logs an
+    /// error it returns or a panic with the value it received, see
+    /// [`CallbackResult`].
+    #[track_caller]
+    pub fn connect<R: CallbackResult>(
+        &self,
+        callback: impl Fn(T) -> R + Send + Sync + 'static,
+    ) -> CallbackHandle {
+        self.server
+            .add_typed_callback(self.id, Location::caller(), callback)
     }
 
     /// Connects a callback that also receives the value being replaced.
@@ -114,11 +124,13 @@ where
     /// The previous value is the one the callback was last notified about, not
     /// necessarily the immediate predecessor: in single mode successive changes
     /// coalesce, so `a -> b -> c` delivering only `c` reports `(c, a)`.
-    pub fn connect_previous(
+    #[track_caller]
+    pub fn connect_previous<R: CallbackResult>(
         &self,
-        callback: impl Fn(T, T) + Send + Sync + 'static,
+        callback: impl Fn(T, T) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.server.add_typed_callback_previous(self.id, callback)
+        self.server
+            .add_typed_callback_previous(self.id, Location::caller(), callback)
     }
 }
 
@@ -203,7 +215,7 @@ where
 /// Event that does not retain a value.
 ///
 /// Client emissions arrive at callbacks registered with [`Self::connect`]. On
-/// the server, [`Self::set`] emits directly to those local callbacks; it does
+/// the server, [`Self::emit`] emits directly to those local callbacks; it does
 /// not send an event to the client.
 pub struct Signal<T> {
     server: WeakServer,
@@ -270,21 +282,19 @@ where
 {
     /// Registers a value-taking callback and returns its owning handle.
     ///
-    /// Retain the returned handle to keep the callback connected.
-    pub fn connect(&self, callback: impl Fn(T) + Send + Sync + 'static) -> CallbackHandle {
-        self.server.add_typed_callback(self.id, callback)
-    }
-}
-
-impl Signal<()> {
-    /// Registers a no-argument callback for a unit-valued signal.
+    /// Retain the returned handle to keep the callback connected. A callback
+    /// of a `Signal<()>` takes the unit value: `signal.connect(|()| ...)`.
     ///
-    /// Retain the returned handle to keep the callback connected.
-    pub fn connect_empty(&self, callback: impl Fn() + Send + Sync + 'static) -> CallbackHandle {
-        self.server.add_raw_callback(self.id, move |_, _| {
-            callback();
-            Ok(())
-        })
+    /// The callback may return nothing or a [`Result`]; the server logs an
+    /// error it returns or a panic with the value it received, see
+    /// [`CallbackResult`].
+    #[track_caller]
+    pub fn connect<R: CallbackResult>(
+        &self,
+        callback: impl Fn(T) -> R + Send + Sync + 'static,
+    ) -> CallbackHandle {
+        self.server
+            .add_typed_callback(self.id, Location::caller(), callback)
     }
 }
 

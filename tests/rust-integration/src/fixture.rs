@@ -494,7 +494,7 @@ impl Fixture {
                 .states
                 .signals
                 .empty_signal
-                .connect_empty(move || record.lock().unwrap().push("empty".into())),
+                .connect(move |()| record.lock().unwrap().push("empty".into())),
         );
         let record = signals.clone();
         callbacks.push(

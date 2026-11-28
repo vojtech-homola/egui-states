@@ -107,6 +107,16 @@ def on_count(count: int) -> None:
 server.states.count.disconnect(on_count)  # when it is no longer needed
 ```
 
+On a Rust server, `connect` returns a handle that keeps the callback
+connected until it is dropped. A callback returns nothing, or the `Result` of
+the server methods it calls; an error it returns is
+[logged](#logging) with its state:
+
+```rust
+let total = server.states.total.clone();
+let _on_count = server.states.count.connect(move |count| total.set(count * 2));
+```
+
 The client repaints the UI after the server changes a state, once per
 received batch of changes; see
 [repaints](docs/architecture.md#repaints-and-runtimes).
@@ -432,12 +442,15 @@ failed TLS handshake.
   (`RUST_LOG=egui_states=warn`), `fern` or `tracing-subscriber`, and nowhere
   without one.
 
-A callback that fails is logged as an error: in Python with the state, the
-call with its arguments (shortened) and the traceback, in Rust with the panic
-message:
+A callback that fails is logged as an error that names its state. In Python
+it shows the call with its arguments (shortened), followed by the traceback;
+in Rust it shows where the callback was connected, the value it received
+(shortened, and read from the received bytes, so state types need no `Debug`)
+and the error it returned, or its panic message:
 
 ```text
 Callback error in Value root.values.title: on_title('hello') raised ValueError: bad title
+Callback error in Value root.values.title: callback at src/callbacks.rs:118:32 failed for "hello": value is too large
 ```
 
 A Python server can take these errors itself with `error_handler`, for example

@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::file_transfer::TransferError;
+
 /// Result type returned by the native server API.
 pub type Result<T> = std::result::Result<T, ServerError>;
 
@@ -45,5 +47,12 @@ impl From<String> for ServerError {
 impl From<&str> for ServerError {
     fn from(value: &str) -> Self {
         Self::new(value)
+    }
+}
+
+/// A failed transfer call ends a server callback like any other error.
+impl From<TransferError> for ServerError {
+    fn from(value: TransferError) -> Self {
+        Self::new(value.to_string())
     }
 }

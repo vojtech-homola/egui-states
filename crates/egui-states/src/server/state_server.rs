@@ -1,8 +1,9 @@
 //! Native server lifecycle and callback-worker management.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak, mpsc};
 use std::thread;
@@ -36,7 +37,10 @@ use crate::server_core::states::vec::ValueList as CoreVec;
 use crate::{ObjectType, Typed};
 
 use super::ConnectRequest;
-use super::callbacks::{CallbackHandle, CallbackRegistry};
+use super::callbacks::{
+    Argument, CallbackFailure, CallbackHandle, CallbackRegistry, CallbackResult, Describe,
+    StateName,
+};
 use super::data::DataElement;
 use super::{Result, ServerError, ServerOptions};
 
@@ -60,6 +64,10 @@ pub(super) struct ServerInner {
     pub(super) server: RwLock<CoreServer>,
     pub(super) signals: CoreSignalsManager,
     pub(super) callbacks: CallbackRegistry,
+    /// Kind and path of every state that takes callbacks, such as
+    /// `Value root.values.title`, and how it describes its value, if its
+    /// callbacks receive one, for the messages of their failures.
+    names: Mutex<HashMap<u64, StateName>>,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     /// Disconnects once every signal worker has dropped its sender, i.e. once
     /// all of them have returned. Used to bound teardown without `join`ing.
@@ -158,6 +166,25 @@ impl StateServer {
                 server: RwLock::new(server),
                 signals,
                 callbacks: CallbackRegistry::new(),
+                names: Mutex::new(
+                    [
+                        (ON_CONNECT_ID, "server event on_connect", true),
+                        (ON_DISCONNECT_ID, "server event on_disconnect", false),
+                        (CLIENT_MESSAGE_ID, "server event on_client_message", true),
+                        (
+                            ON_CONNECT_REQUEST_ID,
+                            "server event on_connect_request",
+                            false,
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(id, name, text)| {
+                        let describe = text.then_some(String::get_type as Describe);
+                        let label = name.into();
+                        (id, StateName { label, describe })
+                    })
+                    .collect(),
+                ),
                 workers: Mutex::new(Vec::new()),
                 worker_exit: Mutex::new(None),
                 worker_count: options.signal_workers.max(1),
@@ -322,17 +349,24 @@ impl StateServer {
     /// Registers a callback receiving the remote address after a client connects.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
-    pub fn on_connect(&self, callback: impl Fn(String) + Send + Sync + 'static) -> CallbackHandle {
-        self.add_typed_callback(ON_CONNECT_ID, callback)
+    #[track_caller]
+    pub fn on_connect<R: CallbackResult>(
+        &self,
+        callback: impl Fn(String) -> R + Send + Sync + 'static,
+    ) -> CallbackHandle {
+        self.add_typed_callback(ON_CONNECT_ID, Location::caller(), callback)
     }
 
     /// Registers a callback invoked when the client disconnects.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
-    pub fn on_disconnect(&self, callback: impl Fn() + Send + Sync + 'static) -> CallbackHandle {
-        self.add_raw_callback(ON_DISCONNECT_ID, move |_, _| {
-            callback();
-            Ok(())
+    #[track_caller]
+    pub fn on_disconnect<R: CallbackResult>(
+        &self,
+        callback: impl Fn() -> R + Send + Sync + 'static,
+    ) -> CallbackHandle {
+        self.add_raw_callback(ON_DISCONNECT_ID, Location::caller(), move |_, _| {
+            returned(callback())
         })
     }
 
@@ -357,12 +391,13 @@ impl StateServer {
     ///
     /// Retain the returned handle; dropping it unregisters the callback and
     /// returns the decision to the client policy.
+    #[track_caller]
     pub fn on_connect_request(
         &self,
         callback: impl Fn(&ConnectRequest) -> bool + Send + Sync + 'static,
     ) -> CallbackHandle {
         let signals = self.inner.signals.clone();
-        self.add_raw_callback(ON_CONNECT_REQUEST_ID, move |_, _| {
+        self.add_raw_callback(ON_CONNECT_REQUEST_ID, Location::caller(), move |_, _| {
             let Some(request) = signals
                 .attachment(ON_CONNECT_REQUEST_ID)
                 .and_then(|attachment| attachment.downcast::<Request>().ok())
@@ -395,77 +430,111 @@ impl StateServer {
     /// send. Without a callback, the server logs each message as a warning.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
-    pub fn on_client_message(
+    #[track_caller]
+    pub fn on_client_message<R: CallbackResult>(
         &self,
-        callback: impl Fn(String) + Send + Sync + 'static,
+        callback: impl Fn(String) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.add_typed_callback(CLIENT_MESSAGE_ID, callback)
+        self.add_typed_callback(CLIENT_MESSAGE_ID, Location::caller(), callback)
     }
 
-    pub(super) fn add_typed_callback<T>(
+    /// Records what the state `id` is and how it describes its value, for
+    /// the messages of its callbacks' failures.
+    fn name_state(&self, id: u64, kind: &str, name: &str, describe: Option<Describe>) {
+        self.inner.names.lock().insert(
+            id,
+            StateName {
+                label: format!("{kind} {name}").into(),
+                describe,
+            },
+        );
+    }
+
+    /// Registers `callback` for the decoded value of `value_id`. `location`
+    /// is where the application connected it.
+    pub(super) fn add_typed_callback<T, R>(
         &self,
         value_id: u64,
-        callback: impl Fn(T) + Send + Sync + 'static,
+        location: &'static Location<'static>,
+        callback: impl Fn(T) -> R + Send + Sync + 'static,
     ) -> CallbackHandle
     where
         T: for<'a> Deserialize<'a> + Send + 'static,
+        R: CallbackResult,
     {
-        self.add_raw_callback(value_id, move |data, _previous| {
-            let value = deserialize_bytes::<T>(&data)?;
-            callback(value);
-            Ok(())
-        })
+        self.add_callback_inner(
+            value_id,
+            location,
+            move |data, _previous| {
+                let value = deserialize_bytes::<T>(&data).map_err(CallbackFailure::Decode)?;
+                returned(callback(value))
+            },
+            Argument::Value,
+        )
     }
 
     /// Like [`Self::add_typed_callback`], but the callback also receives the value that
     /// was replaced. Both are decoded as `T`: a state carries one `type_id`, so the new
     /// and previous values always share a type.
-    pub(super) fn add_typed_callback_previous<T>(
+    pub(super) fn add_typed_callback_previous<T, R>(
         &self,
         value_id: u64,
-        callback: impl Fn(T, T) + Send + Sync + 'static,
+        location: &'static Location<'static>,
+        callback: impl Fn(T, T) -> R + Send + Sync + 'static,
     ) -> CallbackHandle
     where
         T: for<'a> Deserialize<'a> + Send + 'static,
+        R: CallbackResult,
     {
-        self.add_raw_callback_previous(value_id, move |data, previous| {
-            let Some(previous) = previous else {
-                return Ok(());
-            };
-            let value = deserialize_bytes::<T>(&data)?;
-            let previous = deserialize_bytes::<T>(&previous)?;
-            callback(value, previous);
-            Ok(())
-        })
+        self.add_callback_inner(
+            value_id,
+            location,
+            move |data, previous| {
+                let Some(previous) = previous else {
+                    return Ok(());
+                };
+                let value = deserialize_bytes::<T>(&data).map_err(CallbackFailure::Decode)?;
+                let previous =
+                    deserialize_bytes::<T>(&previous).map_err(CallbackFailure::Decode)?;
+                returned(callback(value, previous))
+            },
+            Argument::Pair,
+        )
     }
 
     pub(super) fn add_raw_callback(
         &self,
         value_id: u64,
-        callback: impl Fn(Bytes, Option<Bytes>) -> Result<()> + Send + Sync + 'static,
+        location: &'static Location<'static>,
+        callback: impl Fn(Bytes, Option<Bytes>) -> RawResult + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.add_callback_inner(value_id, callback, false)
-    }
-
-    fn add_raw_callback_previous(
-        &self,
-        value_id: u64,
-        callback: impl Fn(Bytes, Option<Bytes>) -> Result<()> + Send + Sync + 'static,
-    ) -> CallbackHandle {
-        self.add_callback_inner(value_id, callback, true)
+        self.add_callback_inner(value_id, location, callback, Argument::None)
     }
 
     fn add_callback_inner(
         &self,
         value_id: u64,
-        callback: impl Fn(Bytes, Option<Bytes>) -> Result<()> + Send + Sync + 'static,
-        wants_previous: bool,
+        location: &'static Location<'static>,
+        callback: impl Fn(Bytes, Option<Bytes>) -> RawResult + Send + Sync + 'static,
+        argument: Argument,
     ) -> CallbackHandle {
+        let state = self
+            .inner
+            .names
+            .lock()
+            .get(&value_id)
+            .cloned()
+            .unwrap_or_else(|| StateName {
+                label: format!("state with id {value_id}").into(),
+                describe: None,
+            });
         let callback_id = self.inner.callbacks.add(
             &self.inner.signals,
             value_id,
             Arc::new(callback),
-            wants_previous,
+            state,
+            location,
+            argument,
         );
         CallbackHandle {
             server: Arc::downgrade(&self.inner),
@@ -526,6 +595,7 @@ impl StateServer {
         let id = server
             .add_value(&name, type_id, data, queue)
             .map_err(ServerError::new)?;
+        self.name_state(id, "Value", &name, Some(T::get_type));
         let value = server.get_value(id).ok_or_else(|| {
             ServerError::new(format!("value not found after registration: {name}"))
         })?;
@@ -576,6 +646,7 @@ impl StateServer {
         let id = server
             .add_signal(&name, type_id, queue)
             .map_err(ServerError::new)?;
+        self.name_state(id, "Signal", &name, Some(T::get_type));
         let value = server.get_signal(id).ok_or_else(|| {
             ServerError::new(format!("signal not found after registration: {name}"))
         })?;
@@ -679,6 +750,8 @@ impl StateServer {
             server.add_upload(&name, meta_type)
         }
         .map_err(ServerError::new)?;
+        let kind = if download { "Download" } else { "Upload" };
+        self.name_state(id, kind, &name, None);
         Ok((id, server.transfers().clone(), self.inner.signals.clone()))
     }
 
@@ -773,30 +846,34 @@ impl WeakServer {
         self.0.upgrade().map(|inner| StateServer { inner })
     }
 
-    pub(super) fn add_typed_callback<T>(
+    pub(super) fn add_typed_callback<T, R>(
         &self,
         value_id: u64,
-        callback: impl Fn(T) + Send + Sync + 'static,
+        location: &'static Location<'static>,
+        callback: impl Fn(T) -> R + Send + Sync + 'static,
     ) -> CallbackHandle
     where
         T: for<'a> Deserialize<'a> + Send + 'static,
+        R: CallbackResult,
     {
         match self.upgrade() {
-            Some(server) => server.add_typed_callback(value_id, callback),
+            Some(server) => server.add_typed_callback(value_id, location, callback),
             None => CallbackHandle::detached(value_id),
         }
     }
 
-    pub(super) fn add_typed_callback_previous<T>(
+    pub(super) fn add_typed_callback_previous<T, R>(
         &self,
         value_id: u64,
-        callback: impl Fn(T, T) + Send + Sync + 'static,
+        location: &'static Location<'static>,
+        callback: impl Fn(T, T) -> R + Send + Sync + 'static,
     ) -> CallbackHandle
     where
         T: for<'a> Deserialize<'a> + Send + 'static,
+        R: CallbackResult,
     {
         match self.upgrade() {
-            Some(server) => server.add_typed_callback_previous(value_id, callback),
+            Some(server) => server.add_typed_callback_previous(value_id, location, callback),
             None => CallbackHandle::detached(value_id),
         }
     }
@@ -804,10 +881,11 @@ impl WeakServer {
     pub(super) fn add_raw_callback(
         &self,
         value_id: u64,
-        callback: impl Fn(Bytes, Option<Bytes>) -> Result<()> + Send + Sync + 'static,
+        location: &'static Location<'static>,
+        callback: impl Fn(Bytes, Option<Bytes>) -> RawResult + Send + Sync + 'static,
     ) -> CallbackHandle {
         match self.upgrade() {
-            Some(server) => server.add_raw_callback(value_id, callback),
+            Some(server) => server.add_raw_callback(value_id, location, callback),
             None => CallbackHandle::detached(value_id),
         }
     }
@@ -844,23 +922,41 @@ fn run_signal_worker(inner: Weak<ServerInner>, signals: CoreSignalsManager) {
         drop(server);
 
         for entry in callbacks.iter() {
-            let data = data.clone();
-            let previous = previous.clone();
-            let result = catch_unwind(AssertUnwindSafe(|| (entry.callback)(data, previous)));
+            let (value, replaced) = (data.clone(), previous.clone());
+            let result = catch_unwind(AssertUnwindSafe(|| (entry.callback)(value, replaced)));
+            let (state, location) = (&entry.state.label, entry.location);
+            // Shown only for a failure, so a callback that succeeds pays nothing.
+            let argument = || {
+                entry
+                    .argument_text(&data, previous.as_deref())
+                    .map(|text| format!(" for {text}"))
+                    .unwrap_or_default()
+            };
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => signals.error(format_args!(
-                    "callback {} for value {value_id} failed: {error}",
-                    entry.id
+                Ok(Err(CallbackFailure::Returned(error))) => signals.error(format_args!(
+                    "Callback error in {state}: callback at {location} failed{}: {error}",
+                    argument()
+                )),
+                Ok(Err(CallbackFailure::Decode(error))) => signals.error(format_args!(
+                    "Callback error in {state}: its value could not be decoded: {error}"
                 )),
                 Err(payload) => signals.error(format_args!(
-                    "callback {} for value {value_id} panicked: {}",
-                    entry.id,
+                    "Callback error in {state}: callback at {location} panicked{}: {}",
+                    argument(),
                     panic_message(payload.as_ref())
                 )),
             }
         }
     }
+}
+
+/// What a registered callback returns to its worker.
+pub(super) type RawResult = std::result::Result<(), CallbackFailure>;
+
+/// What the application's callback returned, for its worker.
+pub(super) fn returned(result: impl CallbackResult) -> RawResult {
+    result.into_result().map_err(CallbackFailure::Returned)
 }
 
 /// The message a panic was raised with.
@@ -990,7 +1086,7 @@ mod tests {
             .add_signal::<u32>("root.signal".to_string(), false)
             .unwrap();
 
-        let handle = server.add_raw_callback(id, |_, _| Ok(()));
+        let handle = server.add_raw_callback(id, Location::caller(), |_, _| Ok(()));
         assert_eq!(server.inner.callbacks.get(id).len(), 1);
 
         drop(handle);
@@ -1034,9 +1130,9 @@ mod tests {
                     let _ = signal.emit(value);
                 }
             }),
-            empty.connect_empty({
+            empty.connect({
                 let empty = empty.clone();
-                move || {
+                move |()| {
                     let _ = empty.emit(());
                 }
             }),
@@ -1074,7 +1170,7 @@ mod tests {
             value.connect(|_| {}),
             value.connect_previous(|_, _| {}),
             signal.connect(|_| {}),
-            empty.connect_empty(|| {}),
+            empty.connect(|()| {}),
         ];
         for handle in &handles {
             handle.disconnect();
@@ -1361,7 +1457,7 @@ mod tests {
             .add_signal::<u32>("root.signal".to_string(), false)
             .unwrap();
         let (sender, receiver) = mpsc::sync_channel(1);
-        let handle = server.add_typed_callback(id, move |value: u32| {
+        let handle = server.add_typed_callback(id, Location::caller(), move |value: u32| {
             sender.send(value).unwrap();
         });
 
@@ -1450,9 +1546,10 @@ mod tests {
             .unwrap();
         let fired = Arc::new(AtomicBool::new(false));
         let flag = fired.clone();
-        let handle = server.add_typed_callback_previous(id, move |_: i32, _: i32| {
-            flag.store(true, Ordering::Relaxed);
-        });
+        let handle =
+            server.add_typed_callback_previous(id, Location::caller(), move |_: i32, _: i32| {
+                flag.store(true, Ordering::Relaxed);
+            });
         let entry = server.inner.callbacks.get(id)[0].clone();
 
         // Exactly what the worker passes for a change claimed before registration.
@@ -1517,7 +1614,7 @@ mod tests {
             .unwrap();
 
         let release_receiver = Mutex::new(release_receiver);
-        let handle = server.add_raw_callback(id, move |_, _| {
+        let handle = server.add_raw_callback(id, Location::caller(), move |_, _| {
             entered_sender.send(()).unwrap();
             // Stands in for any callback that blocks: a socket, a mutex, or a
             // `ValueTake::set(.., blocking = true, ..)` awaiting a client ack.
@@ -1653,7 +1750,7 @@ mod tests {
             .add_signal::<u32>("root.signal".to_string(), true)
             .unwrap();
         let (sender, receiver) = mpsc::channel();
-        let _handle = server.add_typed_callback(id, move |value: u32| {
+        let _handle = server.add_typed_callback(id, Location::caller(), move |value: u32| {
             sender.send(value).unwrap();
             if value < 3 {
                 panic!("callback failed");
@@ -1670,24 +1767,97 @@ mod tests {
         assert_eq!(received, [1, 2, 3]);
     }
 
-    /// A callback that panics is logged as an error with its message.
+    /// A callback that fails is logged as an error that names its state, where
+    /// it was connected and the value it received, whether it returned the
+    /// error or panicked.
     #[cfg(feature = "client")]
     #[test]
-    fn a_panicking_callback_is_logged() {
+    fn a_failing_callback_is_logged_with_its_state_and_location() {
+        use crate::server::{Signal, Value};
+
+        #[crate::typed]
+        struct SampleInfo {
+            mebibytes: u32,
+            note: String,
+        }
+
         if crate::test_support::isolated() {
             return;
         }
         let error = crate::test_support::server_logs(log::Level::Error);
-        let server = StateServer::new().unwrap();
-        let (id, signal) = server
-            .add_signal::<u32>("root.signal".to_string(), true)
-            .unwrap();
-        let _handle = server.add_typed_callback(id, |value: u32| panic!("bad value {value}"));
+        let mut options = ServerOptions::new();
+        options.signal_workers = 1;
+        let server = StateServer::with_options(options).unwrap();
+        let signal = Signal::<u32>::new(&server, "root.commands.run", true).unwrap();
+        let target = Value::new(&server, "root.target", 0_u32, false).unwrap();
+        let returned_line = line!() + 1;
+        let _returned = signal.connect(move |value: u32| {
+            // The setter's error and one made here both end the callback.
+            target.set(value)?;
+            Err(format!("cannot run {value}"))?;
+            Ok(())
+        });
+        let panicked_line = line!() + 1;
+        let _panicked = signal.connect(|value: u32| -> () { panic!("bad value {value}") });
+        // A callback that succeeds, by either return type, logs nothing.
+        let _unit = signal.connect(|_| {});
+        let _ok = signal.connect(|_| Ok(()));
+
+        let info = SampleInfo {
+            mebibytes: 0,
+            note: String::new(),
+        };
+        let info = Value::new(&server, "root.sample.info", info, false).unwrap();
+        let info_line = line!() + 1;
+        let _info = info.connect(|_| Err("value is too large".into()));
+        let count = Value::new(&server, "root.values.count", 2_u32, false).unwrap();
+        let count_line = line!() + 1;
+        let _count = count.connect_previous(|_, _| -> () { panic!("index out of bounds") });
+        let stop = Signal::<()>::new(&server, "root.commands.stop", false).unwrap();
+        let stop_line = line!() + 1;
+        let _stop = stop.connect(|()| Err("not running".into()));
 
         server.start_signal_workers();
-        signal.set(serialize_bytes(&7_u32).unwrap());
-        let message = error.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(message.contains("panicked: bad value 7"), "{message}");
+        let expect = |state: &str, line: u32, outcome: &str| {
+            let message = error.recv_timeout(Duration::from_secs(5)).unwrap();
+            // The location ends with the column of the `connect` call.
+            let start = format!("Callback error in {state}: callback at {}:{line}:", file!());
+            let column = message
+                .strip_prefix(&start)
+                .and_then(|rest| rest.strip_suffix(outcome));
+            assert!(
+                column.is_some_and(|column| column.parse::<u32>().is_ok()),
+                "{message}"
+            );
+        };
+        signal.emit(7).unwrap();
+        let run = "Signal root.commands.run";
+        expect(run, returned_line, " failed for 7: cannot run 7");
+        expect(run, panicked_line, " panicked for 7: bad value 7");
+        info.set_signal(SampleInfo {
+            mebibytes: 3,
+            note: "generated by the Rust server for this sample".into(),
+        })
+        .unwrap();
+        expect(
+            "Value root.sample.info",
+            info_line,
+            concat!(
+                r#" failed for SampleInfo { mebibytes: 3, note: "generated by the Rust server for this sa…" }"#,
+                ": value is too large"
+            ),
+        );
+        count.set_signal(3).unwrap();
+        let outcome = " panicked for (3, 2): index out of bounds";
+        expect("Value root.values.count", count_line, outcome);
+        // A callback that receives no value shows none.
+        stop.emit(()).unwrap();
+        expect(
+            "Signal root.commands.stop",
+            stop_line,
+            " failed: not running",
+        );
+        assert!(error.recv_timeout(Duration::from_millis(100)).is_err());
     }
 
     /// Callbacks of one state run one at a time and in order, even when other

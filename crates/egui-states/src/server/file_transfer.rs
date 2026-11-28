@@ -1,6 +1,7 @@
 //! The server handles of the file transfer endpoints.
 
 use std::marker::PhantomData;
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,8 +16,8 @@ use crate::file_transfer::{TransferError, TransferHandle, TransferMeta, meta_typ
 use crate::protocol::file_transfer::AcceptMode;
 use crate::protocol::file_transfer::OfferBody;
 use crate::server::Result;
-use crate::server::callbacks::CallbackHandle;
-use crate::server::state_server::{StateServer, WeakServer};
+use crate::server::callbacks::{CallbackHandle, CallbackResult};
+use crate::server::state_server::{StateServer, WeakServer, returned};
 use crate::server_core::file_transfer as core;
 use crate::server_core::file_transfer::{EVENT_FINISHED, EVENT_OFFER};
 use crate::server_core::signals::SignalsManager;
@@ -43,16 +44,21 @@ impl EndpointRef {
 
     /// Adds a `connect` callback. The finished transfer travels with its
     /// event, so every callback of the endpoint reads the same one.
-    fn connect(&self, callback: impl Fn(TransferHandle) + Send + Sync + 'static) -> CallbackHandle {
+    fn connect<R: CallbackResult>(
+        &self,
+        location: &'static Location<'static>,
+        callback: impl Fn(TransferHandle) -> R + Send + Sync + 'static,
+    ) -> CallbackHandle {
         let (id, signals) = (self.id, self.signals.clone());
-        self.server.add_raw_callback(id, move |payload, _| {
-            if payload.first() == Some(&EVENT_FINISHED)
-                && let Some(shared) = core::finished_transfer(&signals, id)
-            {
-                callback(TransferHandle::new(shared));
-            }
-            Ok(())
-        })
+        self.server
+            .add_raw_callback(id, location, move |payload, _| {
+                if payload.first() == Some(&EVENT_FINISHED)
+                    && let Some(shared) = core::finished_transfer(&signals, id)
+                {
+                    return returned(callback(TransferHandle::new(shared)));
+                }
+                Ok(())
+            })
     }
 }
 
@@ -189,11 +195,12 @@ impl<M: TransferMeta> Download<M> {
     /// endpoint when it is done or has failed.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
-    pub fn connect(
+    #[track_caller]
+    pub fn connect<R: CallbackResult>(
         &self,
-        callback: impl Fn(TransferHandle) + Send + Sync + 'static,
+        callback: impl Fn(TransferHandle) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.endpoint.connect(callback)
+        self.endpoint.connect(Location::caller(), callback)
     }
 }
 
@@ -219,11 +226,12 @@ impl<M: TransferMeta> Upload<M> {
     /// of this endpoint when it is done or has failed.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
-    pub fn connect(
+    #[track_caller]
+    pub fn connect<R: CallbackResult>(
         &self,
-        callback: impl Fn(TransferHandle) + Send + Sync + 'static,
+        callback: impl Fn(TransferHandle) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.endpoint.connect(callback)
+        self.endpoint.connect(Location::caller(), callback)
     }
 
     /// Calls `receiver` on a callback worker with every offer the client
@@ -233,28 +241,32 @@ impl<M: TransferMeta> Upload<M> {
     /// It may be moved elsewhere and answered later. While no receiver is
     /// connected, offers are rejected with "no receiver". Retain the returned
     /// handle; dropping it unregisters the receiver.
-    pub fn on_offer(
+    #[track_caller]
+    pub fn on_offer<R: CallbackResult>(
         &self,
-        receiver: impl Fn(TransferOffer<M>) + Send + Sync + 'static,
+        receiver: impl Fn(TransferOffer<M>) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
         let engine = self.endpoint.engine.clone();
         let id = self.endpoint.id;
-        let handle = self
-            .endpoint
-            .server
-            .add_raw_callback(id, move |payload, _| {
-                if payload.first() == Some(&EVENT_OFFER)
-                    && let Some(raw) = engine.take_offer(id)
-                {
-                    match postcard::from_bytes::<M>(&raw.meta) {
-                        Ok(meta) => receiver(TransferOffer::new(raw.token, &raw.body, meta)),
-                        Err(error) => {
-                            raw.token.fail(TransferError::Meta(error.to_string()));
+        let handle =
+            self.endpoint
+                .server
+                .add_raw_callback(id, Location::caller(), move |payload, _| {
+                    if payload.first() == Some(&EVENT_OFFER)
+                        && let Some(raw) = engine.take_offer(id)
+                    {
+                        match postcard::from_bytes::<M>(&raw.meta) {
+                            Ok(meta) => {
+                                let offer = TransferOffer::new(raw.token, &raw.body, meta);
+                                return returned(receiver(offer));
+                            }
+                            Err(error) => {
+                                raw.token.fail(TransferError::Meta(error.to_string()));
+                            }
                         }
                     }
-                }
-                Ok(())
-            });
+                    Ok(())
+                });
         self.endpoint.engine.set_receiver(id, true);
         let engine = self.endpoint.engine.clone();
         handle.on_disconnect(move || engine.set_receiver(id, false))
