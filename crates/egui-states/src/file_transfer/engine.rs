@@ -1340,8 +1340,10 @@ impl Engine {
             {
                 ep.reserved = None;
             }
+            // Under the lock, so a cancel never finds the endpoint free while
+            // its view still shows the send pending.
+            shared.set_status(TransferStatus::Failed(error));
         }
-        shared.set_status(TransferStatus::Failed(error));
         self.0.free.notify_all();
     }
 
