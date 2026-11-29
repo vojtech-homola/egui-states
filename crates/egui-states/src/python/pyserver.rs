@@ -772,7 +772,8 @@ impl StateServerCore {
         let mut creator = ValueCreator::new();
         pyparsing::serialize_py(question, question_type, &mut creator)?;
         let data = creator.finalize();
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        // A deadline too far to represent is no deadline.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let number = match py.detach(|| query.enqueue(data)) {
             Ok(number) => number,
             Err(fault) => return query_failure(py, &fault),

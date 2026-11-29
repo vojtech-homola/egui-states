@@ -43,6 +43,10 @@ def test_without_a_client_nothing_is_asked(local_bundle: tuple[StatesServer, Sta
     for timeout in (-1, float("nan")):
         with pytest.raises(ValueError, match="timeout"):
             question.ask("x", timeout)
+    # A timeout too long for the clock is no timeout, not a panic.
+    with pytest.raises(QueryError) as error:
+        question.ask("x", 1e19)
+    assert error.value.kind is QueryErrorKind.NotConnected
 
     confirm = states.integration.confirm
     assert isinstance(confirm, QueryEmpty)
@@ -111,10 +115,16 @@ def test_cancel_ends_a_blocked_ask_while_other_threads_run(
     assert client.wait(timeout=10) == 0
 
 
+@pytest.mark.parametrize("timeout", [10, 1e19])
 def test_a_unit_answer_is_none(
-    request: pytest.FixtureRequest, server_bundle: tuple[StatesServer, State, list[Exception]]
+    request: pytest.FixtureRequest,
+    server_bundle: tuple[StatesServer, State, list[Exception]],
+    timeout: float,
 ) -> None:
-    """A ``QueryEmpty`` with a ``()`` answer returns ``None``."""
+    """A ``QueryEmpty`` with a ``()`` answer returns ``None``.
+
+    A timeout too long for the clock waits like no timeout.
+    """
     server, states, _ = server_bundle
     notice = states.integration.notice
     assert isinstance(notice, QueryEmpty)
@@ -125,7 +135,7 @@ def test_a_unit_answer_is_none(
         text=True,
     )
     wait_until(server.is_connected)
-    assert notice.ask(timeout=10) is None
+    assert notice.ask(timeout=timeout) is None
     assert client.wait(timeout=10) == 0
 
 

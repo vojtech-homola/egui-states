@@ -4594,6 +4594,36 @@ mod connection_tests {
             server.stop();
         }
 
+        /// A timeout too long for the clock waits without end instead of
+        /// panicking.
+        #[test]
+        fn a_huge_timeout_does_not_panic() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
+            server.finalize().unwrap();
+            assert_eq!(
+                query.ask("a".to_owned(), Some(Duration::MAX)),
+                Err(QueryError::NotConnected)
+            );
+
+            let port = free_port();
+            server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+            let mut peer = Peer::connect(port, None);
+            wait("connected", || server.is_connected());
+            let (sender, asked) = mpsc::channel();
+            let asking = query.clone();
+            thread::spawn(move || {
+                let _ = sender.send(asking.ask("b".to_owned(), Some(Duration::MAX)));
+            });
+            let number = peer.question();
+            peer.answer(query.id(), type_id::<bool>(), number, &[1]);
+            assert_eq!(result(&asked), Ok(true));
+            server.stop();
+        }
+
         #[test]
         fn a_disconnect_ends_the_question() {
             if crate::test_support::isolated() {

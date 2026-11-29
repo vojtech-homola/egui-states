@@ -145,7 +145,8 @@ where
     /// heartbeat disabled, a client that vanished without closing the
     /// connection is not noticed either. After the `timeout` the question is
     /// withdrawn and [`QueryError::Timeout`] returned; an answer that arrived
-    /// first wins.
+    /// first wins. A `timeout` too long for the clock to represent, such as
+    /// [`Duration::MAX`], waits without end.
     ///
     /// The question waits for its turn after the questions queued before
     /// it, and a [`Self::send`] question has no timeout, so one the UI never
@@ -160,7 +161,8 @@ where
     ) -> std::result::Result<Resp, QueryError> {
         let question = serialize_bytes(&question)
             .map_err(|error| QueryError::Protocol(error.message().to_owned()))?;
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        // A deadline too far to represent is no deadline.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let number = self.core.enqueue(question)?;
         let outcome = self
             .core
