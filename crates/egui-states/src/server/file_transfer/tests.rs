@@ -139,7 +139,7 @@ fn bytes_travel_both_ways() {
     let rejected = peers.states.inputs.send_bytes(vec![1, 2, 3], "b.bin", 7);
     assert_eq!(
         finished(&rejected),
-        TransferStatus::Failed(TransferError::Rejected("no receiver".to_string()))
+        TransferStatus::Failed(TransferError::NoReceiver)
     );
     crate::bench_support_test::discard(&peers.inputs);
     let uploaded = peers.states.inputs.send_bytes(data(500_000), "c.bin", 9);
@@ -547,7 +547,7 @@ fn uploads_reach_the_server_receiver() {
     let refused = peers.states.inputs.send_bytes(vec![1], "x", 0);
     assert_eq!(
         finished(&refused),
-        TransferStatus::Failed(TransferError::Rejected("no receiver".to_string()))
+        TransferStatus::Failed(TransferError::NoReceiver)
     );
 
     let dir = target.clone();
@@ -646,7 +646,7 @@ fn uploads_reach_the_server_receiver() {
     let refused = peers.states.inputs.send_bytes(vec![1], "x", 0);
     assert_eq!(
         finished(&refused),
-        TransferStatus::Failed(TransferError::Rejected("no receiver".to_string()))
+        TransferStatus::Failed(TransferError::NoReceiver)
     );
     let _ = std::fs::remove_dir_all(&source);
     let _ = std::fs::remove_dir_all(&target);

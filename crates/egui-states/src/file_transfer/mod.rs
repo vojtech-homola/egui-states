@@ -198,6 +198,11 @@ pub enum TransferError {
     Disconnected,
     /// The receiver rejected the offer, with its reason.
     Rejected(String),
+    /// The server has no receiver for the upload.
+    NoReceiver,
+    /// The server's receiver raised or panicked, or returned an error, before
+    /// it answered the offer; the text describes what happened.
+    Receiver(String),
     /// A side cancelled the transfer.
     Cancelled {
         /// Whether the other side cancelled.
@@ -230,6 +235,8 @@ impl fmt::Display for TransferError {
             Self::Disconnected => f.write_str("the connection ended"),
             Self::Rejected(reason) if reason.is_empty() => f.write_str("rejected"),
             Self::Rejected(reason) => write!(f, "rejected: {reason}"),
+            Self::NoReceiver => f.write_str("the server has no receiver for the upload"),
+            Self::Receiver(message) => write!(f, "the receiver failed: {message}"),
             Self::Cancelled { by_peer, reason } => {
                 f.write_str(if *by_peer {
                     "cancelled by the other side"

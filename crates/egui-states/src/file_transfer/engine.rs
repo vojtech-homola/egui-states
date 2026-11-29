@@ -27,7 +27,8 @@ use crate::file_transfer::source::Source;
 use crate::file_transfer::{TransferError, TransferLimits, TransferStatus, names};
 use crate::protocol::VALUE_MAX_SIZE;
 use crate::protocol::file_transfer::{
-    AcceptMode, OfferBody, TransferFrame, decode_offer, encode_client, encode_offer, encode_server,
+    AcceptMode, OfferBody, RejectKind, TransferFrame, decode_offer, encode_client, encode_offer,
+    encode_server,
 };
 
 /// Sends one encoded message into the state lane of the connection.
@@ -175,9 +176,9 @@ const SINK_BATCH: usize = 1024 * 1024;
 struct Endpoint {
     role: Role,
     meta_type: u32,
-    /// How many receivers take the offers; without one, offers are rejected
+    /// Whether a receiver takes the offers; without one, offers are rejected
     /// at once.
-    receivers: usize,
+    has_receiver: bool,
     next_serial: u32,
     current: Option<Transfer>,
     /// A send whose files are still being picked.
@@ -327,7 +328,7 @@ pub(crate) struct OfferToken {
     answered: bool,
 }
 
-const NOT_ACCEPTED: &str = "the offer was not accepted";
+const NOT_ANSWERED: &str = "the offer was not answered";
 
 impl Engine {
     pub(crate) fn new(side: Side, repaint: Option<Repaint>) -> Self {
@@ -373,13 +374,13 @@ impl Engine {
     /// endpoints itself; a server needs a receiver set first.
     pub(crate) fn register(&self, endpoint: u64, role: Role, meta_type: u32) {
         // A client takes its offers with `take_offer` at any time.
-        let receivers = usize::from(self.0.side == Side::Client);
+        let has_receiver = self.0.side == Side::Client;
         self.0.state.lock().endpoints.insert(
             endpoint,
             Endpoint {
                 role,
                 meta_type,
-                receivers,
+                has_receiver,
                 next_serial: 0,
                 current: None,
                 reserved: None,
@@ -397,13 +398,13 @@ impl Engine {
     #[cfg_attr(not(feature = "client"), allow(dead_code))]
     pub(crate) fn discard_offers(&self, endpoint: u64) {
         if let Some(ep) = self.0.state.lock().endpoints.get_mut(&endpoint) {
-            ep.receivers = 1;
+            ep.has_receiver = true;
             ep.discard = true;
         }
     }
 
-    /// Adds (`present`) or removes a receiver of the offers of `endpoint`.
-    /// Removing the last one rejects an offer that is waiting.
+    /// Sets whether a receiver takes the offers of `endpoint`. Without one,
+    /// an offer that is waiting is rejected.
     #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn set_receiver(&self, endpoint: u64, present: bool) {
         let mut fx = Effects::default();
@@ -412,20 +413,15 @@ impl Engine {
             let Some(ep) = state.endpoints.get_mut(&endpoint) else {
                 return;
             };
-            if present {
-                ep.receivers += 1;
-            } else {
-                ep.receivers = ep.receivers.saturating_sub(1);
-            }
+            ep.has_receiver = present;
             let waiting = ep
                 .current
                 .as_ref()
                 .filter(|t| t.phase == Phase::Offered && !t.taken)
                 .map(|t| t.serial);
-            if ep.receivers == 0
-                && let Some(serial) = waiting
-            {
-                self.reject_locked(&mut state, endpoint, serial, "no receiver", None, &mut fx);
+            if !present && let Some(serial) = waiting {
+                let kind = RejectKind::NoReceiver;
+                self.reject_locked(&mut state, endpoint, serial, kind, "", None, &mut fx);
             }
         }
         self.apply(fx);
@@ -760,7 +756,10 @@ impl Engine {
                     self.emit(
                         &state,
                         endpoint,
-                        &TransferFrame::Reject { serial },
+                        &TransferFrame::Reject {
+                            serial,
+                            kind: RejectKind::Rejected,
+                        },
                         b"unknown endpoint",
                     );
                 }
@@ -776,13 +775,13 @@ impl Engine {
                 (Role::Send, TransferFrame::Accept { serial, mode }) => {
                     self.on_accept(&mut state, endpoint, serial, mode, &mut fx);
                 }
-                (Role::Send, TransferFrame::Reject { serial }) => {
+                (Role::Send, TransferFrame::Reject { serial, kind }) => {
                     if self.current(&state, endpoint, serial, &[Phase::Offered]) {
                         let reason = String::from_utf8_lossy(&payload).into_owned();
                         Self::finish_locked(
                             &mut state,
                             endpoint,
-                            TransferStatus::Failed(TransferError::Rejected(reason)),
+                            TransferStatus::Failed(rejection(kind, reason)),
                             &mut fx,
                         );
                     }
@@ -925,14 +924,15 @@ impl Engine {
         payload: &[u8],
         fx: &mut Effects,
     ) {
-        let reject = |state: &State, reason: &str| {
+        let reject_as = |state: &State, kind: RejectKind, reason: &str| {
             self.emit(
                 state,
                 endpoint,
-                &TransferFrame::Reject { serial },
+                &TransferFrame::Reject { serial, kind },
                 reason.as_bytes(),
             );
         };
+        let reject = |state: &State, reason: &str| reject_as(state, RejectKind::Rejected, reason);
         // The same limits a local send checks, so a peer cannot make this
         // endpoint hold more. A payload over both limits together is not even
         // decoded.
@@ -959,8 +959,8 @@ impl Engine {
         if ep.current.is_some() {
             return reject(state, "the endpoint already has an unfinished transfer");
         }
-        if ep.receivers == 0 {
-            return reject(state, "no receiver");
+        if !ep.has_receiver {
+            return reject_as(state, RejectKind::NoReceiver, "");
         }
         let shared =
             TransferShared::new(self.0.this.clone(), endpoint, key, self.0.repaint.clone());
@@ -1507,13 +1507,15 @@ impl Engine {
         Self::finish_locked(state, endpoint, TransferStatus::Failed(error), fx);
     }
 
-    /// Rejects an offer; the local handle, if any, ends with `local`, or as
-    /// rejected.
+    /// Rejects an offer as `kind`; the local handle, if any, ends with
+    /// `local`, or with the error the other side sees.
+    #[allow(clippy::too_many_arguments)]
     fn reject_locked(
         &self,
         state: &mut State,
         endpoint: u64,
         serial: u32,
+        kind: RejectKind,
         reason: &str,
         local: Option<TransferError>,
         fx: &mut Effects,
@@ -1521,10 +1523,10 @@ impl Engine {
         self.emit(
             state,
             endpoint,
-            &TransferFrame::Reject { serial },
+            &TransferFrame::Reject { serial, kind },
             reason.as_bytes(),
         );
-        let error = local.unwrap_or_else(|| TransferError::Rejected(reason.to_string()));
+        let error = local.unwrap_or_else(|| rejection(kind, reason.to_string()));
         Self::finish_locked(state, endpoint, TransferStatus::Failed(error), fx);
     }
 
@@ -1575,6 +1577,15 @@ fn zip_name(set: &str) -> String {
         flat
     } else {
         format!("{flat}.zip")
+    }
+}
+
+/// The error of an offer the receiver rejected as `kind`.
+fn rejection(kind: RejectKind, reason: String) -> TransferError {
+    match kind {
+        RejectKind::Rejected => TransferError::Rejected(reason),
+        RejectKind::NoReceiver => TransferError::NoReceiver,
+        RejectKind::Receiver => TransferError::Receiver(reason),
     }
 }
 
@@ -1709,6 +1720,7 @@ impl OfferToken {
                     &mut state,
                     self.endpoint,
                     self.serial,
+                    RejectKind::Rejected,
                     &reason,
                     Some(error),
                     &mut fx,
@@ -1737,11 +1749,11 @@ impl OfferToken {
         }
     }
 
-    /// Rejects the offer; the handle, if the application holds one, ends with
-    /// `local`.
-    pub(crate) fn reject(mut self, reason: &str, local: Option<TransferError>) {
+    /// Rejects the offer as `kind`; the handle, if the application holds
+    /// one, ends with `local`.
+    pub(crate) fn reject(mut self, kind: RejectKind, reason: &str, local: Option<TransferError>) {
         self.answered = true;
-        self.reject_inner(reason, local);
+        self.reject_inner(kind, reason, local);
     }
 
     /// Fails the offer with `error` and returns the failed handle.
@@ -1750,11 +1762,11 @@ impl OfferToken {
         self.answered = true;
         self.expose();
         let reason = error.to_string();
-        self.reject_inner(&reason, Some(error));
+        self.reject_inner(RejectKind::Rejected, &reason, Some(error));
         self.shared.clone()
     }
 
-    fn reject_inner(&self, reason: &str, local: Option<TransferError>) {
+    fn reject_inner(&self, kind: RejectKind, reason: &str, local: Option<TransferError>) {
         let mut fx = Effects::default();
         {
             let mut state = self.engine.0.state.lock();
@@ -1763,6 +1775,7 @@ impl OfferToken {
                     &mut state,
                     self.endpoint,
                     self.serial,
+                    kind,
                     reason,
                     local,
                     &mut fx,
@@ -1780,7 +1793,7 @@ impl OfferToken {
 impl Drop for OfferToken {
     fn drop(&mut self) {
         if !self.answered {
-            self.reject_inner(NOT_ACCEPTED, None);
+            self.reject_inner(RejectKind::Rejected, NOT_ANSWERED, None);
         }
     }
 }

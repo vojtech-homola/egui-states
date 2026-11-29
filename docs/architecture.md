@@ -429,7 +429,10 @@ second send fails with `Busy` or, on the server with `wait`, waits; waiting
 senders are served in call order. Endpoints are independent, but only one
 transfer per direction sends data at a time, so a transfer accepted on a
 second endpoint stays pending until the first finishes. A server endpoint
-without a receiver rejects uploads with "no receiver".
+without a receiver rejects uploads, and the client sees `NoReceiver`; a
+receiver that fails before it answers is reported to the client as
+`Receiver`, with its message. The `Reject` frame carries which of the three
+it is, so a client tells a refusal on purpose from a server-side failure.
 
 **Disconnects.** A transfer belongs to one connection. A disconnect fails every
 transfer on both sides as disconnected, and nothing is resumed after a

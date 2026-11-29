@@ -68,6 +68,15 @@ def test_public_types() -> None:
     assert pickle.loads(pickle.dumps(TransferStatus.Done)) is TransferStatus.Done
 
 
+def test_transfer_error_kinds_include_receiver_failures() -> None:
+    # The values are the native kinds an upload fails with on the client.
+    assert TransferErrorKind(9) is TransferErrorKind.NoReceiver
+    assert TransferErrorKind(10) is TransferErrorKind.Receiver
+    error = TransferError("the receiver failed: ValueError: bad", TransferErrorKind.Receiver)
+    assert error.kind is TransferErrorKind.Receiver
+    assert TransferError("no receiver", 9).kind is TransferErrorKind.NoReceiver
+
+
 def test_callbacks_connect_and_disconnect(
     local_bundle: tuple[StatesServer, State, list[Exception]],
 ) -> None:

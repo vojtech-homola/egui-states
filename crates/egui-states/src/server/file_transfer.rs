@@ -13,8 +13,8 @@ use crate::file_transfer::fs::{FileSink, Target};
 use crate::file_transfer::sink::Sink;
 use crate::file_transfer::source::Source;
 use crate::file_transfer::{TransferError, TransferHandle, TransferMeta, meta_type_id};
-use crate::protocol::file_transfer::AcceptMode;
 use crate::protocol::file_transfer::OfferBody;
+use crate::protocol::file_transfer::{AcceptMode, RejectKind};
 use crate::server::Result;
 use crate::server::callbacks::{CallbackHandle, CallbackResult};
 use crate::server::state_server::{StateServer, WeakServer, returned};
@@ -239,8 +239,9 @@ impl<M: TransferMeta> Upload<M> {
     ///
     /// Answer the offer by accepting or rejecting it; dropping it rejects it.
     /// It may be moved elsewhere and answered later. While no receiver is
-    /// connected, offers are rejected with "no receiver". Retain the returned
-    /// handle; dropping it unregisters the receiver.
+    /// connected, the client's upload fails with
+    /// [`TransferError::NoReceiver`]. Retain the returned handle; dropping it
+    /// unregisters the receiver.
     #[track_caller]
     pub fn on_offer<R: CallbackResult>(
         &self,
@@ -412,7 +413,8 @@ impl<M> TransferOffer<M> {
 
     /// Rejects the offer; the client's transfer fails with `reason`.
     pub fn reject(self, reason: impl Into<String>) {
-        self.token.reject(&reason.into(), None);
+        self.token
+            .reject(RejectKind::Rejected, &reason.into(), None);
     }
 
     fn accept_into(self, target: Target) -> std::result::Result<TransferHandle, TransferError> {

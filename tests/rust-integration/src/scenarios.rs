@@ -669,10 +669,7 @@ fn uploads(state: &State) {
     let status = wait("refusal", || {
         refused.is_finished().then(|| refused.status())
     });
-    assert_eq!(
-        status,
-        TransferStatus::Failed(TransferError::Rejected("no receiver".into()))
-    );
+    assert_eq!(status, TransferStatus::Failed(TransferError::NoReceiver));
     s.command.emit(44u32);
     phase(s, 44);
 }

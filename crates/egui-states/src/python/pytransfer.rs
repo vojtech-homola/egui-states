@@ -15,6 +15,7 @@ use pyo3::types::PyBytes;
 use crate::file_transfer::engine::Engine;
 use crate::file_transfer::shared::TransferShared;
 use crate::file_transfer::{TransferError, TransferStatus};
+use crate::protocol::file_transfer::RejectKind;
 use crate::python::pyserver::{decode_header, encode_header};
 use crate::python::pytypes::PyObjectType;
 use crate::server_core::file_transfer as core;
@@ -35,6 +36,8 @@ fn kind(error: &TransferError) -> u8 {
         TransferError::Io(_) => 5,
         TransferError::Unsupported(_) => 6,
         TransferError::TooLarge => 8,
+        TransferError::NoReceiver => 9,
+        TransferError::Receiver(_) => 10,
         _ => 7,
     }
 }
@@ -323,19 +326,28 @@ impl PyTransferOffer {
     #[pyo3(signature = (reason=String::new()))]
     fn reject(&self, py: Python, reason: String) -> PyResult<()> {
         let raw = self.take(false)?;
-        py.detach(move || raw.token.reject(&reason, None));
+        py.detach(move || raw.token.reject(RejectKind::Rejected, &reason, None));
         Ok(())
     }
 
     /// Rejects the offer unless it was answered; returns whether it was open.
-    fn close(&self, py: Python, reason: String) -> bool {
+    ///
+    /// `kind` is 0 for an offer the receiver left unanswered, 1 for one
+    /// without a receiver and 2 for one whose receiver raised.
+    fn close(&self, py: Python, kind: u8, reason: String) -> PyResult<bool> {
+        let kind = match kind {
+            0 => RejectKind::Rejected,
+            1 => RejectKind::NoReceiver,
+            2 => RejectKind::Receiver,
+            _ => return Err(PyValueError::new_err(format!("unknown rejection {kind}"))),
+        };
         let raw = self.offer.lock().take();
-        match raw {
+        Ok(match raw {
             Some(raw) => {
-                py.detach(move || raw.token.reject(&reason, None));
+                py.detach(move || raw.token.reject(kind, &reason, None));
                 true
             }
             None => false,
-        }
+        })
     }
 }

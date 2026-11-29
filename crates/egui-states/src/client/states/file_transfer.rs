@@ -10,7 +10,7 @@ use crate::file_transfer::shared::TransferShared;
 use crate::file_transfer::sink::Sink;
 use crate::file_transfer::source::Source;
 use crate::file_transfer::{TransferError, TransferHandle, TransferMeta};
-use crate::protocol::file_transfer::{AcceptMode, FileEntry, OfferBody};
+use crate::protocol::file_transfer::{AcceptMode, FileEntry, OfferBody, RejectKind};
 
 /// An endpoint that receives files from the server.
 ///
@@ -440,6 +440,7 @@ impl<M> TransferOffer<M> {
                         accept(offer, path);
                     }
                     None => offer.token.reject(
+                        RejectKind::Rejected,
                         "cancelled by user",
                         Some(TransferError::Cancelled {
                             by_peer: false,
@@ -471,7 +472,8 @@ impl<M> TransferOffer<M> {
 
     /// Rejects the offer; the server's transfer fails with `reason`.
     pub fn reject(self, reason: impl Into<String>) {
-        self.token.reject(&reason.into(), None);
+        self.token
+            .reject(RejectKind::Rejected, &reason.into(), None);
     }
 }
 

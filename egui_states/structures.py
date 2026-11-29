@@ -2582,6 +2582,11 @@ class DataMultiTakeWithHeader[T: np.generic, H](DataMultiTake[T]):
 _TRANSFER_OFFER = 0
 _TRANSFER_FINISHED = 1
 
+# How `_TransferOffer.close` rejects an offer that is still open.
+_REJECT_UNANSWERED = 0
+_REJECT_NO_RECEIVER = 1
+_REJECT_RECEIVER = 2
+
 
 class _TransferEndpoint(_CallbackBase):
     """The callbacks every transfer endpoint has."""
@@ -2934,8 +2939,9 @@ class Upload(_TransferEndpoint):
     """Endpoint that receives files from the client.
 
     The receiver set with :meth:`on_offer` decides where each offer goes;
-    without one, offers are rejected with "no receiver". The endpoint carries
-    at most one unfinished transfer at a time.
+    without one, the client's upload fails with
+    :attr:`TransferErrorKind.NoReceiver`. The endpoint carries at most one
+    unfinished transfer at a time.
     """
 
     _download = False
@@ -2952,18 +2958,32 @@ class Upload(_TransferEndpoint):
         offer = self._server.transfer_take_offer(self._value_id)
         if offer is None:
             return
+        if receiver is None:
+            offer.close(_REJECT_NO_RECEIVER, "")
+            return
+        manager = self._signals_manager
+        wrapped = TransferOffer(offer)
         try:
-            if receiver is not None:
-                self._signals_manager._invoke(self._value_id, receiver, TransferOffer(offer))
+            receiver(wrapped)
+        except BaseException as error:
+            # The client learns at once; the error handler hears of it after.
+            try:
+                offer.close(_REJECT_RECEIVER, manager._describe_exception(error))
+            finally:
+                manager._report(manager._callback_error(self._value_id, receiver, (wrapped,), error))
         finally:
-            offer.close("the offer was not answered")
+            offer.close(_REJECT_UNANSWERED, "the offer was not answered")
 
     def on_offer[F: Callable[[TransferOffer], Any] | None](self, func: F) -> F:
         """Set the function that answers the client's offers.
 
         It runs on a callback worker and must accept or reject the offer
-        before it returns; an offer it leaves unanswered, or one it raises
-        for, is rejected. Exceptions go to the server's error handler.
+        before it returns. An offer it leaves unanswered is rejected, and the
+        client's upload fails with :attr:`TransferErrorKind.Rejected`. If it
+        raises before it answers, the upload fails with
+        :attr:`TransferErrorKind.Receiver` and the exception's type and
+        message; the exception goes to the server's error handler. Without a
+        receiver, uploads fail with :attr:`TransferErrorKind.NoReceiver`.
 
         Args:
             func (Callable[[TransferOffer], Any] | None): The receiver, or

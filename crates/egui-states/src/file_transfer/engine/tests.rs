@@ -7,7 +7,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use super::*;
 use crate::file_transfer::{FILE_TRANSFER_CHUNK, FILE_TRANSFER_WINDOW};
-use crate::protocol::file_transfer::FileEntry;
+use crate::protocol::file_transfer::{FileEntry, RejectKind};
 use crate::protocol::{ClientHeader, ServerHeader};
 
 /// Server sends on it, the client receives.
@@ -239,7 +239,9 @@ fn reject_and_dropped_offers_reach_the_sender() {
     let mut link = Link::new();
     link.connect();
     let sent = send_bytes(&link.server, DOWN, vec![1; 10]);
-    link.client_offer(DOWN).token.reject("no thanks", None);
+    link.client_offer(DOWN)
+        .token
+        .reject(RejectKind::Rejected, "no thanks", None);
     assert_eq!(
         finished(&sent),
         TransferStatus::Failed(TransferError::Rejected("no thanks".to_string()))
@@ -249,7 +251,7 @@ fn reject_and_dropped_offers_reach_the_sender() {
     drop(link.client_offer(DOWN));
     assert_eq!(
         finished(&sent),
-        TransferStatus::Failed(TransferError::Rejected(NOT_ACCEPTED.to_string()))
+        TransferStatus::Failed(TransferError::Rejected(NOT_ANSWERED.to_string()))
     );
     assert!(!link.server.is_busy(DOWN));
 }
@@ -476,7 +478,7 @@ fn a_server_without_receiver_rejects_offers() {
     let sent = send_bytes(&link.client, UP, vec![1]);
     assert_eq!(
         finished(&sent),
-        TransferStatus::Failed(TransferError::Rejected("no receiver".to_string()))
+        TransferStatus::Failed(TransferError::NoReceiver)
     );
 }
 
@@ -728,7 +730,12 @@ fn an_offer_refused_without_a_handle_is_no_transfer_of_the_endpoint() {
             *count.lock() += 1;
         }
     }));
-    let reject = |serial| [TransferFrame::Reject { serial }];
+    let reject = |serial| {
+        [TransferFrame::Reject {
+            serial,
+            kind: RejectKind::Rejected,
+        }]
+    };
 
     rx.offer(1, 10);
     let offer = rx.engine.take_offer(DOWN).unwrap();
@@ -790,7 +797,13 @@ fn invalid_or_unexpected_offers_are_rejected() {
     rx.offer(1, 10);
     // A second offer while one is open.
     rx.offer(2, 10);
-    assert_eq!(rx.frames(), [TransferFrame::Reject { serial: 2 }]);
+    assert_eq!(
+        rx.frames(),
+        [TransferFrame::Reject {
+            serial: 2,
+            kind: RejectKind::Rejected,
+        }]
+    );
 
     let rx = Receiver::new();
     let body = OfferBody {
@@ -809,7 +822,13 @@ fn invalid_or_unexpected_offers_are_rejected() {
         },
         Bytes::from(encode_offer(&body, &[]).unwrap()),
     );
-    assert_eq!(rx.frames(), [TransferFrame::Reject { serial: 1 }]);
+    assert_eq!(
+        rx.frames(),
+        [TransferFrame::Reject {
+            serial: 1,
+            kind: RejectKind::Rejected,
+        }]
+    );
     assert!(rx.engine.take_offer(DOWN).is_none());
 
     let rx = Receiver::new();
@@ -821,7 +840,13 @@ fn invalid_or_unexpected_offers_are_rejected() {
         },
         Bytes::from(encode_offer(&single("x", 1), &[]).unwrap()),
     );
-    assert_eq!(rx.frames(), [TransferFrame::Reject { serial: 1 }]);
+    assert_eq!(
+        rx.frames(),
+        [TransferFrame::Reject {
+            serial: 1,
+            kind: RejectKind::Rejected,
+        }]
+    );
 
     let rx = Receiver::new();
     rx.engine.handle_frame(
@@ -832,7 +857,13 @@ fn invalid_or_unexpected_offers_are_rejected() {
         },
         Bytes::from(encode_offer(&single("x", 1), &[]).unwrap()),
     );
-    assert_eq!(rx.frames(), [TransferFrame::Reject { serial: 1 }]);
+    assert_eq!(
+        rx.frames(),
+        [TransferFrame::Reject {
+            serial: 1,
+            kind: RejectKind::Rejected,
+        }]
+    );
 }
 
 #[test]
@@ -994,7 +1025,7 @@ fn removing_the_last_receiver_rejects_a_waiting_offer() {
     link.server.set_receiver(UP, false);
     assert_eq!(
         finished(&sent),
-        TransferStatus::Failed(TransferError::Rejected("no receiver".to_string()))
+        TransferStatus::Failed(TransferError::NoReceiver)
     );
 }
 
@@ -1158,7 +1189,13 @@ fn offers_beyond_the_size_limits_are_rejected_on_receipt() {
         },
         Bytes::from(payload),
     );
-    assert_eq!(rx.frames(), [TransferFrame::Reject { serial: 1 }]);
+    assert_eq!(
+        rx.frames(),
+        [TransferFrame::Reject {
+            serial: 1,
+            kind: RejectKind::Rejected,
+        }]
+    );
     assert!(rx.engine.take_offer(DOWN).is_none());
 
     // Sizes that overflow together.
@@ -1186,7 +1223,13 @@ fn offers_beyond_the_size_limits_are_rejected_on_receipt() {
         },
         Bytes::from(encode_offer(&body, &[]).unwrap()),
     );
-    assert_eq!(rx.frames(), [TransferFrame::Reject { serial: 2 }]);
+    assert_eq!(
+        rx.frames(),
+        [TransferFrame::Reject {
+            serial: 2,
+            kind: RejectKind::Rejected,
+        }]
+    );
 
     // A payload over both limits together is refused before it is decoded:
     // this one would not decode.
@@ -1200,7 +1243,13 @@ fn offers_beyond_the_size_limits_are_rejected_on_receipt() {
         Bytes::from(vec![0xff; 2 * VALUE_MAX_SIZE + 1]),
     );
     let (_, frame, reason) = decode(Side::Client, &rx.out.try_recv().unwrap());
-    assert_eq!(frame, TransferFrame::Reject { serial: 3 });
+    assert_eq!(
+        frame,
+        TransferFrame::Reject {
+            serial: 3,
+            kind: RejectKind::Rejected,
+        }
+    );
     assert_eq!(&reason[..], b"the offer is too large");
 }
 
