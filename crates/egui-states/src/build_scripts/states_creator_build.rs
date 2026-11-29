@@ -421,7 +421,7 @@ impl StatesCreator for StatesCreatorBuild {
         );
 
         // Codegen only walks the layout, so the handle needs no connection.
-        let value = Request::new(
+        Request::new(
             full_name,
             id,
             Req::get_type().get_hash(),
@@ -429,8 +429,7 @@ impl StatesCreator for StatesCreatorBuild {
             self.sender.clone(),
             Default::default(),
             egui::Context::default(),
-        );
-        value
+        )
     }
 
     fn image<H: HeaderValue>(&mut self, name: &str) -> Image<H> {

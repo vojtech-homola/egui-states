@@ -30,6 +30,7 @@ use crate::server_core::states::data_take::{
 use crate::server_core::states::image::multi::ImageMulti as CoreImageMulti;
 use crate::server_core::states::image::single::Image as CoreImage;
 use crate::server_core::states::map::ValueMap as CoreMap;
+use crate::server_core::states::request::RequestCore as CoreRequest;
 use crate::server_core::states::value::{
     SignalCore as CoreSignal, ValueCore as CoreValue, ValueStaticCore as CoreStatic,
     ValueTakeCore as CoreValueTake,
@@ -655,6 +656,29 @@ impl StateServer {
         Ok((id, value))
     }
 
+    pub(super) fn add_request<Req, Resp>(&self, name: String) -> Result<(u64, Arc<CoreRequest>)>
+    where
+        Req: Typed,
+        Resp: Typed,
+    {
+        let req_type = Req::get_type().get_hash();
+        let resp_type = Resp::get_type().get_hash();
+        let mut server = self.inner.server.write();
+        let id = server
+            .add_request(&name, req_type, resp_type)
+            .map_err(ServerError::new)?;
+        self.name_state(id, "Request", &name, Some(Req::get_type));
+        let value = server.get_request(id).ok_or_else(|| {
+            ServerError::new(format!("request not found after registration: {name}"))
+        })?;
+        Ok((id, value))
+    }
+
+    /// The signals of the server, which log its diagnostics.
+    pub(super) fn signals(&self) -> CoreSignalsManager {
+        self.inner.signals.clone()
+    }
+
     pub(super) fn add_vec<T>(&self, name: String) -> Result<(u64, Arc<CoreVec>)>
     where
         T: Typed,
@@ -988,7 +1012,7 @@ pub(super) fn returned(result: impl CallbackResult) -> RawResult {
 }
 
 /// The message a panic was raised with.
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
+pub(super) fn panic_message(payload: &(dyn Any + Send)) -> &str {
     match payload.downcast_ref::<&'static str>() {
         Some(message) => message,
         None => payload

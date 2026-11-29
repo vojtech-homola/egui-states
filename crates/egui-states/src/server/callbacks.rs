@@ -82,6 +82,53 @@ mod sealed {
     pub trait Sealed {}
     impl Sealed for () {}
     impl Sealed for super::Result<()> {}
+
+    pub trait SealedAnswer<Resp> {}
+    impl<Resp> SealedAnswer<Resp> for Resp {}
+    impl<Resp> SealedAnswer<Resp> for super::Result<Resp> {}
+}
+
+/// What a request handler may return: the answer, or a [`Result`] whose
+/// error rejects the request.
+///
+/// The error's [message](super::ServerError::message) reaches the client as
+/// the reason of `RequestError::Rejected`, and the server does not log it:
+/// every `Err` is a rejection, also one that `?` passes on from a failing
+/// server call. A panic is the handler's bug: the client receives
+/// `RequestError::Handler`, and the panic is logged.
+///
+/// ```no_run
+/// # use egui_states::server::{Request, StateServer};
+/// # fn main() -> egui_states::server::Result<()> {
+/// # let server = StateServer::new()?;
+/// let double = Request::<u32, u32>::new(&server, "root.double")?;
+/// let _plain = double.on_request(|n| n * 2);
+/// let _checked = double.on_request(|n| {
+///     let doubled = n.checked_mul(2).ok_or("the number is too large")?;
+///     Ok(doubled)
+/// });
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Only these two forms implement it, and neither needs a type annotation:
+/// `Ok(x)` and `Err("reason".into())` infer the error type.
+pub trait HandlerResult<Resp>: sealed::SealedAnswer<Resp> {
+    /// The answer, or the reason for rejecting the request.
+    #[doc(hidden)]
+    fn into_answer(self) -> Result<Resp>;
+}
+
+impl<Resp> HandlerResult<Resp> for Resp {
+    fn into_answer(self) -> Result<Resp> {
+        Ok(self)
+    }
+}
+
+impl<Resp> HandlerResult<Resp> for Result<Resp> {
+    fn into_answer(self) -> Result<Resp> {
+        self
+    }
 }
 
 /// Why a callback did not complete.
