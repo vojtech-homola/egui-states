@@ -22,6 +22,7 @@ type SignalEvent<'py> = (u64, Bound<'py, PyAny>, bool, Option<Bound<'py, PyAny>>
 use crate::file_transfer::TransferProfile;
 use crate::file_transfer::engine::Engine;
 use crate::protocol::data::header_type_id;
+use crate::protocol::request::RequestFailure;
 use crate::python::pyadmission::PyConnectRequest;
 use crate::python::value_parsing::{ValueCreator, ValueParser};
 use crate::python::{
@@ -42,6 +43,7 @@ use crate::server_core::signals::{self, Claim, SignalsManager};
 use crate::server_core::states::data::{Data, DataMulti, DataSlice};
 use crate::server_core::states::data_take::{DataMultiTake, DataTake};
 use crate::server_core::states::image::{multi::ImageMulti, single::Image};
+use crate::server_core::states::request::RequestCore;
 use crate::server_core::states::value::{SignalCore, ValueCore, ValueStaticCore, ValueTakeCore};
 use crate::server_core::states::{map::ValueMap, vec::ValueList};
 
@@ -51,6 +53,9 @@ enum PyState {
     ValueTake(Arc<ValueTakeCore>, PyObjectType),
     Static(Arc<ValueStaticCore>, PyObjectType),
     Signal(Arc<SignalCore>, PyObjectType),
+    /// A request keeps the type of its answer; the type of the request is
+    /// with the signal types.
+    Request(Arc<RequestCore>, PyObjectType),
     Map(Arc<ValueMap>, PyObjectType),
     Vec(Arc<ValueList>, PyObjectType),
     /// The image and Data kinds keep their header type, `None` without one.
@@ -72,6 +77,7 @@ impl PyState {
             Self::ValueTake(state, _) => &state.name,
             Self::Static(state, _) => &state.name,
             Self::Signal(state, _) => &state.name,
+            Self::Request(state, _) => &state.name,
             Self::Map(state, _) => &state.name,
             Self::Vec(state, _) => &state.name,
             Self::Image(state, _) => &state.name,
@@ -109,6 +115,8 @@ pub(crate) struct StateServerCore {
     signals: SignalsManager,
     inner: OnceLock<ValuesInner>,
     temps: RwLock<Option<NoHashMap<u64, PyObjectType>>>,
+    /// The answer types of the requests, until the server is finalized.
+    answer_types: RwLock<NoHashMap<u64, PyObjectType>>,
 }
 
 impl StateServerCore {
@@ -128,6 +136,11 @@ impl StateServerCore {
     #[inline]
     fn inner_value_take(&self, value_id: u64) -> PyResult<(&Arc<ValueTakeCore>, &PyObjectType)> {
         lookup!(self, value_id, PyState::ValueTake(value, object_type) => (value, object_type), "ValueTake with ID not found.")
+    }
+
+    #[inline]
+    fn inner_request(&self, value_id: u64) -> PyResult<(&Arc<RequestCore>, &PyObjectType)> {
+        lookup!(self, value_id, PyState::Request(request, answer) => (request, answer), "Request with ID not found.")
     }
 
     #[inline]
@@ -384,6 +397,7 @@ impl StateServerCore {
             signals,
             inner: OnceLock::new(),
             temps: RwLock::new(Some(types)),
+            answer_types: RwLock::new(NoHashMap::default()),
         })
     }
 
@@ -455,10 +469,17 @@ impl StateServerCore {
                     transfer_events.push(id);
                     PyState::Upload(state, types.remove(&id))
                 }
-                StateRef::Request(_) => {
-                    return Err(PyValueError::new_err(format!(
-                        "Request ID {id} is not supported by the Python server yet"
-                    )));
+                StateRef::Request(state) => {
+                    // The request type stays for decoding the requests.
+                    if !types.contains_key(&id) {
+                        return Err(missing("request", id));
+                    }
+                    let answer = self
+                        .answer_types
+                        .write()
+                        .remove(&id)
+                        .ok_or_else(|| missing("request answer", id))?;
+                    PyState::Request(state, answer)
                 }
             };
             states.insert(id, state);
@@ -627,6 +648,61 @@ impl StateServerCore {
         }
     }
 
+    // requests ---------------------------------------------------------
+    /// Records whether a Python handler answers the requests of `value_id`.
+    fn request_set_handler(&self, value_id: u64, has_handler: bool) -> PyResult<()> {
+        let (request, _) = self.inner_request(value_id)?;
+        request.set_handler(has_handler);
+        Ok(())
+    }
+
+    /// Whether the worker should run the handler for the request it
+    /// delivers: false once the client cancelled it or disconnected.
+    fn request_begin(&self, value_id: u64) -> PyResult<bool> {
+        let (request, _) = self.inner_request(value_id)?;
+        Ok(request.begin())
+    }
+
+    /// Sends the answer to the request the calling worker delivers.
+    ///
+    /// An answer that does not encode as the answer type, or is too large,
+    /// fails the request with a handler error and raises.
+    fn request_answer(&self, py: Python, value_id: u64, value: &Bound<PyAny>) -> PyResult<()> {
+        let (request, object_type) = self.inner_request(value_id)?;
+        let mut creator = ValueCreator::new();
+        if let Err(error) = pyparsing::serialize_py(value, object_type, &mut creator) {
+            request.fail(
+                RequestFailure::Handler,
+                &format!("the answer could not be sent: {error}"),
+            );
+            return Err(error);
+        }
+        let data = creator.finalize();
+        py.detach(|| request.answer(&data)).map_err(|error| {
+            PyValueError::new_err(format!("the answer could not be sent: {error}"))
+        })
+    }
+
+    /// Ends the request the calling worker delivers without an answer;
+    /// `kind` is 0 for no handler, 1 for a rejection, 2 for a handler error
+    /// and 3 for a request that could not be decoded.
+    fn request_fail(&self, value_id: u64, kind: u8, message: &str) -> PyResult<()> {
+        let (request, _) = self.inner_request(value_id)?;
+        let failure = match kind {
+            0 => RequestFailure::NoHandler,
+            1 => RequestFailure::Rejected,
+            2 => RequestFailure::Handler,
+            3 => RequestFailure::Protocol,
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown request failure {kind}"
+                )));
+            }
+        };
+        request.fail(failure, message);
+        Ok(())
+    }
+
     // signal callbacks -------------------------------------------------
     fn signal_register(&self, value_id: u64, register: bool, with_previous: bool) {
         self.signals.set_register(value_id, register, with_previous);
@@ -680,6 +756,17 @@ impl StateServerCore {
                 Ok(Some((id, py_value, has_previous, py_previous)))
             }
             Err(error) => {
+                // A request that cannot be decoded is answered, while its
+                // delivery still holds the request, or the client waits for
+                // good.
+                if let Ok(values) = self.get_values()
+                    && let Some(PyState::Request(request, _)) = values.states.get(&id)
+                {
+                    request.fail(
+                        RequestFailure::Protocol,
+                        &format!("the request could not be decoded: {error}"),
+                    );
+                }
                 // `id` is blocked until it comes back as the next `last_id`.
                 // Failing here means the caller never learns it exists, so
                 // release it or that value's signals are stuck for good.
@@ -1831,6 +1918,31 @@ impl StateServerCore {
         if let Some(types_map) = self.temps.write().as_mut() {
             types_map.insert(value_id, object_type);
         }
+        Ok(value_id)
+    }
+
+    fn add_request(
+        &self,
+        py: Python,
+        name: String,
+        request_type: &Bound<PyObjectClass>,
+        answer_type: &Bound<PyObjectClass>,
+    ) -> PyResult<u64> {
+        let request_type = request_type.borrow().object_type.clone_py(py);
+        let answer_type = answer_type.borrow().object_type.clone_py(py);
+        let req_id = request_type.get_hash(py)?;
+        let resp_id = answer_type.get_hash(py)?;
+
+        let value_id = self
+            .server
+            .write()
+            .add_request(&name, req_id, resp_id)
+            .map_err(|e| PyValueError::new_err(format!("Failed to add Request: {}", e)))?;
+
+        if let Some(types_map) = self.temps.write().as_mut() {
+            types_map.insert(value_id, request_type);
+        }
+        self.answer_types.write().insert(value_id, answer_type);
         Ok(value_id)
     }
 

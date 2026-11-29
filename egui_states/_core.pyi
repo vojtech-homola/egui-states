@@ -165,6 +165,45 @@ class StateServerCore:
     def signal_set_to_queue(self, value_id: int) -> None: ...
     def signal_set_to_single(self, value_id: int) -> None: ...
 
+    # requests --------------------------------------------------------------------
+    def request_set_handler(self, value_id: int, has_handler: bool) -> None:
+        """Record whether a Python handler answers the requests of a state.
+
+        Args:
+            value_id (int): Protocol id of the request.
+            has_handler (bool): Whether a handler is set; without one the
+                requests are answered with "no handler" at once.
+        """
+    def request_begin(self, value_id: int) -> bool:
+        """Return whether to run the handler for the request being delivered.
+
+        Args:
+            value_id (int): Protocol id of the request.
+
+        Returns:
+            bool: ``False`` once the client cancelled the request or
+                disconnected.
+        """
+    def request_answer(self, value_id: int, value: object) -> None:
+        """Send the answer to the request being delivered.
+
+        An answer that does not encode as the answer type, or is too large,
+        fails the request with a handler error, and the call raises.
+
+        Args:
+            value_id (int): Protocol id of the request.
+            value (object): The answer.
+        """
+    def request_fail(self, value_id: int, kind: int, message: str) -> None:
+        """End the request being delivered without an answer.
+
+        Args:
+            value_id (int): Protocol id of the request.
+            kind (int): 0 for no handler, 1 for a rejection, 2 for a handler
+                error and 3 for a request that could not be decoded.
+            message (str): The reason or the error message.
+        """
+
     # lists -----------------------------------------------------------------------
     def list_set(self, value_id: int, py_list: list[Any]) -> None: ...
     def list_get(self, value_id: int) -> list[Any]: ...
@@ -379,6 +418,7 @@ class StateServerCore:
     def add_value_take(self, name: str, object_type: PyObjectType) -> int: ...
     def add_static(self, name: str, object_type: PyObjectType, initial_value: object) -> int: ...
     def add_signal(self, name: str, object_type: PyObjectType, queue: bool) -> int: ...
+    def add_request(self, name: str, request_type: PyObjectType, answer_type: PyObjectType) -> int: ...
     def add_vec(self, name: str, object_type: PyObjectType) -> int: ...
     def add_map(self, name: str, key_type: PyObjectType, value_type: PyObjectType) -> int: ...
     # ``low_priority`` puts the state's transfers in the low-priority lane.
