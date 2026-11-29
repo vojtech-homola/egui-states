@@ -133,7 +133,7 @@ pub use client::{
         atomics::Atomic,
         data::{Data, DataMulti},
         data_take::{DataMultiTake, DataTake},
-        file_transfer::{Download, LocalFile, OfferedFile, TransferOffer, Upload},
+        file_transfer::{Download, DownloadOffer, LocalFile, OfferedFile, Upload},
         header::HeaderValue,
         image::{Image, ImageMulti},
         initial_value::{InitValue, InitialValue},
@@ -149,9 +149,7 @@ pub use client::{
     states_creator::StatesCreator,
 };
 #[cfg(feature = "client")]
-pub use file_transfer::{
-    TransferError, TransferHandle, TransferMeta, TransferProgress, TransferStatus,
-};
+pub use file_transfer::{TransferError, TransferMeta, TransferProgress, TransferStatus};
 
 /// A root or nested group of client-side states.
 ///

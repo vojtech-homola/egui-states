@@ -646,6 +646,33 @@ fn all_commands() -> Vec<egui_states_test_schema::data_enums::TestCommand> {
     ]
 }
 
+/// Waits for an offer on `download` and reads it.
+fn offered<M: egui_states::TransferMeta, R>(
+    download: &egui_states::Download<M>,
+    f: impl FnOnce(&egui_states::DownloadOffer<M>) -> R,
+) -> R {
+    wait("offer", || {
+        (download.status() == egui_states::TransferStatus::Offered).then_some(())
+    });
+    download.read_offer(f).expect("the offer waits")
+}
+
+/// Waits until the transfer of `download` has ended and returns how.
+fn downloaded<M: egui_states::TransferMeta>(
+    download: &egui_states::Download<M>,
+) -> egui_states::TransferStatus {
+    wait("download", || {
+        (!download.is_busy()).then(|| download.status())
+    })
+}
+
+/// Waits until a send of `upload` has ended and returns how.
+fn uploaded<M: egui_states::TransferMeta>(
+    upload: &egui_states::Upload<M>,
+) -> egui_states::TransferStatus {
+    wait("upload", || (!upload.is_busy()).then(|| upload.status()))
+}
+
 /// Enums with data in every state kind, header and transfer: the servers
 /// set them on command 38 and check what the client sent on command 39.
 fn data_enums(state: &State) {
@@ -669,16 +696,15 @@ fn data_enums(state: &State) {
     assert_eq!(e.optional.get(), Some(TestStatus::Failed("init".into())));
 
     s.command.emit(38u32);
-    let offer = wait("download with an enum as metadata", || {
-        e.download.take_offer()
-    });
+    let meta = offered(&e.download, |offer| offer.meta().clone());
     assert_eq!(
-        offer.meta(),
-        &TestCommand::Report(TestStatus::Busy { progress: 1.0 })
+        meta,
+        TestCommand::Report(TestStatus::Busy { progress: 1.0 })
     );
-    let download = offer.accept_memory(1024);
+    assert!(e.download.accept_memory(1024));
     phase(s, 38);
-    assert_eq!(download.take_data().unwrap(), b"enum");
+    assert_eq!(downloaded(&e.download), TransferStatus::Done);
+    assert_eq!(e.download.take_data().unwrap(), b"enum");
     assert_eq!(e.command.get(), TestCommand::Pair(-1, "server".into()));
     assert_eq!(
         e.fixed.get(),
@@ -731,11 +757,11 @@ fn data_enums(state: &State) {
     for command in all_commands() {
         e.commands.emit(command);
     }
-    let sent = e
-        .upload
-        .send_bytes(b"up".to_vec(), "up.bin", TestCommand::Pair(2, "up".into()));
-    let status = wait("upload", || sent.is_finished().then(|| sent.status()));
-    assert_eq!(status, TransferStatus::Done);
+    assert!(
+        e.upload
+            .send_bytes(b"up".to_vec(), "up.bin", TestCommand::Pair(2, "up".into()))
+    );
+    assert_eq!(uploaded(&e.upload), TransferStatus::Done);
     s.command.emit(39u32);
     phase(s, 39);
 }
@@ -744,43 +770,53 @@ fn data_enums(state: &State) {
 /// the servers send on commands 40 to 42 and check their finished callbacks
 /// on command 43.
 fn file_transfers(state: &State) {
+    use egui_states::TransferStatus;
     use egui_states_test_schema::transfers::TransferInfo;
 
     let s = &state.integration;
     let t = &state.transfers;
     s.command.emit(40u32);
-    let plain = wait("plain offer", || t.files.take_offer());
-    assert_eq!(plain.name(), "hello.txt");
-    assert_eq!(plain.total_size(), Some(5));
-    let plain = plain.accept_memory(1024);
-    let typed = wait("typed offer", || t.results.take_offer());
+    let plain = offered(&t.files, |offer| {
+        (offer.name().to_string(), offer.total_size())
+    });
+    assert_eq!(plain, ("hello.txt".to_string(), Some(5)));
+    assert!(t.files.accept_memory(1024));
+    let typed = offered(&t.results, |offer| offer.meta().clone());
     assert_eq!(
-        typed.meta(),
-        &TransferInfo {
+        typed,
+        TransferInfo {
             run: 42,
             label: "label".into()
         }
     );
-    let typed = typed.accept_memory(1024);
+    assert!(t.results.accept_memory(1024));
     transfer_phase(s, 40);
-    assert_eq!(plain.take_data().unwrap(), b"hello");
-    assert_eq!(typed.take_data().unwrap(), b"meta");
+    assert_eq!(downloaded(&t.files), TransferStatus::Done);
+    assert_eq!(t.files.take_data().unwrap(), b"hello");
+    assert_eq!(downloaded(&t.results), TransferStatus::Done);
+    assert_eq!(t.results.take_data().unwrap(), b"meta");
 
     s.command.emit(41u32);
-    wait("offer to reject", || t.files.take_offer()).reject("nope");
+    offered(&t.files, |_| ());
+    assert!(t.files.reject("nope"));
+    assert_eq!(t.files.status(), TransferStatus::Idle);
     transfer_phase(s, 41);
 
     s.command.emit(42u32);
-    let offer = wait("folder offer", || t.files.take_offer());
-    let mut names: Vec<_> = offer.files().iter().map(|f| f.name().to_string()).collect();
+    let mut names = offered(&t.files, |offer| {
+        offer
+            .files()
+            .iter()
+            .map(|f| f.name().to_string())
+            .collect::<Vec<_>>()
+    });
     names.sort();
     assert_eq!(names, ["run/a.txt", "run/empty", "run/sub/b.txt"]);
     let dir = std::env::temp_dir().join(format!("egui_states_probe_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let handle = offer.accept_dir(&dir);
+    assert!(t.files.accept_dir(&dir));
     transfer_phase(s, 42);
-    wait("saved", || handle.is_finished().then_some(()));
-    assert_eq!(handle.status(), egui_states::TransferStatus::Done);
+    assert_eq!(downloaded(&t.files), TransferStatus::Done);
     assert_eq!(std::fs::read(dir.join("run/a.txt")).unwrap(), b"alpha");
     assert_eq!(std::fs::read(dir.join("run/sub/b.txt")).unwrap(), b"beta");
     assert_eq!(std::fs::read(dir.join("run/empty")).unwrap(), b"");
@@ -790,8 +826,9 @@ fn file_transfers(state: &State) {
     transfer_phase(s, 43);
 }
 
-/// Uploads: the servers accept the typed endpoint's offers into memory and
-/// have no receiver on the other; they check the upload on command 44.
+/// Uploads: the servers accept the typed endpoint's offers into memory, fail
+/// or answer otherwise for the labels below, and have no receiver on the
+/// other endpoint; they check the uploads on command 44.
 fn uploads(state: &State) {
     use egui_states::{TransferError, TransferStatus};
     use egui_states_test_schema::transfers::TransferInfo;
@@ -802,16 +839,64 @@ fn uploads(state: &State) {
         run: 7,
         label: "up".into(),
     };
-    let sent = t.inputs.send_bytes(b"upload".to_vec(), "u.bin", info);
-    let status = wait("upload", || sent.is_finished().then(|| sent.status()));
-    assert_eq!(status, TransferStatus::Done);
-    let refused = t.logs.send_bytes(b"log".to_vec(), "log.txt", ());
-    let status = wait("refusal", || {
-        refused.is_finished().then(|| refused.status())
-    });
+    assert!(t.inputs.send_bytes(b"upload".to_vec(), "u.bin", info));
+    assert_eq!(uploaded(&t.inputs), TransferStatus::Done);
+    let failing = TransferInfo {
+        run: 13,
+        label: "fail".into(),
+    };
+    assert!(t.inputs.send_bytes(b"bad".to_vec(), "bad.bin", failing));
+    let status = uploaded(&t.inputs);
+    assert!(
+        matches!(
+            &status,
+            TransferStatus::Failed(TransferError::Receiver(message))
+                if message.contains("the test receiver refuses run 13")
+        ),
+        "{status:?}"
+    );
+    let send = |label: &str| {
+        let info = TransferInfo {
+            run: 14,
+            label: label.into(),
+        };
+        assert!(t.inputs.send_bytes(b"late".to_vec(), "late.bin", info));
+        uploaded(&t.inputs)
+    };
+    // A receiver that answers and then fails keeps its answer.
+    assert_eq!(send("accept-then-fail"), TransferStatus::Done);
     assert_eq!(
-        status,
-        TransferStatus::Failed(TransferError::Rejected("no receiver".into()))
+        send("reject-then-fail"),
+        TransferStatus::Failed(TransferError::Rejected("refused first".into()))
+    );
+    assert_eq!(
+        send("unanswered"),
+        TransferStatus::Failed(TransferError::Rejected("the offer was not answered".into()))
+    );
+    // A message that is not valid Unicode on a Python server still arrives,
+    // with a replacement character.
+    let status = send("surrogate");
+    assert!(
+        matches!(
+            &status,
+            TransferStatus::Failed(TransferError::Receiver(message)) if message.contains('\u{fffd}')
+        ),
+        "{status:?}"
+    );
+    // A long message arrives cut.
+    let status = send("long");
+    assert!(
+        matches!(
+            &status,
+            TransferStatus::Failed(TransferError::Receiver(message))
+                if message.len() <= 4096 && message.contains("xxxx") && message.ends_with('…')
+        ),
+        "{status:?}"
+    );
+    assert!(t.logs.send_bytes(b"log".to_vec(), "log.txt", ()));
+    assert_eq!(
+        uploaded(&t.logs),
+        TransferStatus::Failed(TransferError::NoReceiver)
     );
     s.command.emit(44u32);
     phase(s, 44);

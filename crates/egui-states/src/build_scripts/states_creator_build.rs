@@ -695,7 +695,8 @@ impl StatesCreator for StatesCreatorBuild {
         let meta = self.meta_type::<M>();
         self.states.push(StateType::Download(name.to_owned(), meta));
         // The handle is discarded; no connection ever runs.
-        Download::new(id, Engine::new(Side::Client, None))
+        let view = crate::file_transfer::view::EndpointView::new(None);
+        Download::new(id, Engine::new(Side::Client, None), view)
     }
 
     fn low_priority<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -731,6 +732,7 @@ impl StatesCreator for StatesCreatorBuild {
         );
         let meta = self.meta_type::<M>();
         self.states.push(StateType::Upload(name.to_owned(), meta));
-        Upload::new(id, Engine::new(Side::Client, None))
+        let view = crate::file_transfer::view::EndpointView::new(None);
+        Upload::new(id, Engine::new(Side::Client, None), view)
     }
 }

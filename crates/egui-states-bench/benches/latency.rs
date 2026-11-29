@@ -33,10 +33,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use egui_states::bench_support::{accept_discard, discard_uploads, send_pattern, upload_pattern};
+use egui_states::server::TransferHandle;
 use egui_states::server::{self, CallbackHandle, StateServer};
-use egui_states::{
-    Client, ClientBuilder, ConnectionState, State, StatesCreator, TransferHandle, TransferOffer,
-};
+use egui_states::{Client, ClientBuilder, ConnectionState, State, StatesCreator, TransferStatus};
 use egui_states_bench::{Link, MIB, free_port, relay, wait_until};
 
 /// Round trips measured per case.
@@ -197,16 +196,12 @@ impl Peer {
         self.states.command.emit(command);
     }
 
-    /// Waits for the server's download offer.
-    fn download_offer(&self) -> TransferOffer<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(offer) = self.states.files.take_offer() {
-                break offer;
-            }
-            assert!(Instant::now() < deadline, "no download offer");
-            thread::sleep(Duration::from_millis(1));
-        }
+    /// Waits for the server's download offer and reads it, so the next
+    /// accept answers it.
+    fn download_offer(&self) {
+        wait_until("download offer", || {
+            self.states.files.read_offer(|_| ()).is_some()
+        });
     }
 }
 
@@ -230,50 +225,52 @@ fn report(label: &str, mut samples: Vec<Duration>, transferred: Option<(u64, Dur
     );
 }
 
-fn running(handle: &TransferHandle) {
-    wait_until("transfer start", || handle.progress().done > 0);
-}
-
+/// Measures round trips while a transfer runs: the bytes `done` reports
+/// moved meanwhile, and how long that took.
 fn measured(
-    handle: &TransferHandle,
+    done: impl Fn() -> u64,
     run: impl FnOnce() -> Vec<Duration>,
 ) -> (Vec<Duration>, (u64, Duration)) {
-    let (start_bytes, start) = (handle.progress().done, Instant::now());
+    wait_until("transfer start", || done() > 0);
+    let (start_bytes, start) = (done(), Instant::now());
     let samples = run();
-    (
-        samples,
-        (handle.progress().done - start_bytes, start.elapsed()),
-    )
+    (samples, (done() - start_bytes, start.elapsed()))
 }
 
 fn run_cases(peer: &mut Peer) {
     report("idle", peer.round_trips(), None);
 
+    // A clone, as the round trips borrow the peer.
+    let download = peer.states.files.clone();
     peer.command(START_DOWNLOAD);
-    let download = accept_discard(peer.download_offer());
-    running(&download);
-    let (samples, moved) = measured(&download, || peer.round_trips());
+    peer.download_offer();
+    assert!(accept_discard(&download));
+    let (samples, moved) = measured(|| download.progress().done, || peer.round_trips());
     report("download", samples, Some(moved));
     peer.command(STOP_DOWNLOAD);
-    wait_until("download end", || download.is_finished());
+    wait_until("download end", || !download.is_busy());
+    assert!(matches!(download.status(), TransferStatus::Failed(_)));
+    download.clear();
 
     // Under the target folder: the temporary folder may live in memory. The
     // cancelled download removes its partial file.
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("latency-download.bin");
     peer.command(START_DOWNLOAD);
-    let download = peer.download_offer().accept_file(&path);
-    running(&download);
-    let (samples, moved) = measured(&download, || peer.round_trips());
+    peer.download_offer();
+    assert!(download.accept_file(&path));
+    let (samples, moved) = measured(|| download.progress().done, || peer.round_trips());
     report("to file", samples, Some(moved));
     peer.command(STOP_DOWNLOAD);
-    wait_until("file download end", || download.is_finished());
+    wait_until("file download end", || !download.is_busy());
 
-    let upload = upload_pattern(&peer.states.inputs, ENDLESS);
-    running(&upload);
-    let (samples, moved) = measured(&upload, || peer.round_trips());
+    // A clone, as the round trips borrow the peer.
+    let upload = peer.states.inputs.clone();
+    assert!(upload_pattern(&upload, ENDLESS));
+    let (samples, moved) = measured(|| upload.progress().done, || peer.round_trips());
     report("upload", samples, Some(moved));
+    // A cancelled upload frees the endpoint at once.
     upload.cancel();
-    wait_until("upload end", || upload.is_finished());
+    assert!(!upload.is_busy());
 
     for (label, command) in [("data set", START_DATA), ("low data", START_LOW_DATA)] {
         peer.command(command);

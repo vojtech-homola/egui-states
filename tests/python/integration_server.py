@@ -139,16 +139,25 @@ def check_data_enums(states, commands, uploads):
 
 
 def check_uploads(uploaded):
-    """Command 44: the upload the client sent arrived with its metadata."""
+    """Command 44: the uploads the client sent arrived with their metadata.
+
+    They are the first upload and the one the receiver accepted before it
+    raised.
+    """
     from egui_states import TransferStatus
     from egui_states_test_bindings.structs import TransferInfo  # ty: ignore[import-not-found]
 
-    wait_until(lambda: len(uploaded) == 1)
-    handle = uploaded[0]
+    wait_until(lambda: len(uploaded) >= 2)
+    assert len(uploaded) == 2, uploaded
+    named = {handle.name(): handle for handle in uploaded}
+    handle = named["u.bin"]
     assert handle.status() is TransferStatus.Done
-    assert handle.name() == "u.bin"
     assert handle.meta() == TransferInfo(7, "up")
     assert handle.take_data() == b"upload"
+    handle = named["late.bin"]
+    assert handle.status() is TransferStatus.Done
+    assert handle.meta() == TransferInfo(14, "accept-then-fail")
+    assert handle.take_data() == b"late"
 
 
 def set_wire_values(states):
@@ -323,7 +332,29 @@ def configure(states):  # noqa: PLR0915
     finished = []
     uploaded = []
     states.transfers.files.connect(finished.append)
-    states.transfers.inputs.on_offer(lambda offer: offer.accept_memory(1024))
+
+    def receive_input(offer):
+        # The uploads scenario checks how the client sees a receiver that fails,
+        # or that answers and then fails.
+        label = offer.meta().label
+        if label == "fail":
+            raise ValueError(f"the test receiver refuses run {offer.meta().run}")
+        if label == "accept-then-fail":
+            offer.accept_memory(1024)
+            raise ValueError("the test receiver fails after the accept")
+        if label == "reject-then-fail":
+            offer.reject("refused first")
+            raise ValueError("the test receiver fails after the rejection")
+        if label == "unanswered":
+            return
+        if label == "surrogate":
+            # A lone surrogate, as in a file name decoded with `surrogateescape`.
+            raise ValueError("\ud800")
+        if label == "long":
+            raise ValueError("x" * 10_000)
+        offer.accept_memory(1024)
+
+    states.transfers.inputs.on_offer(receive_input)
     states.transfers.inputs.connect(uploaded.append)
     enum_commands = []
     enum_uploads = []
@@ -603,6 +634,12 @@ def _run_scenario(probe, scenario, errors, warnings, client_policy):
             unsendable = [error for error in errors if getattr(error, "state", None) == "root.integration.unsendable"]
             assert len(unsendable) == 2, f"Expected two unsendable answers: {errors!r}"
             errors = [error for error in errors if error not in failed and error not in unsendable]
+        if scenario == "uploads":
+            # Each receiver that raises is reported once, also after it answered.
+            refused = [error for error in errors if getattr(error, "state", None) == "root.transfers.inputs"]
+            assert len(refused) == 5, f"Expected five receiver errors: {errors!r}"
+            assert any("ValueError: the test receiver refuses run 13" in str(error) for error in refused), refused
+            errors = [error for error in errors if error not in refused]
         assert not errors, f"Unexpected callback errors: {errors!r}"
     expected = {"rejected-client": "wrong version", "busy-client": "another client is connected"}.get(scenario)
     if expected is not None:

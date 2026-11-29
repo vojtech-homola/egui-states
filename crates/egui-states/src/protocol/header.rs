@@ -92,6 +92,7 @@ mod tests {
     use super::*;
     use crate::protocol::data::HeaderUpdate;
     use crate::protocol::fastvec::{FastVec, contents, serialize};
+    use crate::protocol::file_transfer::RejectKind;
 
     fn first_byte<const N: usize>(data: &FastVec<N>) -> u8 {
         match data {
@@ -140,7 +141,14 @@ mod tests {
             ServerHeader::ValueMap(1, 2, MapHeader::Set, 0),
             ServerHeader::Update(0.0),
             ServerHeader::ImageMulti(1, ImageMultiHeader::Reset),
-            ServerHeader::Transfer(1, TransferFrame::Reject { serial: 0 }, 0),
+            ServerHeader::Transfer(
+                1,
+                TransferFrame::Reject {
+                    serial: 0,
+                    kind: RejectKind::Rejected,
+                },
+                0,
+            ),
             ServerHeader::TransferLimits(1, 1),
             ServerHeader::LaneMark,
             ServerHeader::ConnectPending(1),
@@ -166,7 +174,14 @@ mod tests {
             ClientHeader::Ack(1),
             ClientHeader::Message(0),
             ClientHeader::Handshake(1, None, None),
-            ClientHeader::Transfer(1, TransferFrame::Reject { serial: 0 }, 0),
+            ClientHeader::Transfer(
+                1,
+                TransferFrame::Reject {
+                    serial: 0,
+                    kind: RejectKind::Rejected,
+                },
+                0,
+            ),
             ClientHeader::LaneAck,
             ClientHeader::AckKey(1, 2),
             ClientHeader::Request(1, 2, 3, 0),

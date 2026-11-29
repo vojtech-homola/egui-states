@@ -71,6 +71,11 @@ class TransferErrorKind(Enum):
     Protocol = 7
     #: The data exceeds the limit of an in-memory accept.
     TooLarge = 8
+    #: The server has no receiver for the upload.
+    NoReceiver = 9
+    #: The server's receiver raised before it answered the offer; the
+    #: message describes what it raised.
+    Receiver = 10
 
 
 class TransferError(Exception):

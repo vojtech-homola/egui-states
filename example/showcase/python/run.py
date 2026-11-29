@@ -105,7 +105,8 @@ def register_callbacks(server: StatesServer) -> None:  # noqa: PLR0915
         try:
             states.transfers.download.send_bytes(data, f"sample-{mebibytes}MiB.bin", meta=info)
         except TransferError as error:
-            print(f"download not sent: {error}")
+            # The client shows why, for example while the endpoint is busy.
+            raise RequestRejected(str(error)) from error
 
     def receive_upload(offer: TransferOffer) -> None:
         offer.accept_memory(64 * 1024 * 1024)
@@ -201,7 +202,7 @@ def register_callbacks(server: StatesServer) -> None:  # noqa: PLR0915
     states.queries.ask_confirm.connect(ask_confirm)
     states.queries.send_notices.connect(send_notices)
     states.commands.command.connect(on_command)
-    states.transfers.request_download.connect(send_sample)
+    states.transfers.request_download.on_request(send_sample)
     states.transfers.upload.on_offer(receive_upload)
     states.transfers.upload.connect(upload_finished)
 

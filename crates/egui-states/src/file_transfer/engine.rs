@@ -12,6 +12,7 @@
 //! native peers, the writer of file sinks. Both are tied to the generation of
 //! the connection that started them, so a reconnect never mixes transfers.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
@@ -24,11 +25,13 @@ use tokio::sync::{Notify, mpsc};
 use crate::file_transfer::shared::TransferShared;
 use crate::file_transfer::sink::Sink;
 use crate::file_transfer::source::Source;
+use crate::file_transfer::view::{self, EndpointView};
 use crate::file_transfer::{TransferError, TransferLimits, TransferStatus, names};
-use crate::protocol::VALUE_MAX_SIZE;
 use crate::protocol::file_transfer::{
-    AcceptMode, OfferBody, TransferFrame, decode_offer, encode_client, encode_offer, encode_server,
+    AcceptMode, OfferBody, RejectKind, TransferFrame, decode_offer, encode_client, encode_offer,
+    encode_server,
 };
+use crate::protocol::{VALUE_MAX_SIZE, cut_failure_message};
 
 /// Sends one encoded message into the state lane of the connection.
 pub(crate) type StateLane = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
@@ -175,14 +178,16 @@ const SINK_BATCH: usize = 1024 * 1024;
 struct Endpoint {
     role: Role,
     meta_type: u32,
-    /// How many receivers take the offers; without one, offers are rejected
+    /// Whether a receiver takes the offers; without one, offers are rejected
     /// at once.
-    receivers: usize,
+    has_receiver: bool,
     next_serial: u32,
     current: Option<Transfer>,
     /// A send whose files are still being picked.
     reserved: Option<Arc<TransferShared>>,
     last: Option<Arc<TransferShared>>,
+    /// What a client endpoint shows; `None` on a server.
+    view: Option<Arc<EndpointView>>,
     /// Threads waiting for the endpoint to become free, in call order.
     waiters: VecDeque<u64>,
     /// Accepts every offer and drops the data, for benchmarks.
@@ -312,10 +317,22 @@ struct Effects {
 }
 
 /// An offer handed to the application.
+#[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
 pub(crate) struct RawOffer {
     pub(crate) token: OfferToken,
     pub(crate) body: OfferBody,
     pub(crate) meta: Bytes,
+}
+
+/// What [`Engine::client_reserve`] came to.
+pub(crate) enum Reserve {
+    /// The endpoint is busy; nothing changed.
+    Busy,
+    /// The send cannot start; the endpoint's view shows why.
+    Failed,
+    /// The endpoint is reserved for the send, with its encoded metadata.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    Reserved(Arc<TransferShared>, Bytes),
 }
 
 /// The right to answer one offer. Dropping it unanswered rejects the offer.
@@ -325,9 +342,29 @@ pub(crate) struct OfferToken {
     serial: u32,
     shared: Arc<TransferShared>,
     answered: bool,
+    /// Set while a receiver runs: a drop then leaves the rejection to it.
+    defer: Option<Arc<Mutex<Defer>>>,
 }
 
-const NOT_ACCEPTED: &str = "the offer was not accepted";
+/// Whether the drop of an unanswered token waits for its receiver.
+struct Defer {
+    /// The receiver still runs; a drop only records itself.
+    armed: bool,
+    /// The token was dropped unanswered while armed.
+    dropped: bool,
+}
+
+/// The rejection of an offer whose token is dropped while its receiver runs;
+/// [`Self::finish`] makes it, once the receiver has returned.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) struct DeferredReject {
+    marker: Arc<Mutex<Defer>>,
+    /// Answers for the dropped token; it never rejects on its own drop.
+    token: OfferToken,
+}
+
+/// The reason of an offer that was not answered.
+pub(crate) const NOT_ANSWERED: &str = "the offer was not answered";
 
 impl Engine {
     pub(crate) fn new(side: Side, repaint: Option<Repaint>) -> Self {
@@ -353,6 +390,7 @@ impl Engine {
         }))
     }
 
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(super) fn from_inner(inner: Arc<Inner>) -> Self {
         Self(inner)
     }
@@ -370,25 +408,52 @@ impl Engine {
     }
 
     /// Adds an endpoint. A client takes the offers of its receiving
-    /// endpoints itself; a server needs a receiver set first.
-    pub(crate) fn register(&self, endpoint: u64, role: Role, meta_type: u32) {
-        // A client takes its offers with `take_offer` at any time.
-        let receivers = usize::from(self.0.side == Side::Client);
+    /// endpoints itself; a server needs a receiver set first. Returns what
+    /// a client endpoint shows.
+    pub(crate) fn register(
+        &self,
+        endpoint: u64,
+        role: Role,
+        meta_type: u32,
+    ) -> Option<Arc<EndpointView>> {
+        // A client endpoint always takes its offers: they wait for the
+        // application to read and answer them.
+        let client = self.0.side == Side::Client;
+        let has_receiver = client;
+        let view = client.then(|| EndpointView::new(self.0.repaint.clone()));
         self.0.state.lock().endpoints.insert(
             endpoint,
             Endpoint {
                 role,
                 meta_type,
-                receivers,
+                has_receiver,
                 next_serial: 0,
                 current: None,
                 reserved: None,
                 last: None,
+                view: view.clone(),
                 waiters: VecDeque::new(),
                 #[cfg(any(test, feature = "bench"))]
                 discard: false,
             },
         );
+        view
+    }
+
+    /// A new transfer of `endpoint`, shown by `view` on a client.
+    fn new_shared(
+        &self,
+        view: Option<&Arc<EndpointView>>,
+        endpoint: u64,
+        key: u64,
+    ) -> Arc<TransferShared> {
+        TransferShared::new(
+            self.0.this.clone(),
+            endpoint,
+            key,
+            self.0.repaint.clone(),
+            view,
+        )
     }
 
     /// Accepts every offer of the receiving `endpoint` at once and drops its
@@ -397,13 +462,13 @@ impl Engine {
     #[cfg_attr(not(feature = "client"), allow(dead_code))]
     pub(crate) fn discard_offers(&self, endpoint: u64) {
         if let Some(ep) = self.0.state.lock().endpoints.get_mut(&endpoint) {
-            ep.receivers = 1;
+            ep.has_receiver = true;
             ep.discard = true;
         }
     }
 
-    /// Adds (`present`) or removes a receiver of the offers of `endpoint`.
-    /// Removing the last one rejects an offer that is waiting.
+    /// Sets whether a receiver takes the offers of `endpoint`. Without one,
+    /// an offer that is waiting is rejected.
     #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn set_receiver(&self, endpoint: u64, present: bool) {
         let mut fx = Effects::default();
@@ -412,20 +477,15 @@ impl Engine {
             let Some(ep) = state.endpoints.get_mut(&endpoint) else {
                 return;
             };
-            if present {
-                ep.receivers += 1;
-            } else {
-                ep.receivers = ep.receivers.saturating_sub(1);
-            }
+            ep.has_receiver = present;
             let waiting = ep
                 .current
                 .as_ref()
                 .filter(|t| t.phase == Phase::Offered && !t.taken)
                 .map(|t| t.serial);
-            if ep.receivers == 0
-                && let Some(serial) = waiting
-            {
-                self.reject_locked(&mut state, endpoint, serial, "no receiver", None, &mut fx);
+            if !present && let Some(serial) = waiting {
+                let kind = RejectKind::NoReceiver;
+                self.reject_locked(&mut state, endpoint, serial, kind, "", None, &mut fx);
             }
         }
         self.apply(fx);
@@ -601,6 +661,7 @@ impl Engine {
             state.queue.clear();
             let ids: Vec<u64> = state.endpoints.keys().copied().collect();
             for id in ids {
+                Self::unshow_offer(&state, id);
                 Self::finish_locked(
                     &mut state,
                     id,
@@ -760,7 +821,10 @@ impl Engine {
                     self.emit(
                         &state,
                         endpoint,
-                        &TransferFrame::Reject { serial },
+                        &TransferFrame::Reject {
+                            serial,
+                            kind: RejectKind::Rejected,
+                        },
                         b"unknown endpoint",
                     );
                 }
@@ -776,13 +840,13 @@ impl Engine {
                 (Role::Send, TransferFrame::Accept { serial, mode }) => {
                     self.on_accept(&mut state, endpoint, serial, mode, &mut fx);
                 }
-                (Role::Send, TransferFrame::Reject { serial }) => {
+                (Role::Send, TransferFrame::Reject { serial, kind }) => {
                     if self.current(&state, endpoint, serial, &[Phase::Offered]) {
                         let reason = String::from_utf8_lossy(&payload).into_owned();
                         Self::finish_locked(
                             &mut state,
                             endpoint,
-                            TransferStatus::Failed(TransferError::Rejected(reason)),
+                            TransferStatus::Failed(rejection(kind, reason)),
                             &mut fx,
                         );
                     }
@@ -851,6 +915,9 @@ impl Engine {
                 }
                 (_, TransferFrame::Cancel { serial }) => {
                     if self.current(&state, endpoint, serial, &[]) {
+                        // An offer withdrawn before it was answered leaves
+                        // nothing to show.
+                        Self::unshow_offer(&state, endpoint);
                         let reason = (!payload.is_empty())
                             .then(|| String::from_utf8_lossy(&payload).into_owned());
                         Self::finish_locked(
@@ -925,14 +992,15 @@ impl Engine {
         payload: &[u8],
         fx: &mut Effects,
     ) {
-        let reject = |state: &State, reason: &str| {
+        let reject_as = |state: &State, kind: RejectKind, reason: &str| {
             self.emit(
                 state,
                 endpoint,
-                &TransferFrame::Reject { serial },
+                &TransferFrame::Reject { serial, kind },
                 reason.as_bytes(),
             );
         };
+        let reject = |state: &State, reason: &str| reject_as(state, RejectKind::Rejected, reason);
         // The same limits a local send checks, so a peer cannot make this
         // endpoint hold more. A payload over both limits together is not even
         // decoded.
@@ -959,11 +1027,10 @@ impl Engine {
         if ep.current.is_some() {
             return reject(state, "the endpoint already has an unfinished transfer");
         }
-        if ep.receivers == 0 {
-            return reject(state, "no receiver");
+        if !ep.has_receiver {
+            return reject_as(state, RejectKind::NoReceiver, "");
         }
-        let shared =
-            TransferShared::new(self.0.this.clone(), endpoint, key, self.0.repaint.clone());
+        let shared = self.new_shared(ep.view.as_ref(), endpoint, key);
         let meta = Bytes::copy_from_slice(meta);
         shared.bind(
             &body.name,
@@ -985,6 +1052,9 @@ impl Engine {
                 &[],
             );
             return;
+        }
+        if let Some(view) = &ep.view {
+            view.show_offer(&shared);
         }
         ep.current = Some(Transfer::new(serial, shared, body, meta, window));
         state.next_key += 1;
@@ -1131,6 +1201,7 @@ impl Engine {
     ///
     /// Fails without effect when no connection is attached, when the endpoint
     /// is busy, or when the offer is invalid.
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn send(
         &self,
         endpoint: u64,
@@ -1216,25 +1287,6 @@ impl Engine {
         Ok(shared)
     }
 
-    /// Makes the endpoint busy while the files of a send are picked; the
-    /// handle stays pending until [`Self::send_reserved`] or
-    /// [`Self::release`].
-    #[cfg_attr(not(feature = "client"), allow(dead_code))]
-    pub(crate) fn reserve(&self, endpoint: u64) -> Result<Arc<TransferShared>, TransferError> {
-        let mut state = self.0.state.lock();
-        let key = state.next_key;
-        let ep = Self::sending_endpoint(&mut state, endpoint)?;
-        if ep.is_busy() || !ep.waiters.is_empty() {
-            return Err(TransferError::Busy);
-        }
-        let shared =
-            TransferShared::new(self.0.this.clone(), endpoint, key, self.0.repaint.clone());
-        ep.reserved = Some(shared.clone());
-        ep.last = Some(shared.clone());
-        state.next_key += 1;
-        Ok(shared)
-    }
-
     /// Offers the files picked for a reserved send. A failure ends the
     /// handle.
     #[cfg_attr(not(feature = "client"), allow(dead_code))]
@@ -1290,19 +1342,26 @@ impl Engine {
             {
                 ep.reserved = None;
             }
+            // Under the lock, so a cancel never finds the endpoint free while
+            // its view still shows the send pending.
+            shared.set_status(TransferStatus::Failed(error));
         }
-        shared.set_status(TransferStatus::Failed(error));
         self.0.free.notify_all();
     }
 
-    fn offer_payload(body: &OfferBody, meta: &[u8]) -> Result<Vec<u8>, TransferError> {
-        names::validate_offer(body).map_err(TransferError::InvalidInput)?;
+    fn check_meta(meta: &[u8]) -> Result<(), TransferError> {
         if meta.len() > VALUE_MAX_SIZE {
             return Err(TransferError::Meta(format!(
                 "{} bytes, at most {VALUE_MAX_SIZE}",
                 meta.len()
             )));
         }
+        Ok(())
+    }
+
+    fn offer_payload(body: &OfferBody, meta: &[u8]) -> Result<Vec<u8>, TransferError> {
+        names::validate_offer(body).map_err(TransferError::InvalidInput)?;
+        Self::check_meta(meta)?;
         let body_len = postcard::experimental::serialized_size(body)
             .map_err(|e| TransferError::InvalidInput(e.to_string()))?;
         if body_len > VALUE_MAX_SIZE {
@@ -1339,7 +1398,11 @@ impl Engine {
         let shared = shared.unwrap_or_else(|| {
             let key = state.next_key;
             state.next_key += 1;
-            TransferShared::new(self.0.this.clone(), endpoint, key, self.0.repaint.clone())
+            let view = state
+                .endpoints
+                .get(&endpoint)
+                .and_then(|ep| ep.view.as_ref());
+            self.new_shared(view, endpoint, key)
         });
         shared.bind(
             &body.name,
@@ -1367,9 +1430,145 @@ impl Engine {
         shared
     }
 
+    // Client endpoints ---------------------------------------------------------
+
+    /// Offers `body` on a client's sending endpoint, as one send of the
+    /// application; the endpoint's view shows how it goes.
+    ///
+    /// Returns `false` without effect while the endpoint is busy. Otherwise
+    /// the view shows the send: pending, or failed for no connection, a
+    /// metadata error or an invalid offer.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn client_send(
+        &self,
+        endpoint: u64,
+        body: OfferBody,
+        meta: Result<Bytes, TransferError>,
+        source: Source,
+    ) -> bool {
+        let payload = meta
+            .clone()
+            .and_then(|meta| Self::offer_payload(&body, &meta));
+        let mut state = self.0.state.lock();
+        let Some(ep) = state.endpoints.get(&endpoint) else {
+            return false;
+        };
+        if ep.is_busy() || !ep.waiters.is_empty() {
+            return false;
+        }
+        let view = ep.view.clone().expect("a client endpoint has a view");
+        let checked = match Self::sending_endpoint(&mut state, endpoint) {
+            Ok(_) => meta.and_then(|meta| payload.map(|payload| (meta, payload))),
+            Err(error) => Err(error),
+        };
+        match checked {
+            Ok((meta, payload)) => {
+                let shared =
+                    self.offer_locked(&mut state, endpoint, None, body, meta, source, &payload);
+                view.show(&shared, view::PENDING);
+            }
+            Err(error) => view.fail_now(error),
+        }
+        true
+    }
+
+    /// Makes a client's sending endpoint busy while the files of a send are
+    /// picked; the view shows the send as pending until
+    /// [`Self::send_reserved`], [`Self::release`] or [`Self::release_idle`].
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn client_reserve(
+        &self,
+        endpoint: u64,
+        meta: Result<Bytes, TransferError>,
+    ) -> Reserve {
+        let mut state = self.0.state.lock();
+        let key = state.next_key;
+        let Some(ep) = state.endpoints.get(&endpoint) else {
+            return Reserve::Busy;
+        };
+        if ep.is_busy() || !ep.waiters.is_empty() {
+            return Reserve::Busy;
+        }
+        let view = ep.view.clone().expect("a client endpoint has a view");
+        let meta = Self::sending_endpoint(&mut state, endpoint)
+            .and(meta)
+            .and_then(|meta| Self::check_meta(&meta).map(|()| meta));
+        let meta = match meta {
+            Ok(meta) => meta,
+            Err(error) => {
+                view.fail_now(error);
+                return Reserve::Failed;
+            }
+        };
+        let shared = self.new_shared(Some(&view), endpoint, key);
+        let ep = state.endpoints.get_mut(&endpoint).expect("checked above");
+        ep.reserved = Some(shared.clone());
+        state.next_key += 1;
+        view.show(&shared, view::PENDING);
+        Reserve::Reserved(shared, meta)
+    }
+
+    /// Ends a reserved send whose picker found nothing: the endpoint is
+    /// free, and its view goes back to `Idle`. A reservation that already
+    /// ended keeps what it showed.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn release_idle(&self, shared: &Arc<TransferShared>) {
+        {
+            let mut state = self.0.state.lock();
+            let Some(ep) = state.endpoints.get_mut(&shared.endpoint) else {
+                return;
+            };
+            if !ep
+                .reserved
+                .as_ref()
+                .is_some_and(|reserved| Arc::ptr_eq(reserved, shared))
+            {
+                return;
+            }
+            ep.reserved = None;
+            if let Some(view) = &ep.view {
+                view.unshow(shared);
+            }
+            shared.set_status(cancelled(None));
+        }
+        self.0.free.notify_all();
+    }
+
+    /// Stops what a client endpoint does and frees it at once; its view goes
+    /// back to `Idle`. A reservation is dropped. A transfer in any phase is
+    /// cancelled, and the other side hears of it.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn cancel_endpoint(&self, endpoint: u64) {
+        let mut fx = Effects::default();
+        {
+            let mut state = self.0.state.lock();
+            let Some(ep) = state.endpoints.get_mut(&endpoint) else {
+                return;
+            };
+            let view = ep.view.clone();
+            if let Some(reserved) = ep.reserved.take() {
+                if let Some(view) = &view {
+                    view.unshow(&reserved);
+                }
+                reserved.set_status(cancelled(None));
+                fx.wake_free = true;
+            } else if let Some((serial, shared)) =
+                ep.current.as_ref().map(|t| (t.serial, t.shared.clone()))
+            {
+                self.emit(&state, endpoint, &TransferFrame::Cancel { serial }, &[]);
+                if let Some(view) = &view {
+                    view.unshow(&shared);
+                }
+                Self::finish_locked(&mut state, endpoint, cancelled(None), &mut fx);
+            }
+        }
+        self.apply(fx);
+    }
+
     // Receiving ----------------------------------------------------------------
 
     /// Hands the waiting offer of `endpoint` to the application, once.
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn take_offer(&self, endpoint: u64) -> Option<RawOffer> {
         let mut state = self.0.state.lock();
         let t = state
@@ -1386,20 +1585,59 @@ impl Engine {
                 serial: t.serial,
                 shared: t.shared.clone(),
                 answered: false,
+                defer: None,
             },
             body: t.body.clone(),
             meta: t.meta.clone(),
         })
     }
 
+    /// The files and metadata of the offer of `key` that waits on
+    /// `endpoint`, unanswered.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn offer_for(&self, endpoint: u64, key: u64) -> Option<(OfferBody, Bytes)> {
+        let state = self.0.state.lock();
+        let t = state
+            .endpoints
+            .get(&endpoint)?
+            .current
+            .as_ref()
+            .filter(|t| t.phase == Phase::Offered && !t.taken && t.shared.key == key)?;
+        Some((t.body.clone(), t.meta.clone()))
+    }
+
+    /// The right to answer the offer of `key`, once, while it waits on
+    /// `endpoint` unanswered. Keys are never used again, so an offer that
+    /// was withdrawn, replaced or answered never matches.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn answer_token(&self, endpoint: u64, key: u64) -> Option<OfferToken> {
+        let mut state = self.0.state.lock();
+        let t = state
+            .endpoints
+            .get_mut(&endpoint)?
+            .current
+            .as_mut()
+            .filter(|t| t.phase == Phase::Offered && !t.taken && t.shared.key == key)?;
+        t.taken = true;
+        Some(OfferToken {
+            engine: self.clone(),
+            endpoint,
+            serial: t.serial,
+            shared: t.shared.clone(),
+            answered: false,
+            defer: None,
+        })
+    }
+
     /// The most recent transfer of `endpoint` the application has a handle
     /// for.
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn last(&self, endpoint: u64) -> Option<Arc<TransferShared>> {
         self.0.state.lock().endpoints.get(&endpoint)?.last.clone()
     }
 
     /// Whether `endpoint` has an unfinished transfer or a send being picked.
-    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn is_busy(&self, endpoint: u64) -> bool {
         self.0
             .state
@@ -1410,6 +1648,7 @@ impl Engine {
     }
 
     /// Cancels the transfer of `shared`.
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn cancel(&self, shared: &Arc<TransferShared>, reason: Option<String>) {
         let mut fx = Effects::default();
         {
@@ -1462,6 +1701,23 @@ impl Engine {
             .filter(|t| t.serial == serial)
     }
 
+    /// Returns a client's receiving endpoint to `Idle` when its current
+    /// transfer is an offer not answered yet, also while its destination is
+    /// being picked: an offer that ends unanswered leaves nothing to show.
+    fn unshow_offer(state: &State, endpoint: u64) {
+        let Some(ep) = state.endpoints.get(&endpoint) else {
+            return;
+        };
+        if ep.role != Role::Receive {
+            return;
+        }
+        if let (Some(view), Some(t)) = (&ep.view, &ep.current)
+            && t.phase == Phase::Offered
+        {
+            view.unshow(&t.shared);
+        }
+    }
+
     /// Ends the current transfer of `endpoint` with `status`.
     fn finish_locked(
         state: &mut State,
@@ -1507,24 +1763,34 @@ impl Engine {
         Self::finish_locked(state, endpoint, TransferStatus::Failed(error), fx);
     }
 
-    /// Rejects an offer; the local handle, if any, ends with `local`, or as
-    /// rejected.
+    /// Rejects an offer as `kind`; the local handle, if any, ends with
+    /// `local`, or with the error the other side sees. The failure of a
+    /// receiver is cut to [`crate::protocol::MAX_FAILURE_MESSAGE`] bytes, as
+    /// the failure of a request is: an exception text or a panic message may
+    /// be of any length.
+    #[allow(clippy::too_many_arguments)]
     fn reject_locked(
         &self,
         state: &mut State,
         endpoint: u64,
         serial: u32,
+        kind: RejectKind,
         reason: &str,
         local: Option<TransferError>,
         fx: &mut Effects,
     ) {
+        let reason = match kind {
+            RejectKind::Receiver => cut_failure_message(reason),
+            RejectKind::Rejected | RejectKind::NoReceiver => Cow::Borrowed(reason),
+        };
+        let reason = reason.as_ref();
         self.emit(
             state,
             endpoint,
-            &TransferFrame::Reject { serial },
+            &TransferFrame::Reject { serial, kind },
             reason.as_bytes(),
         );
-        let error = local.unwrap_or_else(|| TransferError::Rejected(reason.to_string()));
+        let error = local.unwrap_or_else(|| rejection(kind, reason.to_string()));
         Self::finish_locked(state, endpoint, TransferStatus::Failed(error), fx);
     }
 
@@ -1578,6 +1844,15 @@ fn zip_name(set: &str) -> String {
     }
 }
 
+/// The error of an offer the receiver rejected as `kind`.
+fn rejection(kind: RejectKind, reason: String) -> TransferError {
+    match kind {
+        RejectKind::Rejected => TransferError::Rejected(reason),
+        RejectKind::NoReceiver => TransferError::NoReceiver,
+        RejectKind::Receiver => TransferError::Receiver(reason),
+    }
+}
+
 fn cancelled(reason: Option<String>) -> TransferStatus {
     TransferStatus::Failed(TransferError::Cancelled {
         by_peer: false,
@@ -1586,7 +1861,31 @@ fn cancelled(reason: Option<String>) -> TransferStatus {
 }
 
 impl OfferToken {
-    /// The handle the transfer will have.
+    /// Holds back the rejection on drop until the returned
+    /// [`DeferredReject`] is finished: a receiver that drops the token, or
+    /// fails, decides how the offer is rejected once it has returned. A
+    /// token still alive then is left alone.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn defer_drop(&mut self) -> DeferredReject {
+        let marker = Arc::new(Mutex::new(Defer {
+            armed: true,
+            dropped: false,
+        }));
+        self.defer = Some(marker.clone());
+        DeferredReject {
+            marker,
+            token: OfferToken {
+                engine: self.engine.clone(),
+                endpoint: self.endpoint,
+                serial: self.serial,
+                shared: self.shared.clone(),
+                answered: true,
+                defer: None,
+            },
+        }
+    }
+
+    /// The transfer the offer becomes.
     #[cfg_attr(any(not(feature = "client"), target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn shared(&self) -> &Arc<TransferShared> {
         &self.shared
@@ -1607,18 +1906,9 @@ impl OfferToken {
                 })
     }
 
-    /// Whether the offer was withdrawn by the sender or lost to a disconnect.
-    #[cfg_attr(not(feature = "client"), allow(dead_code))]
-    pub(crate) fn is_cancelled(&self) -> bool {
-        let state = self.engine.0.state.lock();
-        !self.is_open(&state)
-    }
-
-    /// Makes the handle the endpoint's last one while the destination is
-    /// still being picked, also when the offer has ended meanwhile: the
-    /// application holds the handle either way.
-    #[cfg_attr(any(not(feature = "client"), target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn expose(&self) {
+    /// Makes the transfer the application's: the endpoint's last one, and
+    /// reported when it finishes.
+    fn mark_exposed(&self) {
         let mut state = self.engine.0.state.lock();
         let Some(ep) = state.endpoints.get_mut(&self.endpoint) else {
             return;
@@ -1673,6 +1963,9 @@ impl OfferToken {
         let engine = self.engine.clone();
         let mut fx = Effects::default();
         let mut refused = None;
+        // The data an earlier memory download left, dropped once the lock is
+        // released.
+        let mut old_data = None;
         {
             let mut state = engine.0.state.lock();
             if !self.is_open(&state) {
@@ -1709,6 +2002,7 @@ impl OfferToken {
                     &mut state,
                     self.endpoint,
                     self.serial,
+                    RejectKind::Rejected,
                     &reason,
                     Some(error),
                     &mut fx,
@@ -1718,6 +2012,17 @@ impl OfferToken {
                 t.sink = Some(sink);
                 if let Some(path) = path {
                     t.shared.set_path(path);
+                }
+                if let Some(view) = state
+                    .endpoints
+                    .get(&self.endpoint)
+                    .and_then(|ep| ep.view.as_ref())
+                {
+                    // This accept starts a transfer, so the data of the
+                    // previous one goes; an accept that does not start one
+                    // leaves it.
+                    old_data = view.take_data();
+                    view.set_kind_for(&self.shared, view::PENDING);
                 }
                 engine.emit(
                     &state,
@@ -1731,38 +2036,58 @@ impl OfferToken {
             }
         }
         engine.apply(fx);
+        drop(old_data);
         match refused {
             Some(error) => Err(error),
             None => Ok(self.shared.clone()),
         }
     }
 
-    /// Rejects the offer; the handle, if the application holds one, ends with
-    /// `local`.
-    pub(crate) fn reject(mut self, reason: &str, local: Option<TransferError>) {
+    /// Rejects the offer as `kind`; the handle, if the application holds
+    /// one, ends with `local`.
+    /// On a client endpoint the status returns to `Idle`.
+    pub(crate) fn reject(mut self, kind: RejectKind, reason: &str, local: Option<TransferError>) {
         self.answered = true;
-        self.reject_inner(reason, local);
+        self.reject_inner(kind, reason, local, true);
     }
 
-    /// Fails the offer with `error` and returns the failed handle.
+    /// Fails the offer with `error` and returns the failed handle; a client
+    /// endpoint shows the failure.
     #[cfg_attr(not(any(feature = "client", feature = "server")), allow(dead_code))]
     pub(crate) fn fail(mut self, error: TransferError) -> Arc<TransferShared> {
         self.answered = true;
-        self.expose();
+        self.mark_exposed();
         let reason = error.to_string();
-        self.reject_inner(&reason, Some(error));
+        self.reject_inner(RejectKind::Rejected, &reason, Some(error), false);
         self.shared.clone()
     }
 
-    fn reject_inner(&self, reason: &str, local: Option<TransferError>) {
+    /// Rejects the offer if it is still open; `unshow` returns a client
+    /// endpoint to `Idle` first, otherwise it shows the failure.
+    fn reject_inner(
+        &self,
+        kind: RejectKind,
+        reason: &str,
+        local: Option<TransferError>,
+        unshow: bool,
+    ) {
         let mut fx = Effects::default();
         {
             let mut state = self.engine.0.state.lock();
             if self.is_open(&state) {
+                if unshow
+                    && let Some(view) = state
+                        .endpoints
+                        .get(&self.endpoint)
+                        .and_then(|ep| ep.view.as_ref())
+                {
+                    view.unshow(&self.shared);
+                }
                 self.engine.reject_locked(
                     &mut state,
                     self.endpoint,
                     self.serial,
+                    kind,
                     reason,
                     local,
                     &mut fx,
@@ -1779,9 +2104,42 @@ impl OfferToken {
 
 impl Drop for OfferToken {
     fn drop(&mut self) {
-        if !self.answered {
-            self.reject_inner(NOT_ACCEPTED, None);
+        if self.answered {
+            return;
         }
+        if let Some(marker) = &self.defer {
+            let mut defer = marker.lock();
+            if defer.armed {
+                defer.dropped = true;
+                return;
+            }
+        }
+        self.reject_inner(RejectKind::Rejected, NOT_ANSWERED, None, true);
+    }
+}
+
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+impl DeferredReject {
+    /// Ends the deferral. An offer whose token was dropped unanswered
+    /// meanwhile is rejected as `kind` with `reason`; from now on a drop
+    /// rejects as usual.
+    pub(crate) fn finish(&self, kind: RejectKind, reason: &str) {
+        let dropped = {
+            let mut defer = self.marker.lock();
+            defer.armed = false;
+            std::mem::take(&mut defer.dropped)
+        };
+        if dropped {
+            self.token.reject_inner(kind, reason, None, true);
+        }
+    }
+}
+
+impl Drop for DeferredReject {
+    fn drop(&mut self) {
+        // Once finished this does nothing; otherwise the offer is not left
+        // hanging.
+        self.finish(RejectKind::Rejected, NOT_ANSWERED);
     }
 }
 

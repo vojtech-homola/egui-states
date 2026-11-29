@@ -18,6 +18,7 @@ pub(crate) mod names;
 pub(crate) mod shared;
 pub(crate) mod sink;
 pub(crate) mod source;
+pub(crate) mod view;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod web;
 
@@ -29,7 +30,7 @@ use serde::{Serialize, de::DeserializeOwned};
 #[cfg(any(feature = "client", feature = "server"))]
 use crate::typed::Typed;
 
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 pub use shared::TransferHandle;
 
 /// The window of the default profile, `TransferProfile::Balanced`.
@@ -145,12 +146,18 @@ pub(crate) fn meta_type_id<M: Typed>() -> u32 {
     crate::protocol::data::header_type_id(&M::get_type()).unwrap_or(0)
 }
 
-/// Where a transfer stands.
+/// Where a transfer, or a client endpoint, stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransferStatus {
-    /// Waiting for a file to be picked, for the other side's answer, or
-    /// behind a transfer of another endpoint.
+    /// Nothing to show: nothing sent or offered yet, or the result was
+    /// cleared, cancelled, rejected or withdrawn. Client endpoints only.
+    Idle,
+    /// The server offers a transfer that is not answered yet; read it with
+    /// `Download::read_offer`. Client `Download` only.
+    Offered,
+    /// Waiting for a file to be picked, for the other side's answer or first
+    /// data, or behind a transfer of another endpoint.
     Pending,
     /// Data is flowing.
     Running,
@@ -165,7 +172,8 @@ pub enum TransferStatus {
 pub struct TransferProgress {
     /// Bytes across all files.
     pub done: u64,
-    /// Bytes in total; always known in this version.
+    /// Bytes in total. `None` when there is no transfer to show: a client
+    /// endpoint in `Idle`, or after a send that failed before it started.
     pub total: Option<u64>,
     /// Files completely transferred.
     pub files_done: u32,
@@ -198,6 +206,11 @@ pub enum TransferError {
     Disconnected,
     /// The receiver rejected the offer, with its reason.
     Rejected(String),
+    /// The server has no receiver for the upload.
+    NoReceiver,
+    /// The server's receiver raised or panicked, or returned an error, before
+    /// it answered the offer; the text describes what happened.
+    Receiver(String),
     /// A side cancelled the transfer.
     Cancelled {
         /// Whether the other side cancelled.
@@ -218,7 +231,8 @@ pub enum TransferError {
     Protocol(String),
     /// A wait on the server ran out.
     Timeout,
-    /// The input of a server send is invalid.
+    /// The input of a send is invalid, on the server or the client: a bad
+    /// name, a set of files without a name, or too many files.
     InvalidInput(String),
 }
 
@@ -230,6 +244,8 @@ impl fmt::Display for TransferError {
             Self::Disconnected => f.write_str("the connection ended"),
             Self::Rejected(reason) if reason.is_empty() => f.write_str("rejected"),
             Self::Rejected(reason) => write!(f, "rejected: {reason}"),
+            Self::NoReceiver => f.write_str("the server has no receiver for the upload"),
+            Self::Receiver(message) => write!(f, "the receiver failed: {message}"),
             Self::Cancelled { by_peer, reason } => {
                 f.write_str(if *by_peer {
                     "cancelled by the other side"

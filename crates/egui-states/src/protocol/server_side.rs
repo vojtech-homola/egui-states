@@ -3,11 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::VALUE_MAX_SIZE;
 use crate::protocol::fastvec::{FastVec, serialize_to_data};
 use crate::protocol::header::{ClientHeader, ServerHeader};
-use crate::protocol::limits::cut_failure_message;
 use crate::protocol::request::RequestFailure;
+use crate::protocol::{VALUE_MAX_SIZE, cut_failure_message};
 
 /// Chunk size of bulk transfers: Data, takes, image sets and collection
 /// replacements. Kept this small because the WebSocket library moves the
@@ -81,7 +80,7 @@ impl ServerHeader {
 
     /// The failure of request `number` of the request state `id`; `message`
     /// is sent for every kind but [`RequestFailure::NoHandler`], cut to
-    /// [`MAX_FAILURE_MESSAGE`] bytes.
+    /// [`MAX_FAILURE_MESSAGE`](crate::protocol::MAX_FAILURE_MESSAGE) bytes.
     pub fn serialize_request_failed<const N: usize>(
         id: u64,
         number: u32,
@@ -212,6 +211,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::MAX_FAILURE_MESSAGE;
     use crate::protocol::data::{
         DataHeader, DataMultiTakeHeader, DataTakeHeader, DataType, HeaderBytes, HeaderUpdate,
         MultiDataHeader, TransportType,
@@ -219,7 +219,6 @@ mod tests {
     use crate::protocol::fastvec::serialize;
     use crate::protocol::image::ImageUpdateHeader;
     use crate::protocol::image::{ImageHeader, ImageMultiHeader, ImageSetHeader, ImageType};
-    use crate::protocol::limits::MAX_FAILURE_MESSAGE;
 
     #[test]
     fn every_kind_of_failure_message_is_cut() {

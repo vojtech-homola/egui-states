@@ -24,8 +24,9 @@ pub(crate) enum TransferFrame {
     Chunk { serial: u32, last: bool },
     /// Receiver to sender. Grants the initial window of credit.
     Accept { serial: u32, mode: AcceptMode },
-    /// Receiver to sender. Payload: the reason as UTF-8.
-    Reject { serial: u32 },
+    /// Receiver to sender. Payload: the reason as UTF-8, empty for
+    /// [`RejectKind::NoReceiver`].
+    Reject { serial: u32, kind: RejectKind },
     /// Receiver to sender: `bytes` more may be sent.
     Credit { serial: u32, bytes: u32 },
     /// Either side, for a cancel by the user. Payload: the reason as UTF-8.
@@ -56,7 +57,7 @@ impl TransferFrame {
             Self::Offer { serial, .. }
             | Self::Chunk { serial, .. }
             | Self::Accept { serial, .. }
-            | Self::Reject { serial }
+            | Self::Reject { serial, .. }
             | Self::Credit { serial, .. }
             | Self::Cancel { serial }
             | Self::Finished { serial, .. }
@@ -75,6 +76,17 @@ pub(crate) enum AcceptMode {
     Http,
     /// One browser download of all files as an uncompressed zip.
     HttpBundled,
+}
+
+/// Why the receiver rejected an offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RejectKind {
+    /// Rejected on purpose, or not answered; the payload is the reason.
+    Rejected,
+    /// The receiving endpoint has no receiver for offers.
+    NoReceiver,
+    /// The receiver failed before it answered; the payload says how.
+    Receiver,
 }
 
 /// The files of an offer.
@@ -174,7 +186,10 @@ mod tests {
                 serial: 1,
                 mode: AcceptMode::Lane,
             },
-            TransferFrame::Reject { serial: 1 },
+            TransferFrame::Reject {
+                serial: 1,
+                kind: RejectKind::Rejected,
+            },
             TransferFrame::Credit {
                 serial: 1,
                 bytes: 0,
@@ -204,6 +219,19 @@ mod tests {
         for (index, mode) in modes.iter().enumerate() {
             let data = postcard::to_stdvec(mode).unwrap();
             assert_eq!(data[0], index as u8, "AcceptMode variant {index}");
+        }
+    }
+
+    #[test]
+    fn reject_kind_tags_are_stable() {
+        let kinds = [
+            RejectKind::Rejected,
+            RejectKind::NoReceiver,
+            RejectKind::Receiver,
+        ];
+        for (index, kind) in kinds.iter().enumerate() {
+            let data = postcard::to_stdvec(kind).unwrap();
+            assert_eq!(data, [index as u8], "RejectKind variant {index}");
         }
     }
 

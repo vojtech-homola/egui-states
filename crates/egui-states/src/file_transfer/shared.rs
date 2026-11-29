@@ -8,6 +8,7 @@ use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 
 use crate::file_transfer::engine::{self, Repaint};
+use crate::file_transfer::view::EndpointView;
 use crate::file_transfer::{TransferError, TransferProgress, TransferStatus};
 
 /// How long a running transfer waits before the progress it reported asks
@@ -21,7 +22,13 @@ pub(crate) struct TransferShared {
     state: Mutex<SharedState>,
     changed: Condvar,
     repaint: Option<Repaint>,
+    /// What the client endpoint of the transfer shows; it follows every
+    /// status change. Weak: the view shows the transfer, so a strong
+    /// reference would keep both alive once the endpoint is gone. The
+    /// engine's endpoint and the client's handle keep the view.
+    view: Option<Weak<EndpointView>>,
     /// The engine that runs the transfer, for `cancel`.
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(super) engine: Weak<engine::Inner>,
     /// The endpoint of the transfer.
     pub(super) endpoint: u64,
@@ -45,6 +52,7 @@ impl TransferShared {
         endpoint: u64,
         key: u64,
         repaint: Option<Repaint>,
+        view: Option<&Arc<EndpointView>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             name: OnceLock::new(),
@@ -59,18 +67,11 @@ impl TransferShared {
             }),
             changed: Condvar::new(),
             repaint,
+            view: view.map(Arc::downgrade),
             engine,
             endpoint,
             key,
         })
-    }
-
-    /// A transfer that failed before it started, with no engine behind it.
-    #[cfg_attr(not(feature = "client"), allow(dead_code))]
-    pub(crate) fn failed(error: TransferError, repaint: Option<Repaint>) -> Arc<Self> {
-        let shared = Self::new(Weak::new(), 0, u64::MAX, repaint);
-        shared.state.lock().status = TransferStatus::Failed(error);
-        shared
     }
 
     /// Records the files once they are known.
@@ -91,8 +92,18 @@ impl TransferShared {
         self.state.lock().done = done;
     }
 
+    /// Keeps the data of a transfer received into memory: on a client
+    /// endpoint the endpoint keeps it, so that a new offer does not take it
+    /// away. Data of an endpoint that is gone is dropped.
     pub(super) fn set_data(&self, data: Vec<u8>) {
-        self.state.lock().data = Some(data);
+        match &self.view {
+            Some(view) => {
+                if let Some(view) = view.upgrade() {
+                    view.store_data(data);
+                }
+            }
+            None => self.state.lock().data = Some(data),
+        }
     }
 
     /// Moves the transfer to `status` unless it has already finished;
@@ -105,6 +116,12 @@ impl TransferShared {
             }
             if status == TransferStatus::Done {
                 state.done = state.total;
+            }
+            // While the lock is held, so the view sees the changes of one
+            // transfer in their order, also when they come from several
+            // threads.
+            if let Some(view) = self.view.as_ref().and_then(Weak::upgrade) {
+                view.on_status(self, &status);
             }
             state.status = status;
         }
@@ -153,6 +170,7 @@ impl TransferShared {
         }
     }
 
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn take_data(&self) -> Option<Vec<u8>> {
         let mut state = self.state.lock();
         if state.status == TransferStatus::Done {
@@ -181,6 +199,7 @@ impl TransferShared {
     }
 
     /// Cancels the transfer; nothing happens once it has finished.
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn cancel(self: &Arc<Self>, reason: Option<String>) {
         if self.is_finished() {
             return;
@@ -245,17 +264,18 @@ fn files_done(sizes: &[u64], done: u64) -> u32 {
     count
 }
 
-/// One upload or download.
+/// One transfer of a server endpoint: a download it sends, or an upload it
+/// receives.
 ///
 /// A handle is cheap to clone, and every clone shows the same transfer.
 /// Dropping it does not cancel the transfer.
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 #[derive(Clone)]
 pub struct TransferHandle {
     pub(crate) shared: Arc<TransferShared>,
 }
 
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 impl TransferHandle {
     pub(crate) fn new(shared: Arc<TransferShared>) -> Self {
         Self { shared }
@@ -267,16 +287,11 @@ impl TransferHandle {
     }
 
     /// Returns how far the transfer has come.
-    ///
-    /// While the transfer runs, each call asks the egui client to repaint
-    /// again in 100 ms, so a progress bar keeps moving without other repaint
-    /// requests.
     pub fn progress(&self) -> TransferProgress {
         self.shared.progress()
     }
 
-    /// Returns the file name, or the name of the set; empty while a file is
-    /// still being picked.
+    /// Returns the file name, or the name of the set.
     pub fn name(&self) -> &str {
         self.shared.name()
     }
@@ -292,7 +307,7 @@ impl TransferHandle {
         self.shared.cancel(None);
     }
 
-    /// Takes the data of a download accepted into memory, once, after it is
+    /// Takes the data of an upload received into memory, once, after it is
     /// done; `None` for any other transfer.
     pub fn take_data(&self) -> Option<Vec<u8>> {
         self.shared.take_data()
@@ -335,7 +350,7 @@ impl TransferHandle {
     }
 }
 
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 impl std::fmt::Debug for TransferHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TransferHandle")
@@ -362,7 +377,7 @@ mod tests {
 
     #[test]
     fn a_finished_status_does_not_change() {
-        let shared = TransferShared::new(Weak::new(), 1, 1, None);
+        let shared = TransferShared::new(Weak::new(), 1, 1, None, None);
         assert!(shared.set_status(TransferStatus::Running));
         assert!(shared.set_status(TransferStatus::Done));
         assert!(!shared.set_status(TransferStatus::Failed(TransferError::Disconnected)));

@@ -38,10 +38,11 @@ pub(crate) fn check_value_size(name: impl std::fmt::Display, size: usize) -> Res
     Ok(())
 }
 
-/// Bytes of the message of a failed request or question at most, the
-/// ellipsis that marks a cut included. A rejection reason, an exception text,
-/// a panic message or a decoding error may be of any length, and one over the
-/// WebSocket message limit would make the peer drop the connection.
+/// Bytes of the message of a failed request, question or upload receiver at
+/// most, the ellipsis that marks a cut included. A rejection reason, an
+/// exception text, a panic message or a decoding error may be of any length,
+/// and one over the WebSocket message limit would make the peer drop the
+/// connection.
 pub(crate) const MAX_FAILURE_MESSAGE: usize = 4096;
 
 /// `message`, cut on a character boundary to [`MAX_FAILURE_MESSAGE`] bytes
@@ -59,16 +60,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn value_size_limit_is_inclusive() {
-        assert!(check_value_size("root.value", 0).is_ok());
-        assert!(check_value_size("root.value", VALUE_MAX_SIZE).is_ok());
-
-        let error = check_value_size("root.value", VALUE_MAX_SIZE + 1).unwrap_err();
-        assert!(error.contains("root.value"), "{error}");
-        assert!(error.contains(&(VALUE_MAX_SIZE + 1).to_string()), "{error}");
-    }
-
-    #[test]
     fn a_failure_message_is_cut_on_a_character_boundary() {
         let fits = "x".repeat(MAX_FAILURE_MESSAGE);
         assert_eq!(cut_failure_message(&fits), fits);
@@ -84,5 +75,15 @@ mod tests {
         assert!(cut.len() <= MAX_FAILURE_MESSAGE, "{}", cut.len());
         assert!(cut.ends_with("é…"), "{cut}");
         assert_eq!(cut.chars().count(), (MAX_FAILURE_MESSAGE - 3) / 2 + 1);
+    }
+
+    #[test]
+    fn value_size_limit_is_inclusive() {
+        assert!(check_value_size("root.value", 0).is_ok());
+        assert!(check_value_size("root.value", VALUE_MAX_SIZE).is_ok());
+
+        let error = check_value_size("root.value", VALUE_MAX_SIZE + 1).unwrap_err();
+        assert!(error.contains("root.value"), "{error}");
+        assert!(error.contains(&(VALUE_MAX_SIZE + 1).to_string()), "{error}");
     }
 }

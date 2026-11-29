@@ -364,15 +364,62 @@ def send(name: str) -> None:
     server.states.files.send_file(DATA / safe_name(name))
 ```
 
-and the client takes the offer in `update`, asking for a path without stopping
-the UI:
+and the client shows the offer in `update` and accepts it when the user
+asks, choosing a path without stopping the UI. The `Download` endpoint is the
+transfer itself: the offer waits on it, its status is `Offered` until it is
+answered, and `read_offer` looks at it without taking it, so nothing has to
+be kept across frames:
 
 ```rust
-if let Some(offer) = state.files.take_offer() {
-    offer.accept_with_dialog();
+let files = &state.files;
+files.read_offer(|offer| {
+    ui.label(offer.name());
+    if ui.button("save").clicked() {
+        files.accept_with_dialog();
+    }
+    if ui.button("no").clicked() {
+        files.reject("not now");
+    }
+});
+match files.status() {
+    TransferStatus::Running => {
+        ui.add(egui::ProgressBar::new(files.progress().fraction().unwrap_or(0.0)));
+    }
+    TransferStatus::Done | TransferStatus::Failed(_) => {
+        if ui.button("dismiss").clicked() {
+            files.clear();
+        }
+    }
+    _ => {}
 }
-if let Some(handle) = state.files.last() {
-    ui.add(egui::ProgressBar::new(handle.progress().fraction().unwrap_or(0.0)));
+```
+
+An accept or `reject` answers the offer last read and returns `false` when
+there is none to answer. `cancel()` stops a download in any busy state, also
+an offer not answered yet, and returns to `Idle`; so does a rejected or
+withdrawn offer and a closed save dialog. Data accepted into memory with
+`accept_memory` stays until `take_data()`, `clear()`, or the next accept that
+starts a transfer; a new offer, and an accept that starts none (the offer is
+gone, the endpoint refuses it, or the save dialog is closed), leave it.
+
+An `Upload` is the transfer itself: a send returns at once, `false` while
+one is still pending or running, and the endpoint's `status()` and
+`progress()` then show how it goes. `cancel()` stops it and `clear()`
+dismisses a finished result; both return to `Idle`:
+
+```rust
+let upload = &state.upload;
+if ui.add_enabled(!upload.is_busy(), egui::Button::new("upload")).clicked() {
+    upload.send_file_with_dialog(());
+}
+match upload.status() {
+    TransferStatus::Running => {
+        ui.add(egui::ProgressBar::new(upload.progress().fraction().unwrap_or(0.0)));
+    }
+    TransferStatus::Failed(error) => {
+        ui.label(error.to_string());
+    }
+    _ => {}
 }
 ```
 
@@ -396,7 +443,12 @@ a path from any dialog.
   for slow links such as a VPN, `Balanced` by default, or `Throughput` for a
   client on the same machine.
 - **One transfer per endpoint.** A send while an endpoint is busy fails, or
-  waits with `wait=True`. Several files go as one transfer with `send_files`.
+  waits with `wait=True`; on the client it returns `false`. Several files go
+  as one transfer with `send_files`.
+- **The client tells why an upload failed.** A refusal by the server's
+  receiver is `Rejected` with its reason; a server without a receiver is
+  `NoReceiver`, and a receiver that raised, panicked or returned an error is
+  `Receiver` with its message.
 - **Files are saved atomically.** A file appears under its name only once it
   is complete, with the sender's modification time.
 - **Browsers** upload `File` objects from a file picker, and download through

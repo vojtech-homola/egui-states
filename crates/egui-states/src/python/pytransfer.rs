@@ -10,11 +10,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use pyo3::exceptions::{PyOSError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyString};
 
 use crate::file_transfer::engine::Engine;
 use crate::file_transfer::shared::TransferShared;
 use crate::file_transfer::{TransferError, TransferStatus};
+use crate::protocol::file_transfer::RejectKind;
 use crate::python::pyserver::{decode_header, encode_header};
 use crate::python::pytypes::PyObjectType;
 use crate::server_core::file_transfer as core;
@@ -35,6 +36,8 @@ fn kind(error: &TransferError) -> u8 {
         TransferError::Io(_) => 5,
         TransferError::Unsupported(_) => 6,
         TransferError::TooLarge => 8,
+        TransferError::NoReceiver => 9,
+        TransferError::Receiver(_) => 10,
         _ => 7,
     }
 }
@@ -89,7 +92,9 @@ impl PyTransferHandle {
     /// 0 pending, 1 running, 2 done, 3 failed.
     fn status(&self) -> u8 {
         match self.shared.status() {
-            TransferStatus::Pending => 0,
+            // A server transfer is never idle or offered; only client
+            // endpoints are.
+            TransferStatus::Idle | TransferStatus::Offered | TransferStatus::Pending => 0,
             TransferStatus::Running => 1,
             TransferStatus::Done => 2,
             TransferStatus::Failed(_) => 3,
@@ -320,22 +325,40 @@ impl PyTransferOffer {
         Ok(self.accept(py, raw, sink, None))
     }
 
-    #[pyo3(signature = (reason=String::new()))]
-    fn reject(&self, py: Python, reason: String) -> PyResult<()> {
+    /// Rejects the offer with `reason`.
+    ///
+    /// Text that is not valid Unicode, such as a lone surrogate of a file
+    /// name, reaches the client with replacement characters, so the
+    /// rejection is always sent.
+    fn reject(&self, py: Python, reason: &Bound<PyString>) -> PyResult<()> {
+        let reason = reason.to_string_lossy().into_owned();
         let raw = self.take(false)?;
-        py.detach(move || raw.token.reject(&reason, None));
+        py.detach(move || raw.token.reject(RejectKind::Rejected, &reason, None));
         Ok(())
     }
 
     /// Rejects the offer unless it was answered; returns whether it was open.
-    fn close(&self, py: Python, reason: String) -> bool {
+    ///
+    /// `kind` is 0 for an offer the receiver left unanswered, 1 for one
+    /// without a receiver and 2 for one whose receiver raised. Text that is
+    /// not valid Unicode, such as a lone surrogate of a file name, reaches
+    /// the client with replacement characters, so the rejection is always
+    /// sent.
+    fn close(&self, py: Python, kind: u8, reason: &Bound<PyString>) -> PyResult<bool> {
+        let reason = reason.to_string_lossy().into_owned();
+        let kind = match kind {
+            0 => RejectKind::Rejected,
+            1 => RejectKind::NoReceiver,
+            2 => RejectKind::Receiver,
+            _ => return Err(PyValueError::new_err(format!("unknown rejection {kind}"))),
+        };
         let raw = self.offer.lock().take();
-        match raw {
+        Ok(match raw {
             Some(raw) => {
-                py.detach(move || raw.token.reject(&reason, None));
+                py.detach(move || raw.token.reject(kind, &reason, None));
                 true
             }
             None => false,
-        }
+        })
     }
 }
