@@ -4254,6 +4254,28 @@ mod connection_tests {
             server.stop();
         }
 
+        /// A request for an id the server does not know is answered with
+        /// a protocol failure, as the layouts are checked only when the
+        /// server is given a version.
+        #[test]
+        fn a_request_for_an_unknown_id_is_a_protocol_failure() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let mut peer = start(&server);
+            peer.request(17, type_id::<u8>(), 3, &[0]);
+            assert_eq!(
+                peer.outcomes(1),
+                [(
+                    17,
+                    3,
+                    failed(RequestFailure::Protocol, "Request with id 17 not found")
+                )]
+            );
+            server.stop();
+        }
+
         /// Serializes as an error, so it is never sent.
         struct Unencodable;
 

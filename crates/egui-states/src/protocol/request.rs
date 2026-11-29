@@ -16,6 +16,7 @@ pub(crate) enum RequestFailure {
     Rejected,
     /// The handler failed, or its answer could not be sent.
     Handler,
-    /// The server could not decode the request.
+    /// The server could not decode the request, or knows no request with
+    /// its id.
     Protocol,
 }

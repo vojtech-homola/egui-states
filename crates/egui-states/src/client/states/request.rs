@@ -45,7 +45,9 @@ pub enum RequestError {
     /// The handler raised or panicked, or its answer could not be sent.
     Handler(String),
     /// A message could not be decoded: the request on the server, or the
-    /// answer on the client.
+    /// answer on the client. The server also answers this way to a request
+    /// it does not know, which happens when the client's layout differs and
+    /// the server checks no version.
     Protocol(String),
 }
 

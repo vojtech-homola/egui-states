@@ -200,7 +200,7 @@ handler is answered with `NoHandler` at once, without a worker.
 | Python raises `RequestRejected`, Rust returns `Err` | `Failed(Rejected(reason))` | no |
 | Python raises anything else, Rust panics | `Failed(Handler(message))` | yes |
 | the answer does not encode, or is over 1 MiB | `Failed(Handler(message))` | yes |
-| the request does not decode | `Failed(Protocol(message))` | yes |
+| the request does not decode, or the server knows no request with its id | `Failed(Protocol(message))` | yes |
 | no handler | `Failed(NoHandler)` | no |
 
 When a connection ends, the client fails a pending request with
