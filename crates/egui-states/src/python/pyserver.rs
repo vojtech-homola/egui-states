@@ -2439,4 +2439,67 @@ mod tests {
             Python::attach(|py| core.borrow(py).stop(py));
         }
     }
+
+    /// A request that does not decode for Python is answered with a
+    /// protocol failure by `signal_get`, before it raises, or the client
+    /// waits for good.
+    #[test]
+    fn a_request_that_does_not_decode_is_a_protocol_failure() {
+        use crate::protocol::ServerHeader;
+        use crate::protocol::request::RequestFailure;
+
+        if crate::test_support::isolated() {
+            return;
+        }
+        Python::initialize();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (core, id, type_id) = Python::attach(|py| {
+            let core =
+                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
+                    .unwrap();
+            let text = Bound::new(py, STR).unwrap();
+            let id = core
+                .add_request(py, "root.request".to_string(), &text, &text)
+                .unwrap();
+            let type_id = text.borrow().object_type.get_hash(py).unwrap();
+            core.finalize(py).unwrap();
+            core.request_set_handler(id, true).unwrap();
+            core.start(py, port, Some([127, 0, 0, 1]), None).unwrap();
+            (core, id, type_id)
+        });
+        let mut client = silent_client(port);
+        client
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // A string of five bytes with one.
+        let mut bytes = postcard::to_stdvec(&ClientHeader::Request(id, type_id, 4, 2)).unwrap();
+        bytes.extend([5, b'a']);
+        client.send(Message::Binary(bytes.into())).unwrap();
+
+        let error = Python::attach(|py| core.signal_get(py, None).err().unwrap());
+        assert!(
+            Python::attach(|py| error.value(py).hasattr("_egui_value_id").unwrap()),
+            "{error}"
+        );
+        let message = loop {
+            let Message::Binary(frame) = client.read().unwrap() else {
+                continue;
+            };
+            let (header, payload) = postcard::take_from_bytes::<ServerHeader>(&frame).unwrap();
+            if let ServerHeader::RequestFailed(failed, number, failure, _) = header {
+                assert_eq!((failed, number, failure), (id, 4, RequestFailure::Protocol));
+                break postcard::from_bytes::<String>(payload).unwrap();
+            }
+        };
+        assert!(
+            message.starts_with("the request could not be decoded: "),
+            "{message}"
+        );
+        Python::attach(|py| core.stop(py));
+    }
 }

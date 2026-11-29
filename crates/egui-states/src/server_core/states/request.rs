@@ -283,6 +283,23 @@ mod tests {
         );
     }
 
+    /// A handler removed while its request waits leaves the request
+    /// waiting, so the worker answers it with `NoHandler`.
+    #[test]
+    fn a_request_waiting_when_its_handler_is_removed_stays_to_be_answered() {
+        let (core, signals, mut receiver) = core();
+        core.receive(REQ, 5, Bytes::new()).unwrap();
+        core.set_handler(false);
+        claim(&signals, None);
+        assert!(core.begin());
+        core.fail(RequestFailure::NoHandler, "");
+        assert_eq!(
+            failure(&mut receiver),
+            (5, RequestFailure::NoHandler, String::new())
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
     #[test]
     fn a_request_of_the_wrong_type_is_a_protocol_failure() {
         let (core, signals, mut receiver) = core();

@@ -4276,6 +4276,31 @@ mod connection_tests {
             server.stop();
         }
 
+        /// A request whose value does not decode is a protocol failure, and
+        /// the handler does not run.
+        #[test]
+        fn a_request_that_does_not_decode_is_a_protocol_failure() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let request = Request::<String, String>::new(&server, "root.request").unwrap();
+            let _handler = request.on_request(|_| -> String { panic!("the handler ran") });
+            let mut peer = start(&server);
+            // A string of five bytes with one.
+            peer.request(request.id(), type_id::<String>(), 2, &[5, b'a']);
+            let (id, number, outcome) = peer.outcomes(1).pop().unwrap();
+            assert_eq!((id, number), (request.id(), 2));
+            match outcome {
+                Outcome::Failed(RequestFailure::Protocol, message) => assert!(
+                    message.starts_with("the request could not be decoded: "),
+                    "{message}"
+                ),
+                outcome => panic!("expected a protocol failure, got {outcome:?}"),
+            }
+            server.stop();
+        }
+
         /// A long rejection reason reaches the client cut to 4096 bytes.
         #[test]
         fn a_long_rejection_reason_is_cut() {
