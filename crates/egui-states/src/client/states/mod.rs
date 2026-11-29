@@ -8,6 +8,7 @@ pub(crate) mod header;
 pub(crate) mod image;
 pub(crate) mod initial_value;
 pub(crate) mod map;
+pub(crate) mod request;
 pub(crate) mod values;
 pub(crate) mod vec;
 

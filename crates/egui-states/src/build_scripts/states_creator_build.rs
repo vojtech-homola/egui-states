@@ -14,6 +14,7 @@ use crate::client::states::initial_value::{InitValue, InitialValue};
 
 use crate::client::messages::MessageSender;
 use crate::client::states::map::MapState;
+use crate::client::states::request::Request;
 use crate::client::states::values::{Signal, Static, StaticAtomic, Value, ValueAtomic, ValueTake};
 use crate::client::states::vec::VecState;
 use crate::client::states_creator::{self, StatesCreator, hash_id_type, state_path};
@@ -400,6 +401,35 @@ impl StatesCreator for StatesCreatorBuild {
 
         self.states
             .push(StateType::Static(name.to_owned(), T::get_type(), init));
+        value
+    }
+
+    fn request<Req, Resp>(&mut self, name: &str) -> Request<Req, Resp>
+    where
+        Req: Serialize + Typed + Send + Sync + 'static,
+        Resp: for<'a> Deserialize<'a> + Typed + Send + Sync + 'static,
+    {
+        self.collect_rust_derives::<Req>();
+        self.collect_rust_derives::<Resp>();
+        let (full_name, id) = state_path(&self.parent, name);
+        let type_hash = states_creator::request_hash::<Req, Resp>();
+        hash_id_type(
+            &mut self.version_hasher,
+            id,
+            type_hash,
+            states_creator::REQUEST_HASH_ID,
+        );
+
+        // Codegen only walks the layout, so the handle needs no connection.
+        let value = Request::new(
+            full_name,
+            id,
+            Req::get_type().get_hash(),
+            Resp::get_type().get_hash(),
+            self.sender.clone(),
+            Default::default(),
+            egui::Context::default(),
+        );
         value
     }
 

@@ -2,6 +2,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,7 @@ use crate::client::states::header::HeaderValue;
 use crate::client::states::image::{Image, ImageMulti, UpdateImage, UpdateImageMulti};
 use crate::client::states::initial_value::InitialValue;
 use crate::client::states::map::{MapState, UpdateMap};
+use crate::client::states::request::{Request, UpdateRequest};
 use crate::client::states::values::{
     Signal, Static, StaticAtomic, UpdateValue, UpdateValueTake, Value, ValueAtomic, ValueTake,
 };
@@ -134,6 +136,13 @@ pub trait StatesCreator {
     fn signal<T>(&mut self, name: &'static str) -> Signal<T>
     where
         T: Serialize + Typed + Clone + Send + Sync + 'static;
+
+    /// Creates a client-to-server request with values of type `Req`, answered
+    /// by the server's handler with a value of type `Resp`.
+    fn request<Req, Resp>(&mut self, name: &'static str) -> Request<Req, Resp>
+    where
+        Req: Serialize + Typed + Send + Sync + 'static,
+        Resp: for<'a> Deserialize<'a> + Typed + Send + Sync + 'static;
 
     /// Creates a server-controlled egui image texture with header type `H`;
     /// `()` means no header.
@@ -253,6 +262,7 @@ pub(crate) enum ClientState {
     ImageMulti(Arc<dyn UpdateImageMulti>),
     Map(Arc<dyn UpdateMap>),
     Vec(Arc<dyn UpdateList>),
+    Request(Arc<dyn UpdateRequest>),
 }
 
 /// Typed lookups; a state of another kind is reported like a missing one.
@@ -278,13 +288,17 @@ pub(crate) struct ValuesList {
     pub(crate) states: NoHashMap<u64, ClientState>,
     /// The engine of the file transfer endpoints.
     pub(crate) transfers: Engine,
+    /// Whether the client has an accepted connection; requests read it when
+    /// they are sent.
+    connected: Arc<AtomicBool>,
 }
 
 impl ValuesList {
-    fn new(transfers: Engine) -> Self {
+    fn new(transfers: Engine, connected: Arc<AtomicBool>) -> Self {
         Self {
             states: NoHashMap::default(),
             transfers,
+            connected,
         }
     }
 
@@ -300,11 +314,15 @@ impl ValuesList {
         image_multi: ImageMulti => Arc<dyn UpdateImageMulti>,
         map: Map => Arc<dyn UpdateMap>,
         vec: Vec => Arc<dyn UpdateList>,
+        request: Request => Arc<dyn UpdateRequest>,
     }
 
     /// Drops acknowledgement duties and partial transfers left over from a
     /// closed connection.
     pub(crate) fn disconnected(&self) {
+        // Cleared before the requests are failed: a send that sees the
+        // connection has locked its request first, so it is failed below.
+        self.connected.store(false, Ordering::SeqCst);
         for state in self.states.values() {
             match state {
                 ClientState::ValueTake(state) => state.disconnected(),
@@ -316,6 +334,7 @@ impl ValuesList {
                 ClientState::ImageMulti(state) => state.disconnected(),
                 ClientState::Map(state) => state.disconnected(),
                 ClientState::Vec(state) => state.disconnected(),
+                ClientState::Request(state) => state.disconnected(),
                 ClientState::Value(_) | ClientState::Static(_) => {}
             }
         }
@@ -332,6 +351,7 @@ impl ValuesList {
                 _ => {}
             }
         }
+        self.connected.store(true, Ordering::SeqCst);
     }
 }
 
@@ -363,6 +383,13 @@ pub(crate) const UPLOAD_HASH_ID: u8 = 14;
 /// Only an `Image` with a header mixes it in; one without keeps hashing its
 /// id alone.
 pub(crate) const IMAGE_HASH_ID: u8 = 15;
+pub(crate) const REQUEST_HASH_ID: u8 = 16;
+
+/// The type hash of a request with the request type `Req` and the answer
+/// type `Resp`, for the layout hash.
+pub(crate) fn request_hash<Req: Typed, Resp: Typed>() -> u32 {
+    Resp::get_type().get_hash_from(Req::get_type().get_hash())
+}
 
 /// Runtime state factory used internally by [`crate::ClientBuilder`].
 pub struct StatesCreatorClient {
@@ -384,17 +411,20 @@ impl StatesCreatorClient {
             None => repaint_context.request_repaint(),
         });
         let transfers = Engine::new(Side::Client, Some(repaint));
-        Self::with_transfers(sender, context, parent, transfers)
+        let values = ValuesList::new(transfers, Arc::new(AtomicBool::new(false)));
+        Self::with_values(sender, context, parent, values)
     }
 
-    fn with_transfers(
+    /// A creator whose states share the transfer engine and the connection
+    /// flag of `values`.
+    fn with_values(
         sender: MessageSender,
         context: egui::Context,
         parent: String,
-        transfers: Engine,
+        values: ValuesList,
     ) -> Self {
         Self {
-            val: ValuesList::new(transfers),
+            val: values,
             sender,
             context,
             parent,
@@ -418,11 +448,12 @@ impl StatesCreatorClient {
 impl StatesCreator for StatesCreatorClient {
     fn substate<S: State>(&mut self, name: &str) -> S {
         let parent = format!("{}.{}", self.parent, name);
-        let mut creator = StatesCreatorClient::with_transfers(
+        let values = ValuesList::new(self.val.transfers.clone(), self.val.connected.clone());
+        let mut creator = StatesCreatorClient::with_values(
             self.sender.clone(),
             self.context.clone(),
             parent,
-            self.val.transfers.clone(),
+            values,
         );
         let substate = S::new(&mut creator);
         creator
@@ -577,6 +608,30 @@ impl StatesCreator for StatesCreatorClient {
         hash_id_type(&mut self.version_hasher, id, type_id, SIGNAL_HASH_ID);
 
         Signal::new(name, id, type_id, self.sender.clone())
+    }
+
+    fn request<Req, Resp>(&mut self, name: &str) -> Request<Req, Resp>
+    where
+        Req: Serialize + Typed + Send + Sync + 'static,
+        Resp: for<'a> Deserialize<'a> + Typed + Send + Sync + 'static,
+    {
+        let (name, id) = state_path(&self.parent, name);
+        let type_hash = request_hash::<Req, Resp>();
+        hash_id_type(&mut self.version_hasher, id, type_hash, REQUEST_HASH_ID);
+
+        let value = Request::new(
+            name,
+            id,
+            Req::get_type().get_hash(),
+            Resp::get_type().get_hash(),
+            self.sender.clone(),
+            self.val.connected.clone(),
+            self.context.clone(),
+        );
+        self.val
+            .states
+            .insert(id, ClientState::Request(Arc::new(value.clone())));
+        value
     }
 
     fn map<K, V>(&mut self, name: &str) -> MapState<K, V>

@@ -134,6 +134,7 @@ pub use client::{
         image::{Image, ImageMulti},
         initial_value::{InitValue, InitialValue},
         map::MapState,
+        request::{Request, RequestError, RequestStatus},
         values::{
             Changed, Diff, DiffAtomic, Signal, Static, StaticAtomic, VALUE_TAKE_QUEUE, Value,
             ValueAtomic, ValueTake,
