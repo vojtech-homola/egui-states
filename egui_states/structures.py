@@ -2954,10 +2954,12 @@ class Upload(_TransferEndpoint):
         return self._receiver is not None or bool(self._finished)
 
     def _dispatch_offer(self) -> None:
-        receiver = self._receiver
+        # The offer first, then the receiver: a worker that wakes late for an
+        # older event may find a newer offer, which goes to the receiver set now.
         offer = self._server.transfer_take_offer(self._value_id)
         if offer is None:
             return
+        receiver = self._receiver
         if receiver is None:
             offer.close(_REJECT_NO_RECEIVER, "")
             return

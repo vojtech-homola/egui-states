@@ -111,12 +111,9 @@ struct OfferDispatch<M> {
 
 impl<M: TransferMeta> OfferDispatch<M> {
     fn run(&self) {
-        let current = self
-            .slot
-            .current
-            .lock()
-            .as_ref()
-            .map(|installed| (installed.receiver.clone(), installed.location));
+        // The offer first, then the receiver: a worker that wakes late for an
+        // older event may find a newer offer, and that one goes to the
+        // receiver installed now.
         let Some(RawOffer {
             mut token,
             body,
@@ -125,6 +122,12 @@ impl<M: TransferMeta> OfferDispatch<M> {
         else {
             return;
         };
+        let current = self
+            .slot
+            .current
+            .lock()
+            .as_ref()
+            .map(|installed| (installed.receiver.clone(), installed.location));
         let Some((receiver, location)) = current else {
             // The receiver went away after the offer arrived.
             token.reject(RejectKind::NoReceiver, "", None);
