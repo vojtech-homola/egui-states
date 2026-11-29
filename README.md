@@ -30,6 +30,8 @@ pub struct CounterState {
 - `Signal<T>` sends a client event to server callbacks without retaining a value.
 - `Request<Req, Resp>` sends a request to one server handler, and the client
   gets that handler's answer, or the reason there is none.
+- `Query<Req, Resp>` is the reverse: the server asks a question, such as a
+  confirmation dialog, and the UI answers it.
 - `ValueAtomic<T>` and `StaticAtomic<T>` work like `Value` and `Static` for a
   small copyable value: a number, `bool`, or a fieldless enum with
   `#[derive(egui_states::Atomic)]`. Their `get()` is one atomic load instead
@@ -231,6 +233,111 @@ The handler runs on a callback worker and holds it while it runs, also while
 it waits, for example for the user to confirm. What it changes before it
 returns reaches the client before the answer, with the exceptions listed in
 [requests](docs/architecture.md#requests).
+
+A `Query<Req, Resp>` is a question from the server that the UI answers, such
+as a confirmation dialog. The client holds one question at a time; the server
+sends the next one after the answer. One `#[state(queue)]` query can carry
+every dialog of an application:
+
+```rust
+#[egui_states::typed]
+#[derive(Clone, PartialEq)]
+pub struct Dialog {
+    pub title: String,
+    pub text: String,
+    pub confirm: bool, // OK and Cancel, or only OK
+}
+
+#[derive(egui_states::State)]
+pub struct AppState {
+    #[state(queue)]
+    pub dialog: Query<Dialog, bool>,
+}
+
+// `read` marks the question as read; `answer` answers only that one.
+let answer = state.dialog.read(|dialog| {
+    let mut answer = None;
+    egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
+        ui.heading(&dialog.title);
+        ui.label(&dialog.text);
+        if ui.button("OK").clicked() {
+            answer = Some(true);
+        }
+        if dialog.confirm && ui.button("Cancel").clicked() {
+            answer = Some(false);
+        }
+    });
+    answer
+});
+if let Some(Some(answer)) = answer {
+    state.dialog.answer(answer);
+}
+```
+
+`answer()` answers only the question `get()` or `read()` saw last, so a click
+never answers a question the UI did not show: a `()` question still needs
+`get()` or `read()` first. An `answer()` on a question that was never read
+returns `false` and logs a warning; one on a question the server withdrew or
+replaced after the read returns `false` silently. `is_pending()` is one atomic
+load and does not count as a read.
+
+On the server, `ask()` puts a question and blocks until the client answers;
+`send()` puts one nobody waits for, such as a notice, and returns at once:
+
+```python
+from egui_states import QueryError
+
+
+def delete(path: str) -> None:
+    dialog = server.states.dialog
+    try:
+        if not dialog.ask(Dialog("Delete", f"Delete {path}?", confirm=True), timeout=60):
+            return
+    except (QueryError, TimeoutError):
+        return
+    os.remove(path)
+    dialog.send(Dialog("Deleted", f"{path} was deleted.", confirm=False))
+```
+
+`ask()` without a timeout blocks until the client answers or disconnects, or
+`cancel()` is called: there is no "no handler" case. With the heartbeat
+disabled, a client that vanished without closing the connection is not
+noticed, so a blocked `ask()` without a timeout stays blocked. After the
+timeout the question is withdrawn from the client; an answer that arrived
+first wins. The questions of `ask()` and `send()` take their turns in call
+order. A `send()` question has no timeout, so one the UI never answers holds
+the turn of every later question, `ask()` included, until the client
+disconnects or `cancel()` is called. `send()` returns `False` when no client
+is connected, the question is over 1 MiB, or the stored `send()` questions
+fill the capacity: 1, or 100 with `#[state(queue)]`, or N with
+`#[state(queue = N)]`. Errors the client reports for a `send()` question are
+logged as errors on the server.
+
+In Python, `ask()` releases the GIL while it waits. On the main thread,
+`KeyboardInterrupt`, or another exception a signal handler raises, withdraws
+the question and propagates; Python delivers signals to the main thread
+only. A question of the wrong type raises `TypeError`. Inside a callback,
+`ask()` holds that worker while it waits; the answer needs no worker. In
+Rust, `ask(question, timeout)` returns a `Result`, and `QueryError` converts
+into `ServerError`, so `?` works in callbacks; do not call it from a thread
+of an async runtime. A question that ends without an answer raises
+`QueryError`, whose `kind` is a `QueryErrorKind`, or the built-in
+`TimeoutError` (`QueryError::Timeout` in Rust):
+
+| Kind | Why |
+|---|---|
+| `NotConnected` | no client was connected when `ask()` was called |
+| `Disconnected` | the connection ended, or another client took it over, before an answer |
+| `Cancelled` | `cancel()` withdrew the question |
+| `TooLarge` | the question, or the client's answer, is over 1 MiB |
+| `Protocol` | a message could not be decoded on either side, or the ids disagree |
+
+When the connection ends, the client drops its question and what it read,
+and every waiting `ask()` fails with `Disconnected`; questions are never
+carried over to a new connection. A question asked while a new client is being
+synchronized waits for the end of the synchronization. What the server
+changed before `ask()` or `send()` returned reaches the client before the
+question, with the exceptions listed in [queries](docs/architecture.md#queries).
 
 ## File transfers
 
