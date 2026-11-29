@@ -18,8 +18,8 @@ struct Slot<Req> {
     /// The number of the question `read()` or `get()` saw last; 0 for none.
     last_read: u32,
     /// Whether a withdrawal, or a question that replaced it, removed the
-    /// question numbered `last_read`. An `answer()` after that is the normal
-    /// race, not a missing read, and logs nothing.
+    /// question numbered `last_read`. The first `answer()` after that is the
+    /// normal race, not a missing read, and logs nothing; it clears the flag.
     read_withdrawn: bool,
 }
 
@@ -175,7 +175,10 @@ impl<Req, Resp: Serialize> Query<Req, Resp> {
                 None => return false,
                 Some((number, _)) if *number == slot.last_read => *number,
                 Some(_) => {
-                    if !slot.read_withdrawn {
+                    // The click meant the withdrawn question; excused once.
+                    if slot.read_withdrawn {
+                        slot.read_withdrawn = false;
+                    } else {
                         log::warn!(
                             target: crate::LOG_TARGET,
                             "answer() on Query '{}' without reading the question; call get() or read() first",
@@ -270,9 +273,7 @@ where
         if !matches!(&slot.question, Some((held, _)) if *held == number) {
             return;
         }
-        if number == slot.last_read {
-            slot.read_withdrawn = true;
-        }
+        slot.read_withdrawn = number == slot.last_read;
         slot.question = None;
         self.inner.current.store(0, Ordering::Release);
     }
@@ -415,10 +416,37 @@ mod tests {
         assert!(f.query.answer("y"));
         assert_eq!(sent(&mut f.rx), [Sent::Answer(3, encoded("y"))]);
 
-        // A question that was never read warns, even after a withdrawal.
+        // A question that was never read warns, right after a withdrawal:
+        // the read 4 was withdrawn, but so was the unread 5 after it.
         ask(&f.query, 4, "fourth");
+        assert!(f.query.get().is_some());
+        f.query.withdraw(4);
+        ask(&f.query, 5, "fifth");
+        f.query.withdraw(5);
+        ask(&f.query, 6, "sixth");
         assert!(!f.query.answer("z"));
         assert!(warnings.try_recv().is_ok());
+        assert!(sent(&mut f.rx).is_empty());
+    }
+
+    /// The withdrawal excuses one `answer()` only: the next one on the
+    /// question that was never read warns.
+    #[test]
+    fn a_withdrawal_excuses_one_answer() {
+        if crate::test_support::isolated() {
+            return;
+        }
+        let warnings = crate::test_support::client_logs(log::Level::Warn);
+        let mut f = fixture();
+        ask(&f.query, 1, "first");
+        assert!(f.query.get().is_some());
+        f.query.withdraw(1);
+        ask(&f.query, 2, "second");
+        assert!(!f.query.answer("x"));
+        assert!(warnings.try_recv().is_err());
+        assert!(!f.query.answer("x"));
+        assert!(warnings.try_recv().is_ok());
+        assert!(sent(&mut f.rx).is_empty());
     }
 
     #[test]
