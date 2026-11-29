@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::VALUE_MAX_SIZE;
 use crate::protocol::fastvec::{FastVec, serialize_to_data};
 use crate::protocol::header::{ClientHeader, ServerHeader};
+use crate::protocol::request::RequestFailure;
 
 /// Chunk size of bulk transfers: Data, takes, image sets and collection
 /// replacements. Kept this small because the WebSocket library moves the
@@ -62,6 +63,39 @@ impl ServerHeader {
         data.extend_from_slice(value_data);
         Ok(data)
     }
+
+    /// The answer to request `number` of the request state `id`.
+    pub fn serialize_request_done<const N: usize>(
+        id: u64,
+        type_id: u32,
+        number: u32,
+        answer: &[u8],
+    ) -> Result<FastVec<N>, &'static str> {
+        let header = ServerHeader::RequestDone(id, type_id, number, answer.len() as u32);
+        let mut data = FastVec::<N>::new();
+        serialize_to_data(&header, &mut data).map_err(|_| "Failed to serialize header")?;
+        data.extend_from_slice(answer);
+        Ok(data)
+    }
+
+    /// The failure of request `number` of the request state `id`; `message`
+    /// is sent for every kind but [`RequestFailure::NoHandler`].
+    pub fn serialize_request_failed<const N: usize>(
+        id: u64,
+        number: u32,
+        failure: RequestFailure,
+        message: &str,
+    ) -> Result<FastVec<N>, &'static str> {
+        let payload = match failure {
+            RequestFailure::NoHandler => Vec::new(),
+            _ => postcard::to_stdvec(&message).map_err(|_| "Failed to serialize the message")?,
+        };
+        let header = ServerHeader::RequestFailed(id, number, failure, payload.len() as u32);
+        let mut data = FastVec::<N>::new();
+        serialize_to_data(&header, &mut data).map_err(|_| "Failed to serialize header")?;
+        data.extend_from_slice(&payload);
+        Ok(data)
+    }
 }
 
 impl ClientHeader {
@@ -71,8 +105,13 @@ impl ClientHeader {
             Self::Value(.., size)
             | Self::Signal(.., size)
             | Self::Message(size)
-            | Self::Transfer(.., size) => *size,
-            Self::Ack(_) | Self::AckKey(..) | Self::Handshake(..) | Self::LaneAck => 0,
+            | Self::Transfer(.., size)
+            | Self::Request(.., size) => *size,
+            Self::Ack(_)
+            | Self::AckKey(..)
+            | Self::Handshake(..)
+            | Self::LaneAck
+            | Self::RequestCancel(..) => 0,
         }
     }
 

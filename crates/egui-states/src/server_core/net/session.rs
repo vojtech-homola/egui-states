@@ -790,6 +790,9 @@ async fn reader<S: FrameSource>(
                 transfers.handle_frame(endpoint, frame, payload);
             }
             Ok(ClientMessage::LaneAck) => answers.answer(),
+            Ok(ClientMessage::Request(id, ..) | ClientMessage::RequestCancel(id, _)) => {
+                signals.error(format_args!("Request with id {} not found", id))
+            }
         }
     }
 

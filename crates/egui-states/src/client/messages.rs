@@ -310,6 +310,9 @@ pub(crate) async fn handle_message(
                 return Err(format!("Value with id {} not found", id));
             }
         },
+        ServerHeader::RequestDone(id, ..) | ServerHeader::RequestFailed(id, ..) => {
+            return Err(format!("Request with id {} not found", id));
+        }
         ServerHeader::Static(id, type_id, ..) => match vals.static_value(id) {
             Some(value) => value.update_value(type_id, &payload)?,
             None => return Err(format!("Static with id {} not found", id)),
@@ -988,11 +991,13 @@ mod serializer_tests {
                 ClientHeader::Value(_, _, _, size)
                 | ClientHeader::Signal(_, _, size)
                 | ClientHeader::Message(size)
-                | ClientHeader::Transfer(_, _, size) => size as usize,
+                | ClientHeader::Transfer(_, _, size)
+                | ClientHeader::Request(_, _, _, size) => size as usize,
                 ClientHeader::Ack(_)
                 | ClientHeader::AckKey(..)
                 | ClientHeader::Handshake(..)
-                | ClientHeader::LaneAck => 0,
+                | ClientHeader::LaneAck
+                | ClientHeader::RequestCancel(..) => 0,
             };
             rest = &after[payload..];
             headers.push(header);

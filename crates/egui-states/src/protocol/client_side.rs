@@ -26,7 +26,9 @@ impl ServerHeader {
                 header.payload_len()
             }
             Self::ImageMulti(_, ImageMultiHeader::Modify(_, _, size)) => *size,
-            Self::Transfer(.., size) => *size,
+            Self::Transfer(.., size)
+            | Self::RequestDone(.., size)
+            | Self::RequestFailed(.., size) => *size,
             Self::MultiData(..) | Self::DataMultiTake(..) | Self::ImageMulti(..) => 0,
             Self::Update(_)
             | Self::TransferLimits(..)
@@ -58,7 +60,11 @@ impl ServerHeader {
     /// chunks of a split transfer are only buffered and do not.
     pub(crate) fn changes_state(&self) -> bool {
         match self {
-            Self::Value(..) | Self::ValueTake(..) | Self::Static(..) => true,
+            Self::Value(..)
+            | Self::ValueTake(..)
+            | Self::Static(..)
+            | Self::RequestDone(..)
+            | Self::RequestFailed(..) => true,
             Self::ValueVec(_, _, header, _) => {
                 !matches!(header, VecHeader::Begin(_) | VecHeader::Chunk(_))
             }
@@ -105,6 +111,8 @@ impl ServerHeader {
             Self::ConnectPending(_) => "Incomplete ConnectPending message",
             Self::Heartbeat(_) => "Incomplete Heartbeat message",
             Self::KeepAlive => "Incomplete KeepAlive message",
+            Self::RequestDone(..) => "Incomplete data for RequestDone message",
+            Self::RequestFailed(..) => "Incomplete data for RequestFailed message",
         }
     }
 

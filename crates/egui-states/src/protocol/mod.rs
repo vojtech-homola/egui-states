@@ -17,6 +17,7 @@ pub(crate) mod collections;
 pub(crate) mod data;
 pub(crate) mod file_transfer;
 pub(crate) mod image;
+pub(crate) mod request;
 
 #[cfg(feature = "client")]
 pub(crate) use client_side::*;

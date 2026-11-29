@@ -175,7 +175,7 @@ pub use typed::{ObjectType, RustDerive, Typed, TypedGuard, VariantFields};
 
 // Wire protocol version advertised during the WebSocket handshake. A mismatch
 // rejects the connection; bump this only for an incompatible message change.
-pub(crate) const PROTOCOL_VERSION: u16 = 7;
+pub(crate) const PROTOCOL_VERSION: u16 = 8;
 
 /// The `log` target of everything the library logs, on the server and the
 /// client, so an application filters all of it by one name.
