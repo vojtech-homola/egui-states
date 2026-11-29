@@ -12,6 +12,7 @@
 //! native peers, the writer of file sinks. Both are tied to the generation of
 //! the connection that started them, so a reconnect never mixes transfers.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
@@ -26,11 +27,11 @@ use crate::file_transfer::sink::Sink;
 use crate::file_transfer::source::Source;
 use crate::file_transfer::view::{self, EndpointView};
 use crate::file_transfer::{TransferError, TransferLimits, TransferStatus, names};
-use crate::protocol::VALUE_MAX_SIZE;
 use crate::protocol::file_transfer::{
     AcceptMode, OfferBody, RejectKind, TransferFrame, decode_offer, encode_client, encode_offer,
     encode_server,
 };
+use crate::protocol::{VALUE_MAX_SIZE, cut_failure_message};
 
 /// Sends one encoded message into the state lane of the connection.
 pub(crate) type StateLane = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
@@ -1762,7 +1763,10 @@ impl Engine {
     }
 
     /// Rejects an offer as `kind`; the local handle, if any, ends with
-    /// `local`, or with the error the other side sees.
+    /// `local`, or with the error the other side sees. The failure of a
+    /// receiver is cut to [`crate::protocol::MAX_FAILURE_MESSAGE`] bytes, as
+    /// the failure of a request is: an exception text or a panic message may
+    /// be of any length.
     #[allow(clippy::too_many_arguments)]
     fn reject_locked(
         &self,
@@ -1774,6 +1778,11 @@ impl Engine {
         local: Option<TransferError>,
         fx: &mut Effects,
     ) {
+        let reason = match kind {
+            RejectKind::Receiver => cut_failure_message(reason),
+            RejectKind::Rejected | RejectKind::NoReceiver => Cow::Borrowed(reason),
+        };
+        let reason = reason.as_ref();
         self.emit(
             state,
             endpoint,

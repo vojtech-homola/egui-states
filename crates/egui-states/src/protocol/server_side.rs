@@ -1,14 +1,12 @@
 //! The server's side of the wire format: encoding its messages and
 //! decoding the client's.
 
-use std::borrow::Cow;
-
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::VALUE_MAX_SIZE;
 use crate::protocol::fastvec::{FastVec, serialize_to_data};
 use crate::protocol::header::{ClientHeader, ServerHeader};
 use crate::protocol::request::RequestFailure;
+use crate::protocol::{VALUE_MAX_SIZE, cut_failure_message};
 
 /// Chunk size of bulk transfers: Data, takes, image sets and collection
 /// replacements. Kept this small because the WebSocket library moves the
@@ -82,7 +80,7 @@ impl ServerHeader {
 
     /// The failure of request `number` of the request state `id`; `message`
     /// is sent for every kind but [`RequestFailure::NoHandler`], cut to
-    /// [`MAX_FAILURE_MESSAGE`] bytes.
+    /// [`MAX_FAILURE_MESSAGE`](crate::protocol::MAX_FAILURE_MESSAGE) bytes.
     pub fn serialize_request_failed<const N: usize>(
         id: u64,
         number: u32,
@@ -100,22 +98,6 @@ impl ServerHeader {
         data.extend_from_slice(&payload);
         Ok(data)
     }
-}
-
-/// Bytes of the message of a failed request at most, the ellipsis that marks
-/// a cut included. A rejection reason, an exception text or a panic message
-/// may be of any length, and one over the WebSocket message limit would make
-/// the client drop the connection.
-pub(crate) const MAX_FAILURE_MESSAGE: usize = 4096;
-
-/// `message`, cut on a character boundary to [`MAX_FAILURE_MESSAGE`] bytes
-/// with `…` at the end when it is longer.
-fn cut_failure_message(message: &str) -> Cow<'_, str> {
-    if message.len() <= MAX_FAILURE_MESSAGE {
-        return Cow::Borrowed(message);
-    }
-    let end = message.floor_char_boundary(MAX_FAILURE_MESSAGE - '…'.len_utf8());
-    Cow::Owned(format!("{}…", &message[..end]))
 }
 
 impl ClientHeader {
@@ -202,6 +184,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::MAX_FAILURE_MESSAGE;
     use crate::protocol::data::{
         DataHeader, DataMultiTakeHeader, DataTakeHeader, DataType, HeaderBytes, HeaderUpdate,
         MultiDataHeader, TransportType,
@@ -209,24 +192,6 @@ mod tests {
     use crate::protocol::fastvec::serialize;
     use crate::protocol::image::ImageUpdateHeader;
     use crate::protocol::image::{ImageHeader, ImageMultiHeader, ImageSetHeader, ImageType};
-
-    #[test]
-    fn a_failure_message_is_cut_on_a_character_boundary() {
-        let fits = "x".repeat(MAX_FAILURE_MESSAGE);
-        assert_eq!(cut_failure_message(&fits), fits);
-
-        let long = "x".repeat(MAX_FAILURE_MESSAGE + 1);
-        let cut = cut_failure_message(&long);
-        assert_eq!(cut.len(), MAX_FAILURE_MESSAGE);
-        assert!(cut.ends_with("x…"), "{cut}");
-
-        // Two bytes per character: the cut moves back to a boundary.
-        let wide = "é".repeat(MAX_FAILURE_MESSAGE);
-        let cut = cut_failure_message(&wide);
-        assert!(cut.len() <= MAX_FAILURE_MESSAGE, "{}", cut.len());
-        assert!(cut.ends_with("é…"), "{cut}");
-        assert_eq!(cut.chars().count(), (MAX_FAILURE_MESSAGE - 3) / 2 + 1);
-    }
 
     #[test]
     fn every_kind_of_failure_message_is_cut() {

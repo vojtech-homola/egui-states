@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use pyo3::exceptions::{PyOSError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyString};
 
 use crate::file_transfer::engine::Engine;
 use crate::file_transfer::shared::TransferShared;
@@ -325,8 +325,13 @@ impl PyTransferOffer {
         Ok(self.accept(py, raw, sink, None))
     }
 
-    #[pyo3(signature = (reason=String::new()))]
-    fn reject(&self, py: Python, reason: String) -> PyResult<()> {
+    /// Rejects the offer with `reason`.
+    ///
+    /// Text that is not valid Unicode, such as a lone surrogate of a file
+    /// name, reaches the client with replacement characters, so the
+    /// rejection is always sent.
+    fn reject(&self, py: Python, reason: &Bound<PyString>) -> PyResult<()> {
+        let reason = reason.to_string_lossy().into_owned();
         let raw = self.take(false)?;
         py.detach(move || raw.token.reject(RejectKind::Rejected, &reason, None));
         Ok(())
@@ -335,8 +340,12 @@ impl PyTransferOffer {
     /// Rejects the offer unless it was answered; returns whether it was open.
     ///
     /// `kind` is 0 for an offer the receiver left unanswered, 1 for one
-    /// without a receiver and 2 for one whose receiver raised.
-    fn close(&self, py: Python, kind: u8, reason: String) -> PyResult<bool> {
+    /// without a receiver and 2 for one whose receiver raised. Text that is
+    /// not valid Unicode, such as a lone surrogate of a file name, reaches
+    /// the client with replacement characters, so the rejection is always
+    /// sent.
+    fn close(&self, py: Python, kind: u8, reason: &Bound<PyString>) -> PyResult<bool> {
+        let reason = reason.to_string_lossy().into_owned();
         let kind = match kind {
             0 => RejectKind::Rejected,
             1 => RejectKind::NoReceiver,
