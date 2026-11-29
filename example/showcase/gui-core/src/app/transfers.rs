@@ -1,4 +1,4 @@
-use egui_states::{TransferProgress, TransferStatus};
+use egui_states::{RequestStatus, TransferProgress, TransferStatus};
 
 use super::ViewState;
 
@@ -21,10 +21,25 @@ pub(super) fn show_transfers(ui: &mut egui::Ui, state: &mut ViewState) {
         let t = &state.schema.transfers;
         ui.label("Download<SampleInfo>: root.transfers.download");
         ui.horizontal(|ui| {
+            let request = &t.request_download;
             for mebibytes in [1_u32, 100, 1000] {
                 if ui.button(format!("download {mebibytes} MiB")).clicked() {
-                    t.request_download.emit(mebibytes);
+                    // The answer of the last click is not needed any more.
+                    request.clear();
+                    request.send(mebibytes);
                 }
+            }
+            match request.status() {
+                RequestStatus::Pending => {
+                    ui.spinner();
+                }
+                RequestStatus::Done => {
+                    ui.label("offered");
+                }
+                RequestStatus::Failed(error) => {
+                    ui.label(format!("not offered: {error}"));
+                }
+                _ => {}
             }
         });
         if !state.last_offer_note.is_empty() {
@@ -96,43 +111,49 @@ fn show_status(
     clear: impl FnOnce(),
 ) {
     ui.horizontal(|ui| {
+        // A file is still being picked, or nothing was sent: no name yet.
+        let named = |text: &str| match name {
+            "" => text.to_string(),
+            name => format!("{name}: {text}"),
+        };
         match &status {
             TransferStatus::Idle => {
                 ui.label("idle");
                 return;
             }
             TransferStatus::Offered => {
-                ui.label(format!("{name}: offered"));
+                ui.label(named("offered"));
             }
             TransferStatus::Pending => {
-                ui.label(format!("{name}: waiting"));
+                ui.label(named("waiting"));
             }
             TransferStatus::Running => {
                 ui.label(name);
+                // A fixed width leaves room for the cancel button.
                 ui.add(
-                    egui::ProgressBar::new(progress().fraction().unwrap_or(0.0)).show_percentage(),
+                    egui::ProgressBar::new(progress().fraction().unwrap_or(0.0))
+                        .desired_width(240.0)
+                        .show_percentage(),
                 );
             }
             TransferStatus::Done => {
-                ui.label(format!("{name}: done"));
+                ui.label(named("done"));
             }
             TransferStatus::Failed(error) => {
-                ui.label(format!("{name}: failed: {error}"));
+                ui.label(named(&format!("failed: {error}")));
             }
             _ => {}
         }
-        match status {
-            TransferStatus::Offered | TransferStatus::Pending | TransferStatus::Running => {
-                if ui.button("cancel").clicked() {
-                    cancel();
-                }
-            }
-            TransferStatus::Done | TransferStatus::Failed(_) => {
-                if ui.button("dismiss").clicked() {
-                    clear();
-                }
-            }
-            _ => {}
+        let busy = matches!(
+            status,
+            TransferStatus::Offered | TransferStatus::Pending | TransferStatus::Running
+        );
+        if busy && ui.button("cancel").clicked() {
+            cancel();
+        }
+        let finished = matches!(status, TransferStatus::Done | TransferStatus::Failed(_));
+        if finished && ui.button("dismiss").clicked() {
+            clear();
         }
     });
 }
