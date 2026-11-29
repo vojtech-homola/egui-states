@@ -1151,6 +1151,11 @@ async fn writer<K: FrameSink>(
 
     signals.info("client disconnected");
     connected.store(false, Ordering::Release);
+    // The reader is gone, so no answer slips in; every question fails
+    // before `on_disconnect` runs, so it sees no busy query.
+    for query in values.queries.values() {
+        query.reset();
+    }
     signals.on_disconnect();
 
     // reset all pendings values
@@ -1160,10 +1165,6 @@ async fn writer<K: FrameSink>(
     // Answers of requests from this connection are dropped.
     for request in values.requests.values() {
         request.reset();
-    }
-    // The reader is gone, so no answer slips in; every question fails.
-    for query in values.queries.values() {
-        query.reset();
     }
 
     MessageReceiver {

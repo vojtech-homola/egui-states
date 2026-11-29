@@ -4656,6 +4656,31 @@ mod connection_tests {
             server.stop();
         }
 
+        /// The questions end before `on_disconnect` runs: it sees no busy
+        /// query, and a `cancel()` there does not turn `Disconnected` into
+        /// `Cancelled`.
+        #[test]
+        fn on_disconnect_runs_after_the_questions_end() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
+            let (sender, busy) = mpsc::channel();
+            let watched = query.clone();
+            let _on_disconnect = server.on_disconnect(move || {
+                let _ = sender.send(watched.is_busy());
+                watched.cancel();
+            });
+            let (mut peer, _) = start(&server);
+            let asked = ask(&query, "a");
+            peer.question();
+            peer.close();
+            assert_eq!(result(&asked), Err(QueryError::Disconnected));
+            assert!(!busy.recv_timeout(Duration::from_secs(5)).unwrap());
+            server.stop();
+        }
+
         /// A takeover ends the first client's question, and the second
         /// client never sees it.
         #[test]
