@@ -30,6 +30,7 @@ macro_rules! for_each_scenario {
             data_enums => "data-enums",
             file_transfers => "file-transfers",
             uploads => "uploads",
+            requests => "requests",
         }
     };
 }

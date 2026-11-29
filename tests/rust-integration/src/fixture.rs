@@ -4,7 +4,7 @@ use crate::bindings::structs::{HeaderMeta, TestJob, TestStruct, TestStruct2};
 use crate::bindings::{State, StatesServer};
 use egui_states::server::{self as s, CallbackHandle};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Fixture {
@@ -566,6 +566,8 @@ impl Fixture {
             record.lock().unwrap().push(offer.meta().clone());
             offer.accept_memory(1024).unwrap();
         }));
+        let gate = Arc::new((Mutex::new(true), Condvar::new()));
+        callbacks.extend(request_handlers(states, &gate));
         let st = states.clone();
         let all = server.states.clone();
         let on_error = errors.clone();
@@ -694,6 +696,12 @@ impl Fixture {
                         check_uploads(&uploaded);
                         st.phase.set(44)?;
                     }
+                    50 | 51 => {
+                        let (open, changed) = &*gate;
+                        *open.lock().unwrap() = command == 51;
+                        changed.notify_all();
+                        st.phase.set(command)?;
+                    }
                     98 | 99 => st.phase.set(command)?,
                     _ => panic!("unknown fixture command"),
                 }
@@ -721,9 +729,18 @@ impl Fixture {
     }
 
     pub fn assert_no_errors(&self) {
+        self.assert_no_errors_but("\0");
+    }
+
+    /// Like [`Self::assert_no_errors`], but returns the logged errors that
+    /// contain `expected` instead of failing for them.
+    pub fn assert_no_errors_but(&self, expected: &str) -> Vec<String> {
         assert!(self.errors.lock().unwrap().is_empty(), "{:?}", self.errors);
-        let logged = logged(log::Level::Error, self.logged_before);
+        let (expected, logged): (Vec<_>, Vec<_>) = logged(log::Level::Error, self.logged_before)
+            .into_iter()
+            .partition(|message| message.contains(expected));
         assert!(logged.is_empty(), "{logged:?}");
+        expected
     }
 
     /// Waits for a logged warning containing `text`.
@@ -754,6 +771,33 @@ impl Drop for Fixture {
         self.server.stop();
         self.callbacks.clear();
     }
+}
+
+/// The handlers of the requests of the integration state; `gate` holds the
+/// slow request while it is closed.
+fn request_handlers(
+    st: &crate::bindings::IntegrationState,
+    gate: &Arc<(Mutex<bool>, Condvar)>,
+) -> Vec<CallbackHandle> {
+    let started = st.request_started.clone();
+    let gate = gate.clone();
+    let value = st.request_value.clone();
+    vec![
+        st.echo.on_request(|text| format!("echo {text}")),
+        st.ping.on_request(|()| ()),
+        st.reject.on_request(|reason| Err(reason.into())),
+        st.fail
+            .on_request(|number| -> () { panic!("bad {number}") }),
+        st.slow.on_request(move |number| {
+            started.set(number)?;
+            let (open, changed) = &*gate;
+            let (_open, _) = changed
+                .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(10), |open| !*open)
+                .unwrap();
+            Ok(number)
+        }),
+        st.ordered.on_request(move |number| value.set(number)),
+    ]
 }
 
 /// Commands 40 to 43: file transfers to the client.

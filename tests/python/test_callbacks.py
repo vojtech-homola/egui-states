@@ -2,6 +2,7 @@
 """Callback registration, delivery, and removal through generated state handles."""
 
 import logging
+import pickle
 import sys
 import threading
 import time
@@ -9,7 +10,7 @@ from typing import Any, override
 import weakref
 
 import pytest
-from egui_states import signals
+from egui_states import Request, RequestEmpty, RequestRejected, signals
 
 from egui_states_test_bindings import (  # ty: ignore[import-not-found]
     State,
@@ -783,3 +784,42 @@ def test_registration_methods_work_as_decorators(
     states.values.title.disconnect_all()
     states.signals.number_signal.disconnect_all()
     states.signals.empty_signal.disconnect_all()
+
+
+def test_request_handlers_replace_each_other_and_can_be_removed(
+    local_bundle: tuple[StatesServer, State, list[Exception]],
+) -> None:
+    _server, states, _errors = local_bundle
+    echo = states.integration.echo
+    ping = states.integration.ping
+    assert isinstance(echo, Request)
+    assert isinstance(ping, RequestEmpty)
+
+    def first(text: str) -> str:
+        return text
+
+    def second(text: str) -> str:
+        return text * 2
+
+    # `on_request` returns the handler, so it works as a decorator.
+    assert echo.on_request(first) is first
+    assert echo._handler is first
+    assert echo.on_request(second) is second
+    assert echo._handler is second
+    assert echo.on_request(None) is None
+    assert echo._handler is None
+
+    @ping.on_request
+    def pong() -> None:
+        return None
+
+    assert ping._handler is pong
+
+
+def test_request_rejected_carries_its_reason() -> None:
+    rejection = RequestRejected("the folder is not empty")
+    assert rejection.reason == "the folder is not empty"
+    assert str(rejection) == "the folder is not empty"
+    copy = pickle.loads(pickle.dumps(rejection))
+    assert isinstance(copy, RequestRejected)
+    assert copy.reason == rejection.reason
