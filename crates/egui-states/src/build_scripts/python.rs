@@ -267,7 +267,7 @@ fn collect_object_types(values: &[StateType]) -> Vec<ObjectType> {
                 push_type(value);
             }
             // The unit type is passed as `None`.
-            StateType::Request(_, request, answer) => {
+            StateType::Request(_, request, answer) | StateType::Query(_, request, answer, _) => {
                 for object_type in [request, answer] {
                     if *object_type != ObjectType::Empty {
                         push_type(object_type);
@@ -612,6 +612,28 @@ fn state_to_line(state: &StateType, object_types: &[ObjectType], inherits: bool)
                     let (request_type, request_index) = python(request);
                     format!(
                         "        self.{attr}: s.Request[{request_type}, {answer_type}] = s.Request[{request_type}, {answer_type}]({request_index}, {answer_index})\n"
+                    )
+                }
+            }
+        }
+        StateType::Query(_, question, answer, capacity) => {
+            // The unit type is `None` in Python, and its index is `None`.
+            let python = |object_type: &ObjectType| match object_type {
+                ObjectType::Empty => ("None".to_string(), "None".to_string()),
+                object_type => (
+                    type_info_to_python_type(object_type, PythonTypeContext::States),
+                    object_type_index(object_types, object_type).to_string(),
+                ),
+            };
+            let (answer_type, answer_index) = python(answer);
+            match question {
+                ObjectType::Empty => format!(
+                    "        self.{attr}: s.QueryEmpty[{answer_type}] = s.QueryEmpty[{answer_type}]({answer_index}, {capacity})\n"
+                ),
+                question => {
+                    let (question_type, question_index) = python(question);
+                    format!(
+                        "        self.{attr}: s.Query[{question_type}, {answer_type}] = s.Query[{question_type}, {answer_type}]({question_index}, {answer_index}, {capacity})\n"
                     )
                 }
             }

@@ -38,10 +38,10 @@ pub(crate) fn check_value_size(name: impl std::fmt::Display, size: usize) -> Res
     Ok(())
 }
 
-/// Bytes of the message of a failed request, or of an upload receiver that
-/// failed, at most, the ellipsis that marks a cut included. A rejection
-/// reason, an exception text or a panic message may be of any length, and one
-/// over the WebSocket message limit would make the client drop the
+/// Bytes of the message of a failed request, question or upload receiver at
+/// most, the ellipsis that marks a cut included. A rejection reason, an
+/// exception text, a panic message or a decoding error may be of any length,
+/// and one over the WebSocket message limit would make the peer drop the
 /// connection.
 pub(crate) const MAX_FAILURE_MESSAGE: usize = 4096;
 

@@ -10,6 +10,7 @@ mod commands;
 mod data;
 mod helpers;
 mod image;
+mod queries;
 mod requests;
 mod sections;
 mod transfers;
@@ -219,4 +220,6 @@ fn show_content(ui: &mut egui::Ui, state: &mut ViewState) {
     commands::show_commands(ui, state);
     ui.separator();
     requests::show_requests(ui, state);
+    ui.separator();
+    queries::show_queries(ui, state);
 }

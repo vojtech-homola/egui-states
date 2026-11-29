@@ -98,6 +98,31 @@ impl ServerHeader {
         data.extend_from_slice(&payload);
         Ok(data)
     }
+
+    /// Question `number` of the query state `id`.
+    pub fn serialize_query<const N: usize>(
+        id: u64,
+        type_id: u32,
+        number: u32,
+        question: &[u8],
+    ) -> Result<FastVec<N>, &'static str> {
+        let header = ServerHeader::Query(id, type_id, number, question.len() as u32);
+        let mut data = FastVec::<N>::new();
+        serialize_to_data(&header, &mut data).map_err(|_| "Failed to serialize header")?;
+        data.extend_from_slice(question);
+        Ok(data)
+    }
+
+    /// Takes back question `number` of the query state `id`.
+    pub fn serialize_query_withdraw<const N: usize>(
+        id: u64,
+        number: u32,
+    ) -> Result<FastVec<N>, &'static str> {
+        let mut data = FastVec::<N>::new();
+        serialize_to_data(&ServerHeader::QueryWithdraw(id, number), &mut data)
+            .map_err(|_| "Failed to serialize header")?;
+        Ok(data)
+    }
 }
 
 impl ClientHeader {
@@ -108,7 +133,9 @@ impl ClientHeader {
             | Self::Signal(.., size)
             | Self::Message(size)
             | Self::Transfer(.., size)
-            | Self::Request(.., size) => *size,
+            | Self::Request(.., size)
+            | Self::QueryAnswer(.., size)
+            | Self::QueryFailed(.., size) => *size,
             Self::Ack(_)
             | Self::AckKey(..)
             | Self::Handshake(..)
@@ -212,6 +239,32 @@ mod tests {
                     if kind == failure && length as usize == payload.len()
             ));
         }
+    }
+
+    #[test]
+    fn a_question_and_its_withdrawal_carry_their_numbers() {
+        let data = ServerHeader::serialize_query::<64>(300, 7, 2, &[1, 2, 3]).unwrap();
+        let bytes = data.into_bytes();
+        let (header, payload) = postcard::take_from_bytes::<ServerHeader>(&bytes).unwrap();
+        assert!(matches!(header, ServerHeader::Query(300, 7, 2, 3)));
+        assert_eq!(payload, [1, 2, 3]);
+
+        let data = ServerHeader::serialize_query_withdraw::<64>(300, 2).unwrap();
+        let bytes = data.into_bytes();
+        let (header, payload) = postcard::take_from_bytes::<ServerHeader>(&bytes).unwrap();
+        assert!(matches!(header, ServerHeader::QueryWithdraw(300, 2)));
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn query_messages_of_the_client_declare_their_payload() {
+        use crate::protocol::query::QueryFailure;
+
+        assert_eq!(ClientHeader::QueryAnswer(1, 2, 3, 9).payload_len(), 9);
+        assert_eq!(
+            ClientHeader::QueryFailed(1, 3, QueryFailure::Protocol, 4).payload_len(),
+            4
+        );
     }
 
     #[test]

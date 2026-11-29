@@ -20,6 +20,7 @@ use crate::client::states::header::HeaderValue;
 use crate::client::states::image::{Image, ImageMulti, UpdateImage, UpdateImageMulti};
 use crate::client::states::initial_value::InitialValue;
 use crate::client::states::map::{MapState, UpdateMap};
+use crate::client::states::query::{Query, UpdateQuery};
 use crate::client::states::request::{Request, UpdateRequest};
 use crate::client::states::values::{
     Signal, Static, StaticAtomic, UpdateValue, UpdateValueTake, Value, ValueAtomic, ValueTake,
@@ -144,6 +145,13 @@ pub trait StatesCreator {
         Req: Serialize + Typed + Send + Sync + 'static,
         Resp: for<'a> Deserialize<'a> + Typed + Send + Sync + 'static;
 
+    /// Creates a server-to-client question with values of type `Req`,
+    /// answered by the UI with a value of type `Resp`.
+    fn query<Req, Resp>(&mut self, name: &'static str) -> Query<Req, Resp>
+    where
+        Req: for<'a> Deserialize<'a> + Typed + Send + Sync + 'static,
+        Resp: Serialize + Typed + Send + Sync + 'static;
+
     /// Creates a server-controlled egui image texture with header type `H`;
     /// `()` means no header.
     fn image<H: HeaderValue>(&mut self, name: &'static str) -> Image<H>;
@@ -223,11 +231,14 @@ pub trait StatesCreator {
     /// `set_signal`, and every event of a signal, in arrival order. By
     /// default they receive only the latest change made while they are busy.
     /// A [`ValueTake`] keeps up to [`VALUE_TAKE_QUEUE`] untaken values in
-    /// arrival order instead of only the latest. It applies to the states
-    /// `f` creates itself, not to those of substates. The derive spells it
+    /// arrival order instead of only the latest. On a [`Query`] it sets how
+    /// many questions of the server's `send()` are stored at once to
+    /// [`QUERY_QUEUE`] instead of 1. It applies to the states `f` creates
+    /// itself, not to those of substates. The derive spells it
     /// `#[state(queue)]`.
     ///
     /// [`VALUE_TAKE_QUEUE`]: crate::VALUE_TAKE_QUEUE
+    /// [`QUERY_QUEUE`]: crate::QUERY_QUEUE
     fn queue<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R
     where
         Self: Sized,
@@ -237,8 +248,10 @@ pub trait StatesCreator {
 
     /// Creates the one-shot values that `f` makes with a queue of up to
     /// `capacity` untaken values, at least one, as
-    /// [`queue`](Self::queue) does with its default capacity. Other states
-    /// are not affected. The derive spells it `#[state(queue = N)]`.
+    /// [`queue`](Self::queue) does with its default capacity. On a [`Query`]
+    /// it sets how many questions of the server's `send()` are stored at
+    /// once to `capacity`. Other states are not affected. The derive spells
+    /// it `#[state(queue = N)]`.
     fn queue_capacity<R>(&mut self, capacity: usize, f: impl FnOnce(&mut Self) -> R) -> R
     where
         Self: Sized,
@@ -263,6 +276,7 @@ pub(crate) enum ClientState {
     Map(Arc<dyn UpdateMap>),
     Vec(Arc<dyn UpdateList>),
     Request(Arc<dyn UpdateRequest>),
+    Query(Arc<dyn UpdateQuery>),
 }
 
 /// Typed lookups; a state of another kind is reported like a missing one.
@@ -315,6 +329,7 @@ impl ValuesList {
         map: Map => Arc<dyn UpdateMap>,
         vec: Vec => Arc<dyn UpdateList>,
         request: Request => Arc<dyn UpdateRequest>,
+        query: Query => Arc<dyn UpdateQuery>,
     }
 
     /// Drops acknowledgement duties and partial transfers left over from a
@@ -335,6 +350,7 @@ impl ValuesList {
                 ClientState::Map(state) => state.disconnected(),
                 ClientState::Vec(state) => state.disconnected(),
                 ClientState::Request(state) => state.disconnected(),
+                ClientState::Query(state) => state.disconnected(),
                 ClientState::Value(_) | ClientState::Static(_) => {}
             }
         }
@@ -384,10 +400,18 @@ pub(crate) const UPLOAD_HASH_ID: u8 = 14;
 /// id alone.
 pub(crate) const IMAGE_HASH_ID: u8 = 15;
 pub(crate) const REQUEST_HASH_ID: u8 = 16;
+pub(crate) const QUERY_HASH_ID: u8 = 17;
 
 /// The type hash of a request with the request type `Req` and the answer
 /// type `Resp`, for the layout hash.
 pub(crate) fn request_hash<Req: Typed, Resp: Typed>() -> u32 {
+    Resp::get_type().get_hash_from(Req::get_type().get_hash())
+}
+
+/// The type hash of a query with the question type `Req` and the answer type
+/// `Resp`, for the layout hash. The capacity is the server's alone and not
+/// part of it.
+pub(crate) fn query_hash<Req: Typed, Resp: Typed>() -> u32 {
     Resp::get_type().get_hash_from(Req::get_type().get_hash())
 }
 
@@ -631,6 +655,29 @@ impl StatesCreator for StatesCreatorClient {
         self.val
             .states
             .insert(id, ClientState::Request(Arc::new(value.clone())));
+        value
+    }
+
+    fn query<Req, Resp>(&mut self, name: &str) -> Query<Req, Resp>
+    where
+        Req: for<'a> Deserialize<'a> + Typed + Send + Sync + 'static,
+        Resp: Serialize + Typed + Send + Sync + 'static,
+    {
+        let (name, id) = state_path(&self.parent, name);
+        let type_hash = query_hash::<Req, Resp>();
+        hash_id_type(&mut self.version_hasher, id, type_hash, QUERY_HASH_ID);
+
+        let value = Query::new(
+            name,
+            id,
+            Req::get_type().get_hash(),
+            Resp::get_type().get_hash(),
+            self.sender.clone(),
+            self.context.clone(),
+        );
+        self.val
+            .states
+            .insert(id, ClientState::Query(Arc::new(value.clone())));
         value
     }
 

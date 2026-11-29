@@ -154,9 +154,12 @@ pub fn atomic(input: TokenStream) -> TokenStream {
 ///   order, as `StatesCreator::queue` describes, instead of only the latest
 ///   one. It applies to `Value`, `ValueAtomic` and `Signal`. On a
 ///   `ValueTake`, the client keeps up to `VALUE_TAKE_QUEUE` (100) untaken
-///   values in arrival order instead of only the latest.
-/// - `queue = N`: a `ValueTake` keeps up to `N` untaken values, at least 1.
-///   `N` is an integer literal, plain or with the `usize` suffix.
+///   values in arrival order instead of only the latest. On a `Query`, the
+///   server stores up to `QUERY_QUEUE` (100) questions of its `send()`
+///   instead of 1.
+/// - `queue = N`: a `ValueTake` keeps up to `N` untaken values, and a `Query`
+///   stores up to `N` questions of `send()`, at least 1. `N` is an integer
+///   literal, plain or with the `usize` suffix.
 /// - `init = <expr>`: the field starts from this value instead of
 ///   `Default::default()`, on the client and in the generated server bindings.
 ///   It applies to `Value`, `ValueAtomic`, `Static` and `StaticAtomic`. The
@@ -168,7 +171,8 @@ pub fn atomic(input: TokenStream) -> TokenStream {
 ///   platform would differ between the server and the client.
 ///
 /// Options can be combined in one attribute, `#[state(a, b)]`. A `Request`
-/// takes none of them: it carries one request at a time.
+/// takes none of them: it carries one request at a time. A `Query` takes
+/// only `queue` and `queue = N`.
 ///
 /// ```ignore
 /// #[derive(egui_states::State)]
@@ -181,6 +185,8 @@ pub fn atomic(input: TokenStream) -> TokenStream {
 ///     #[state(queue = 20)]
 ///     events: ValueTake<String>,
 ///     validate: Request<String, bool>,
+///     #[state(queue)]
+///     dialog: Query<String, bool>,
 ///     #[state(init = 0.5)]
 ///     gain: Value<f32>,
 ///     #[state(init = "ready")]

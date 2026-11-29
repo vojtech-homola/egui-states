@@ -41,6 +41,8 @@
 //! - [`Signal`] is a client-to-server event without retained client state.
 //! - [`Request`] sends a request to one server handler and receives its
 //!   answer.
+//! - [`Query`] is the reverse: a question from the server that the UI
+//!   answers.
 //! - [`ValueTake`], [`DataTake`], and [`DataMultiTake`] are one-shot
 //!   server-to-client transfers.
 //! - [`VecState`] and [`MapState`] are server-controlled collections.
@@ -136,6 +138,7 @@ pub use client::{
         image::{Image, ImageMulti},
         initial_value::{InitValue, InitialValue},
         map::MapState,
+        query::{QUERY_QUEUE, Query},
         request::{Request, RequestError, RequestStatus},
         values::{
             Changed, Diff, DiffAtomic, Signal, Static, StaticAtomic, VALUE_TAKE_QUEUE, Value,

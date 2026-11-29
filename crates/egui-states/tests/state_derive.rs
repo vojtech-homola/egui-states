@@ -1,8 +1,8 @@
 #![cfg(feature = "client")]
 
 use egui_states::{
-    ClientBuilder, Request, RequestError, RequestStatus, Signal, State, Static, StaticAtomic,
-    Value, ValueAtomic, ValueTake,
+    ClientBuilder, Query, Request, RequestError, RequestStatus, Signal, State, Static,
+    StaticAtomic, Value, ValueAtomic, ValueTake,
 };
 
 #[egui_states::typed]
@@ -74,6 +74,11 @@ struct Initials {
     reset: Signal<()>,
     save: Request<String>,
     validate: Request<(u8, String), Mode>,
+    confirm: Query<String, bool>,
+    #[state(queue)]
+    notices: Query<String>,
+    #[state(queue = 4)]
+    picks: Query<(), Mode>,
     forwarded: Forwarded,
     forwarded_queue: ForwardedQueue,
 }
@@ -103,4 +108,9 @@ fn init_options_set_the_client_values() {
         state.validate.status(),
         RequestStatus::Failed(RequestError::NotConnected)
     );
+
+    // Every query form is derived; without a question nothing is answered.
+    assert!(!state.confirm.is_pending() && !state.notices.is_pending());
+    assert_eq!(state.picks.get(), None);
+    assert!(!state.confirm.answer(true));
 }

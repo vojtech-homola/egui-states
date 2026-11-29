@@ -255,6 +255,11 @@ fn state_field_type(state: &StateType) -> String {
             type_to_rust_type(request, RustTypeContext::States),
             type_to_rust_type(answer, RustTypeContext::States)
         ),
+        StateType::Query(_, question, answer, _) => format!(
+            "s::Query<{}, {}>",
+            type_to_rust_type(question, RustTypeContext::States),
+            type_to_rust_type(answer, RustTypeContext::States)
+        ),
         StateType::ValueVec(_, typ) => format!(
             "s::VecState<{}>",
             type_to_rust_type(typ, RustTypeContext::States)
@@ -337,6 +342,7 @@ fn state_field_doc(state: &StateType) -> &'static str {
         StateType::ValueVec(..) => "Server-controlled vector mirrored to the client.",
         StateType::Signal(..) => "Client-to-server event.",
         StateType::Request(..) => "Client-to-server request answered by one handler.",
+        StateType::Query(..) => "Server-to-client question answered by the client UI.",
         StateType::Data(..) => "Server-controlled numeric buffer.",
         StateType::DataTake(..) => "One-shot numeric buffer consumed by the client.",
         StateType::DataMulti(..) => "Server-controlled keyed numeric buffers.",
@@ -389,6 +395,13 @@ fn state_initializer(state: &StateType, inherits: bool) -> String {
             type_to_rust_type(request, RustTypeContext::States),
             type_to_rust_type(answer, RustTypeContext::States),
             name
+        ),
+        StateType::Query(name, question, answer, capacity) => format!(
+            "s::Query::<{}, {}>::new(server, format!(\"{{parent}}.{}\"), {})?",
+            type_to_rust_type(question, RustTypeContext::States),
+            type_to_rust_type(answer, RustTypeContext::States),
+            name,
+            capacity
         ),
         StateType::ValueVec(name, typ) => format!(
             "s::VecState::<{}>::new(server, format!(\"{{parent}}.{}\"))?",

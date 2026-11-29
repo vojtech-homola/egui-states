@@ -31,6 +31,7 @@ macro_rules! for_each_scenario {
             file_transfers => "file-transfers",
             uploads => "uploads",
             requests => "requests",
+            queries => "queries",
         }
     };
 }

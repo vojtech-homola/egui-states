@@ -12,8 +12,17 @@ from typing import assert_never
 import numpy as np
 from showcase_bindings import ShowcaseState, StatesServer
 from showcase_bindings.enums import Command, PrimaryChoice, SecondaryChoice, Status
-from showcase_bindings.structs import HandledCommand, ImageInfo, Measurement, Point, SampleInfo, Summary, Validation
-from egui_states import RequestRejected, TransferError, TransferHandle, TransferOffer, TransferStatus
+from showcase_bindings.structs import (
+    Dialog,
+    HandledCommand,
+    ImageInfo,
+    Measurement,
+    Point,
+    SampleInfo,
+    Summary,
+    Validation,
+)
+from egui_states import QueryError, RequestRejected, TransferError, TransferHandle, TransferOffer, TransferStatus
 
 PORT = 8091
 WEB_PATH = Path(__file__).resolve().parents[1] / "gui" / "web"
@@ -171,6 +180,27 @@ def register_callbacks(server: StatesServer) -> None:  # noqa: PLR0915
         finished.set(finished.get() + 1)
         return f"waited {seconds} s on the Python server"
 
+    def ask_confirm() -> None:
+        # `ask` holds this callback worker until the GUI answers.
+        dialog = Dialog("Confirm", "Do you want to continue?", confirm=True)
+        try:
+            answer = "confirmed" if states.queries.dialog.ask(dialog, timeout=30) else "cancelled"
+        except TimeoutError:
+            answer = "timed out"
+        except QueryError as error:
+            answer = f"no answer: {error}"
+        states.queries.last_answer.set(answer)
+
+    def send_notices() -> None:
+        # Notices nobody waits for queue up and are shown one after another.
+        accepted = sum(
+            states.queries.dialog.send(Dialog("Notice", f"Notice {number} of 3.", confirm=False))
+            for number in range(1, 4)
+        )
+        states.queries.last_answer.set(f"{accepted} of 3 notices queued")
+
+    states.queries.ask_confirm.connect(ask_confirm)
+    states.queries.send_notices.connect(send_notices)
     states.commands.command.connect(on_command)
     states.transfers.request_download.on_request(send_sample)
     states.transfers.upload.on_offer(receive_upload)

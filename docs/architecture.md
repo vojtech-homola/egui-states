@@ -101,6 +101,8 @@ server disconnecting it would otherwise be undone at once.
   callbacks.
 - `Request` carries a request from the client to one server handler and its
   answer back; see [Requests](#requests).
+- `Query` is the reverse: a question from the server that the client UI
+  answers; see [Queries](#queries).
 - `ValueTake` and `DataTake` carry a server-to-client value that the client
   consumes once. `DataMultiTake` maintains the same lifecycle independently
   for each numeric key.
@@ -165,7 +167,8 @@ if `a -> b -> c` coalesces to `c`, the callback receives `(c, a)`.
 
 ## Requests
 
-A `Request<Req, Resp>` is a client-to-server request with one answer. The
+A `Request<Req, Resp>` is a client-to-server request with one answer; the
+reverse, a question from the server, is a [`Query`](#queries). The
 client keeps one request pending at a time; its status kind is an atomic, so
 `status()`, `is_busy()` and `is_free()` take no lock for `Idle`, `Pending`
 and `Done`.
@@ -227,6 +230,115 @@ reaches the client before the answer, with these exceptions:
 | file transfer data | no: it has a channel of its own |
 | a change made while a new connection is still being synchronized | no: the synchronization sends it later |
 | work handed to another thread without waiting for it | no |
+
+## Queries
+
+A `Query<Req, Resp>` is a server-to-client question that the client UI
+answers. The server's `ask()` blocks until the outcome, and `send()` puts a
+question nobody waits for. The client holds one question at a time, so the
+server sends the next one only after the shown one ended.
+
+| Direction | Message | Carries |
+|---|---|---|
+| server → client | `Query` | state id, question type, number, the question |
+| server → client | `QueryWithdraw` | state id, number |
+| client → server | `QueryAnswer` | state id, answer type, number, the answer |
+| client → server | `QueryFailed` | state id, number, `TooLarge` or `Protocol`, a message |
+
+The question numbers of a field start at 1, skip 0 when they wrap (0 means
+"none" on the client) and are never reset, not even across connections, so a
+stale number cannot match within one server process.
+
+On the server one lock, the lane, takes every decision, and every message is
+sent while it is held, so the order on the normal lane is the order of the
+decisions. The lane holds the question the client shows, the questions that
+wait in call order, and the outcomes their `ask()` has not collected yet:
+
+| Operation | Effect |
+|---|---|
+| `ask()` | over 1 MiB → `TooLarge`, also without a client; no client → `NotConnected`; otherwise it waits for its turn, then for the outcome |
+| `send()` | `false` when too large, without a client, or when the stored `send()` questions fill the capacity (1, 100 with `queue`, or N); otherwise it waits for its turn |
+| the turn comes | while the connection is synchronized and nothing is shown, the next waiting question is sent |
+| timeout, Python signal | a shown question is withdrawn and the next one sent; a waiting one is removed and nothing is sent; an outcome decided first wins |
+| an answer | for the shown number only, others are dropped; an `ask()` gets it, the answer to a `send()` is dropped |
+| a failure from the client | an `ask()` gets `TooLarge` or `Protocol`; for a `send()` the server logs an error |
+| `cancel()` | withdraws the shown question; every `ask()` gets `Cancelled`, the `send()` questions are dropped |
+| the connection ends | every `ask()` gets `Disconnected`, nothing is sent |
+
+Every end of a `send()` question frees its place in the capacity: an answer,
+a failure, `cancel()` and a disconnect. The `ask()` questions do not count.
+
+An `ask()` without a timeout ends only with the client's answer or failure, a
+disconnect, or `cancel()`: there is no "no handler" case. With the heartbeat
+disabled, a client that vanished without closing the connection is not
+noticed, so such an `ask()` stays blocked. A `send()` question has no timeout
+either, so one the UI never answers holds the turn of every later question,
+`ask()` included, until the client disconnects or `cancel()` is called.
+
+The client stores the question and its number; `is_pending()` reads the
+number, one atomic. `read()` and `get()` record the number they saw, and
+`answer()` sends only when the question held now has that number, so the UI
+never answers a question it did not show: a `()` question still needs
+`get()` or `read()` first. An `answer()` on a question that was never read
+returns `false` and logs a warning, as the server would otherwise wait
+without a hint; one on a question withdrawn or replaced after the read
+returns `false` silently. A question that does not decode is
+answered with `QueryFailed(Protocol)`, and an answer over 1 MiB with
+`QueryFailed(TooLarge)`, so the server's `ask()` never waits for good. The
+client answers a question for an id it does not know the same way, as the
+server does for requests. A withdrawal of a number the client does not hold
+is ignored. When the connection ends the client drops the question and the
+recorded number, so a restarted server that numbers from 1 again is not
+answered by an old read.
+
+Every race is decided under the lane lock:
+
+| Race | Outcome |
+|---|---|
+| answer and timeout | the first to take the lock wins; an answer that came first is returned even after the deadline, and after a timeout the late answer is dropped |
+| answer and `cancel()` | the same; a cancelled question's answer is dropped |
+| answer and Python `KeyboardInterrupt` | like a timeout; an outcome decided first is dropped, and the interrupt propagates |
+| answer and disconnect | the reader stops before the questions fail, so an answer it handled wins; otherwise `Disconnected` |
+| timeout or `cancel()` of a waiting question | it is removed and never sent |
+| withdrawal, then the next question | both are sent one after the other under the same lock; the client handles them in order |
+| the client answers n while the server withdraws n | the server drops the answer; the client ignores the withdrawal, as it holds nothing, then shows n+1 |
+| the UI reads n, the server withdraws n and sends n+1, then the UI clicks | `answer()` refuses, as n+1 was not read |
+| `ask()` while a new connection is synchronized | the question waits and is sent right after the sync; if the sync fails, it fails with `Disconnected` |
+| `disconnect_client()` or `stop()` | new calls get `NotConnected` or `false`; queued questions fail with `Disconnected` |
+| another client takes over | the old connection ends first, so the new client never sees its questions; a question asked between the two fails with `NotConnected` |
+
+What was queued before the call of `ask()` or `send()` reaches the client
+before the question, because the question goes on the same normal lane, at
+once or later when its turn comes. Unlike a request answer, a change made
+while a new connection is synchronized is no exception, as the question waits
+for the end of the sync. A question that waits for its turn also follows the changes
+made before it is sent.
+
+| Change made before the question | Before the question? |
+|---|---|
+| `Value`, `Static`, `ValueTake`, `VecState`, `MapState` | yes |
+| normal-lane `Data*` and `Image*` sets, fills, headers and unsplit updates | yes |
+| `Image` update split with `max_lines` that does not wait | no, for the parts after the first |
+| any `low_priority` state | no: its lane is sent only while the normal lane is idle |
+| file transfer data | no: it has a channel of its own |
+| work handed to another thread without waiting for it | no |
+
+A question and an answer are values, at most 1 MiB each. The message of
+`QueryFailed` is cut to 4096 bytes on a character boundary, like request
+failures, by the client and again by the server, and so is the message of an
+answer that does not decode. The text of a protocol error `ask()` returns or
+raises adds the prefix `protocol error: ` to it.
+
+The Python server never holds the lane lock while it takes the GIL. `ask()`,
+`send()`, `is_busy()` and `cancel()` encode the question with the GIL, then
+release it for every lane operation; `ask()` waits in slices of 100 ms and
+takes the GIL between them only to check for signals, and decodes the answer
+with the GIL after the wait. `KeyboardInterrupt`, or another exception a
+signal handler raises, withdraws the question like a timeout and propagates;
+Python delivers signals to the main thread only, so this applies to an
+`ask()` there. The reader takes the lane lock without touching
+Python. No thread can therefore hold one of the two while it waits for the
+other.
 
 ## Transfers and acknowledgements
 

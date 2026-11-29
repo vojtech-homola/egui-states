@@ -720,6 +720,7 @@ impl Fixture {
                         changed.notify_all();
                         st.phase.set(command)?;
                     }
+                    60..=67 => queries(&st, command)?,
                     98 | 99 => st.phase.set(command)?,
                     _ => panic!("unknown fixture command"),
                 }
@@ -817,6 +818,68 @@ fn request_handlers(
         st.ordered.on_request(move |number| value.set(number)),
         st.unsendable.on_request(|_| "x".repeat(2 << 20)),
     ]
+}
+
+/// The result of a question for `query_result`: the answer, or the name of
+/// the error kind.
+fn query_result(result: Result<String, s::QueryError>) -> String {
+    match result {
+        Ok(answer) => answer,
+        Err(s::QueryError::Protocol(_)) => "Protocol".to_owned(),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+/// Asks `question` on another thread and writes the result to
+/// `query_result`.
+fn ask_later(st: &crate::bindings::IntegrationState, question: &str, timeout: Option<Duration>) {
+    let (query, result, question) = (
+        st.question.clone(),
+        st.query_result.clone(),
+        question.to_owned(),
+    );
+    std::thread::spawn(move || {
+        let _ = result.set(query_result(query.ask(question, timeout)));
+    });
+}
+
+/// Commands 60 to 67: questions to the client.
+fn queries(st: &crate::bindings::IntegrationState, command: u32) -> s::Result<()> {
+    match command {
+        60 => {
+            st.query_marker.set(7)?;
+            ask_later(st, "q1", None);
+        }
+        61 => {
+            for notice in ["n1", "n2", "n3"] {
+                assert!(st.question.send(notice.to_owned()));
+            }
+            let (query, result) = (st.question.clone(), st.query_result.clone());
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while query.is_busy() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = result.set(if query.is_busy() { "busy" } else { "not busy" }.to_owned());
+            });
+        }
+        62 => ask_later(st, "timed", Some(Duration::from_millis(500))),
+        63 => ask_later(st, "to cancel", None),
+        64 => st.question.cancel(),
+        65 => {
+            let sent = [st.confirm.send(()), st.confirm.send(())];
+            st.query_result.set(format!("[{}, {}]", sent[0], sent[1]))?;
+        }
+        66 => ask_later(st, "to disconnect", None),
+        // Holds this worker while it waits; the answer needs none.
+        67 => {
+            let result = query_result(st.question.ask("in callback".to_owned(), None));
+            st.query_result.set(result)?;
+        }
+        _ => unreachable!(),
+    }
+    st.phase.set(command)?;
+    Ok(())
 }
 
 /// Commands 40 to 43: file transfers to the client.

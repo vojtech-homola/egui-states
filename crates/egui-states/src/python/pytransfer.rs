@@ -54,7 +54,7 @@ pub(crate) fn to_py_error(error: TransferError) -> PyErr {
     }
 }
 
-fn duration(seconds: Option<f64>) -> PyResult<Option<Duration>> {
+pub(crate) fn duration(seconds: Option<f64>) -> PyResult<Option<Duration>> {
     seconds
         .map(|seconds| {
             Duration::try_from_secs_f64(seconds)

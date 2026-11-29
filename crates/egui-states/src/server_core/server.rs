@@ -33,6 +33,7 @@ use crate::server_core::states::data_take::{DataMultiTake, DataTake};
 use crate::server_core::states::image::multi::ImageMulti;
 use crate::server_core::states::image::single::Image;
 use crate::server_core::states::map::ValueMap;
+use crate::server_core::states::query::QueryCore;
 use crate::server_core::states::request::RequestCore;
 use crate::server_core::states::value::{SignalCore, ValueCore, ValueStaticCore, ValueTakeCore};
 use crate::server_core::states::vec::ValueList;
@@ -66,6 +67,7 @@ pub(crate) enum StateRef {
     Static(Arc<ValueStaticCore>),
     Signal(Arc<SignalCore>),
     Request(Arc<RequestCore>),
+    Query(Arc<QueryCore>),
     Vec(Arc<ValueList>),
     Map(Arc<ValueMap>),
     Image(Arc<Image>),
@@ -98,7 +100,11 @@ impl StateRef {
             Self::DataMulti(_) => 8,
             Self::DataTake(_) => 9,
             Self::DataMultiTake(_) => 10,
-            Self::Signal(_) | Self::Request(_) | Self::Download(_) | Self::Upload(_) => {
+            Self::Signal(_)
+            | Self::Request(_)
+            | Self::Query(_)
+            | Self::Download(_)
+            | Self::Upload(_) => {
                 return None;
             }
         })
@@ -117,7 +123,11 @@ impl StateRef {
             Self::DataMulti(state) => state.clone(),
             Self::DataTake(state) => state.clone(),
             Self::DataMultiTake(state) => state.clone(),
-            Self::Signal(_) | Self::Request(_) | Self::Download(_) | Self::Upload(_) => {
+            Self::Signal(_)
+            | Self::Request(_)
+            | Self::Query(_)
+            | Self::Download(_)
+            | Self::Upload(_) => {
                 return None;
             }
         })
@@ -139,6 +149,7 @@ impl StateRef {
             | Self::Map(_)
             | Self::Signal(_)
             | Self::Request(_)
+            | Self::Query(_)
             | Self::Download(_)
             | Self::Upload(_) => return None,
         })
@@ -169,6 +180,9 @@ impl StatesList {
                 }
                 StateRef::Request(request) => {
                     server_list.requests.insert(*id, request.clone());
+                }
+                StateRef::Query(query) => {
+                    server_list.queries.insert(*id, query.clone());
                 }
                 _ => {}
             }
@@ -212,6 +226,7 @@ pub(crate) struct ServerStatesList {
     pub(crate) values: NoHashMap<u64, Arc<ValueCore>>,
     pub(crate) signals: NoHashMap<u64, Arc<SignalCore>>,
     pub(crate) requests: NoHashMap<u64, Arc<RequestCore>>,
+    pub(crate) queries: NoHashMap<u64, Arc<QueryCore>>,
     pub(crate) ack: NoHashMap<u64, Arc<dyn Acknowledge>>,
     pub(crate) sync: Vec<Arc<dyn SyncTrait>>,
 }
@@ -860,6 +875,35 @@ impl Server {
         Ok(id)
     }
 
+    /// Registers a query with the question type `question_type` and the
+    /// answer type `answer_type`; `capacity` bounds the stored questions of
+    /// `send()` and is at least 1.
+    pub(crate) fn add_query(
+        &mut self,
+        name: &str,
+        question_type: u32,
+        answer_type: u32,
+        capacity: usize,
+    ) -> Result<u64, String> {
+        if capacity == 0 {
+            return Err(format!(
+                "the queue capacity of Query '{name}' must be at least 1"
+            ));
+        }
+        let (sender, connected, _) = self.channels();
+        self.register(name, "Query", |id| {
+            Ok(StateRef::Query(QueryCore::new(
+                name.to_string(),
+                id,
+                question_type,
+                answer_type,
+                sender,
+                connected,
+                capacity,
+            )))
+        })
+    }
+
     pub(crate) fn add_vec(&mut self, name: &str, type_id: u32) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
         self.register(name, "Vec", |id| {
@@ -1065,6 +1109,7 @@ impl Server {
         get_static: Static(ValueStaticCore),
         get_signal: Signal(SignalCore),
         get_request: Request(RequestCore),
+        get_query: Query(QueryCore),
         get_vec: Vec(ValueList),
         get_map: Map(ValueMap),
         get_image: Image(Image),
