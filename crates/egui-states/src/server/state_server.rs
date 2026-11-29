@@ -521,6 +521,34 @@ impl StateServer {
         callback: impl Fn(Bytes, Option<Bytes>) -> RawResult + Send + Sync + 'static,
         argument: Argument,
     ) -> CallbackHandle {
+        let callback_id = self.register_callback(value_id, location, callback, argument);
+        CallbackHandle {
+            server: Arc::downgrade(&self.inner),
+            value_id,
+            callback_id,
+            cleanup: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Registers a callback that stays registered until the server is
+    /// dropped. There is no handle: the callback must not own the server, or
+    /// the server is never dropped.
+    pub(super) fn add_lasting_callback(
+        &self,
+        value_id: u64,
+        location: &'static Location<'static>,
+        callback: impl Fn(Bytes, Option<Bytes>) -> RawResult + Send + Sync + 'static,
+    ) {
+        self.register_callback(value_id, location, callback, Argument::None);
+    }
+
+    fn register_callback(
+        &self,
+        value_id: u64,
+        location: &'static Location<'static>,
+        callback: impl Fn(Bytes, Option<Bytes>) -> RawResult + Send + Sync + 'static,
+        argument: Argument,
+    ) -> u64 {
         let state = self
             .inner
             .names
@@ -531,20 +559,14 @@ impl StateServer {
                 label: format!("state with id {value_id}").into(),
                 describe: None,
             });
-        let callback_id = self.inner.callbacks.add(
+        self.inner.callbacks.add(
             &self.inner.signals,
             value_id,
             Arc::new(callback),
             state,
             location,
             argument,
-        );
-        CallbackHandle {
-            server: Arc::downgrade(&self.inner),
-            value_id,
-            callback_id,
-            cleanup: parking_lot::Mutex::new(None),
-        }
+        )
     }
 
     fn start_signal_workers(&self) {
@@ -2391,7 +2413,9 @@ mod connection_tests {
                 ServerHeader::Value(.., length) | ServerHeader::Static(.., length) => {
                     *length as usize
                 }
-                ServerHeader::ValueVec(.., length) => *length as usize,
+                ServerHeader::ValueVec(.., length)
+                | ServerHeader::RequestDone(.., length)
+                | ServerHeader::RequestFailed(.., length) => *length as usize,
                 ServerHeader::Update(_)
                 | ServerHeader::TransferLimits(..)
                 | ServerHeader::Heartbeat(_)
@@ -4082,6 +4106,153 @@ mod connection_tests {
             assert!(server.is_web_running());
         }
         assert_eq!(server.web_path().as_deref(), Some(page.0.as_path()));
+    }
+
+    /// Requests sent by a raw client, so it can send what the egui client
+    /// never would.
+    mod requests {
+        use super::*;
+        use crate::protocol::request::RequestFailure;
+        use crate::server::Request;
+
+        /// How the server ended a request: the encoded answer, or the
+        /// failure with its message.
+        #[derive(Debug, PartialEq)]
+        enum Outcome {
+            Done(Vec<u8>),
+            Failed(RequestFailure, String),
+        }
+
+        fn failed(failure: RequestFailure, message: &str) -> Outcome {
+            Outcome::Failed(failure, message.to_owned())
+        }
+
+        impl Peer {
+            fn request(&mut self, id: u64, type_id: u32, number: u32, payload: &[u8]) {
+                let header = ClientHeader::Request(id, type_id, number, payload.len() as u32);
+                self.send(header, payload);
+            }
+
+            /// The next `count` ends of requests, as `(id, number, outcome)`
+            /// in the order they arrive.
+            fn outcomes(&mut self, count: usize) -> Vec<(u64, u32, Outcome)> {
+                let mut outcomes = Vec::new();
+                while outcomes.len() < count {
+                    let messages = match self.next(Duration::from_secs(5)) {
+                        Event::Frame(messages) => messages,
+                        Event::Closed(code) => panic!("connection closed: {code:?}"),
+                        Event::Silent => panic!("only {outcomes:?} within 5s"),
+                    };
+                    for (header, payload) in messages {
+                        match header {
+                            ServerHeader::RequestDone(id, _, number, _) => {
+                                outcomes.push((id, number, Outcome::Done(payload)));
+                            }
+                            ServerHeader::RequestFailed(id, number, failure, _) => {
+                                let message = match failure {
+                                    RequestFailure::NoHandler => String::new(),
+                                    _ => postcard::from_bytes(&payload).unwrap(),
+                                };
+                                outcomes.push((id, number, Outcome::Failed(failure, message)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                assert_eq!(outcomes.len(), count, "more ends than expected");
+                outcomes
+            }
+        }
+
+        /// Starts `server` on a free port and connects a raw client.
+        fn start(server: &StateServer) -> Peer {
+            server.finalize().unwrap();
+            let port = free_port();
+            server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+            Peer::connect(port, None)
+        }
+
+        fn type_id<T: Typed>() -> u32 {
+            T::get_type().get_hash()
+        }
+
+        /// The handler keeps answering after every `Request` handle is
+        /// dropped, as long as its own handle lives.
+        #[test]
+        fn a_handler_outlives_the_request_handles() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let request = Request::<u8, u8>::new(&server, "root.request").unwrap();
+            let _handler = request.on_request(|n| n + 1);
+            let id = request.id();
+            drop(request);
+
+            let mut peer = start(&server);
+            peer.request(id, type_id::<u8>(), 1, &[4]);
+            assert_eq!(peer.outcomes(1), [(id, 1, Outcome::Done(vec![5]))]);
+            server.stop();
+        }
+
+        /// A request waiting for a worker is answered when its `Request`
+        /// handle is dropped meanwhile, and with `NoHandler` when its handler
+        /// is removed meanwhile.
+        #[test]
+        fn a_waiting_request_is_answered_after_its_handles_are_dropped() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let mut options = ServerOptions::new();
+            options.signal_workers = 1;
+            let server = StateServer::with_options(options).unwrap();
+            let block = Request::<()>::new(&server, "root.block").unwrap();
+            let kept = Request::<u8, u8>::new(&server, "root.kept").unwrap();
+            let removed = Request::<u8, u8>::new(&server, "root.removed").unwrap();
+            let barrier = Request::<()>::new(&server, "root.barrier").unwrap();
+            let (started_tx, started) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel::<()>();
+            let release_rx = Mutex::new(release_rx);
+            let _blocking = block.on_request(move |()| {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            });
+            let _kept = kept.on_request(|n| n + 1);
+            let removed_handler = removed.on_request(|n| n + 1);
+            let ids = [block.id(), kept.id(), removed.id(), barrier.id()];
+
+            let mut peer = start(&server);
+            // The only worker is busy with `block`, so the next two wait.
+            peer.request(ids[0], type_id::<()>(), 1, &[]);
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            peer.request(ids[1], type_id::<u8>(), 1, &[4]);
+            peer.request(ids[2], type_id::<u8>(), 1, &[4]);
+            // Answered by the reader, so both requests before it arrived.
+            peer.request(ids[3], type_id::<()>(), 1, &[]);
+            assert_eq!(
+                peer.outcomes(1),
+                [(ids[3], 1, failed(RequestFailure::NoHandler, ""))]
+            );
+
+            drop(kept);
+            drop(removed);
+            drop(removed_handler);
+            release.send(()).unwrap();
+            let mut outcomes = peer.outcomes(3);
+            outcomes.sort_by_key(|(id, ..)| ids.iter().position(|known| known == id));
+            assert_eq!(
+                outcomes,
+                [
+                    (ids[0], 1, Outcome::Done(Vec::new())),
+                    (ids[1], 1, Outcome::Done(vec![5])),
+                    (ids[2], 1, failed(RequestFailure::NoHandler, "")),
+                ]
+            );
+            server.stop();
+        }
     }
 
     /// Connections with TLS.

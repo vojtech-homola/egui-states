@@ -34,15 +34,6 @@ struct HandlerSlot<Req, Resp> {
     next_token: AtomicU64,
 }
 
-/// What all clones of a request handle share.
-struct Shared<Req, Resp> {
-    core: Arc<RequestCore>,
-    slot: Arc<HandlerSlot<Req, Resp>>,
-    /// Keeps the callback that hands each request to the current handler
-    /// registered for as long as a handle exists.
-    _dispatcher: CallbackHandle,
-}
-
 /// A client-to-server request, answered by one handler.
 ///
 /// The handler set with [`Self::on_request`] runs on a callback worker for
@@ -61,9 +52,13 @@ struct Shared<Req, Resp> {
 /// The client may stop waiting for a request. One whose handler has not
 /// started is skipped; a running handler finishes, and its answer is thrown
 /// away, as is the answer to a request of a connection that has ended.
+///
+/// The handler stays set until its [`CallbackHandle`] is dropped, also when
+/// every `Request` handle is dropped first.
 pub struct Request<Req, Resp = ()> {
     id: u64,
-    shared: Arc<Shared<Req, Resp>>,
+    core: Arc<RequestCore>,
+    slot: Arc<HandlerSlot<Req, Resp>>,
     _type: PhantomData<fn(Req) -> Resp>,
 }
 
@@ -71,7 +66,8 @@ impl<Req, Resp> Clone for Request<Req, Resp> {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
-            shared: self.shared.clone(),
+            core: self.core.clone(),
+            slot: self.slot.clone(),
             _type: PhantomData,
         }
     }
@@ -99,15 +95,16 @@ where
             signals: server.signals(),
             describe: Req::get_type,
         };
-        let dispatcher =
-            server.add_raw_callback(id, Location::caller(), move |data, _| dispatch.run(&data));
+        // The dispatcher lives as long as the server, as the id stays
+        // registered: a request waiting for a worker is never dropped
+        // unanswered, and the handler keeps working without a `Request`
+        // handle. It owns no `StateServer`; the user's handler, which may,
+        // is dropped with the handle `on_request` returns.
+        server.add_lasting_callback(id, Location::caller(), move |data, _| dispatch.run(&data));
         Ok(Self {
             id,
-            shared: Arc::new(Shared {
-                core,
-                slot,
-                _dispatcher: dispatcher,
-            }),
+            core,
+            slot,
             _type: PhantomData,
         })
     }
@@ -153,24 +150,38 @@ where
         &self,
         handler: impl Fn(Req) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        let slot = self.shared.slot.clone();
-        let core = self.shared.core.clone();
+        let slot = self.slot.clone();
+        let core = self.core.clone();
         let token = slot.next_token.fetch_add(1, Ordering::Relaxed);
-        *slot.current.lock() = Some(Installed {
+        let installed = Installed {
             token,
             location: Location::caller(),
             handler: Arc::new(move |request| handler(request).into_answer()),
-        });
-        core.set_handler(true);
-        CallbackHandle::detached(self.id).on_disconnect(move || {
+        };
+        // The flag changes under the lock of the slot, so it always follows
+        // the last change of the handler. The replaced handler is dropped
+        // after the lock is released, as its drop may run any code.
+        let replaced = {
             let mut current = slot.current.lock();
-            if current
-                .as_ref()
-                .is_some_and(|installed| installed.token == token)
-            {
-                *current = None;
-                core.set_handler(false);
-            }
+            let replaced = current.replace(installed);
+            core.set_handler(true);
+            replaced
+        };
+        drop(replaced);
+        CallbackHandle::detached(self.id).on_disconnect(move || {
+            let removed = {
+                let mut current = slot.current.lock();
+                if current
+                    .as_ref()
+                    .is_some_and(|installed| installed.token == token)
+                {
+                    core.set_handler(false);
+                    current.take()
+                } else {
+                    None
+                }
+            };
+            drop(removed);
         })
     }
 }
@@ -256,7 +267,11 @@ where
 #[cfg(test)]
 impl<Req, Resp> Request<Req, Resp> {
     fn has_handler(&self) -> bool {
-        self.shared.slot.current.lock().is_some()
+        self.slot.current.lock().is_some()
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
     }
 }
 

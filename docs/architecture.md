@@ -187,10 +187,12 @@ server briefly holds the cancelled request running and the new one waiting.
 
 On the server, a request goes through the callback workers like a signal in
 single mode: requests to one state run one at a time, and a handler holds its
-worker for as long as it runs. The request id stays registered for the
-state's lifetime, so a request waiting for a worker is answered even when its
-handler is removed meanwhile. A request that arrives without a handler is
-answered with `NoHandler` at once, without a worker.
+worker for as long as it runs. The request id stays registered for as long
+as the server lives, whether or not the state's handles do, so a request
+waiting for a worker is answered even when its handler is removed meanwhile.
+Only removing the handler ends it: in Rust, dropping the handle `on_request`
+returned, not dropping the `Request`. A request that arrives without a
+handler is answered with `NoHandler` at once, without a worker.
 
 | Server side | Client sees | Reported on the server |
 |---|---|---|
