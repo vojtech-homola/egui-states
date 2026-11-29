@@ -1320,6 +1320,31 @@ fn queries_carry_their_capacity_into_the_generated_code() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A hand-written state may ask for a capacity of 0; the bindings get 1,
+/// which the server accepts, as `ValueTake` does on the client.
+#[test]
+fn a_query_capacity_of_zero_becomes_one() {
+    struct Zero;
+    impl State for Zero {
+        const NAME: &'static str = "Zero";
+        fn new(c: &mut impl StatesCreator) -> Self {
+            let _: Query<String, bool> = c.queue_capacity(0, |c| c.query("dialog"));
+            Self
+        }
+    }
+
+    let dir = output_dir("query_zero", 0);
+    generate_rust::<Zero>(&dir).unwrap();
+    generate_python::<Zero>(dir.join("python")).unwrap();
+    let rust = std::fs::read_to_string(dir.join("mod.rs")).unwrap();
+    let expected = "dialog: s::Query::<::std::string::String, bool>::new(server, format!(\"{parent}.dialog\"), 1)?,";
+    assert!(rust.contains(expected), "missing {expected} in\n{rust}");
+    let python = std::fs::read_to_string(dir.join("python/__init__.py")).unwrap();
+    let expected = "self.dialog: s.Query[str, bool] = s.Query[str, bool](0, 1, 1)\n";
+    assert!(python.contains(expected), "missing {expected} in\n{python}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The capacity is the server's alone: `queue` on a query leaves the layout
 /// hash as it is, so a client built without it still connects.
 #[test]

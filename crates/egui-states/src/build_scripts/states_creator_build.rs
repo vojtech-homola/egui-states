@@ -469,7 +469,8 @@ impl StatesCreator for StatesCreatorBuild {
             name.to_owned(),
             Req::get_type(),
             Resp::get_type(),
-            self.query_capacity.unwrap_or(1),
+            // A hand-written state may pass 0, which the server rejects.
+            self.query_capacity.unwrap_or(1).max(1),
         ));
         // Codegen only walks the layout, so the handle needs no connection.
         Query::new(
