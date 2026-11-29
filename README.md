@@ -28,6 +28,8 @@ pub struct CounterState {
   [concurrent writes](docs/architecture.md#concurrent-value-writes).
 - `Static<T>` stores a value the server controls and the client reads.
 - `Signal<T>` sends a client event to server callbacks without retaining a value.
+- `Request<Req, Resp>` sends a request to one server handler, and the client
+  gets that handler's answer, or the reason there is none.
 - `ValueAtomic<T>` and `StaticAtomic<T>` work like `Value` and `Static` for a
   small copyable value: a number, `bool`, or a fieldless enum with
   `#[derive(egui_states::Atomic)]`. Their `get()` is one atomic load instead
@@ -153,6 +155,81 @@ while let Some(line) = state.log.take() {
     self.lines.push(line);
 }
 ```
+
+A `Request<Req, Resp>` sends a value to the server and receives the answer
+of its handler; `Resp` is `()` when only the outcome matters. One request is
+pending at a time, and the client reads its status without a lock:
+
+```rust
+#[derive(egui_states::State)]
+pub struct FilesState {
+    pub list: Request<String, Vec<String>>,
+    pub delete: Request<String>,
+}
+
+if ui.button("Open").clicked() {
+    state.list.send(folder.clone()); // false while one is pending
+}
+match state.list.status() {
+    RequestStatus::Pending => {
+        ui.spinner();
+    }
+    RequestStatus::Failed(error) => {
+        ui.label(error.to_string());
+    }
+    _ => {}
+}
+if let Some(files) = state.list.take() {
+    self.files = files;
+}
+```
+
+`take()` moves the answer out once, `get()` copies it and `read()` borrows it;
+`cancel()` stops waiting and `clear()` forgets a result. A request that ends
+without an answer shows a `RequestError`:
+
+| Error | Why |
+|---|---|
+| `NotConnected`, `TooLarge` | `send` had no connection, or the value is over 1 MiB; nothing was sent |
+| `Disconnected` | the connection ended before the answer |
+| `NoHandler` | the server has no handler for the request |
+| `Rejected(reason)` | the handler refused the request on purpose |
+| `Handler(message)` | the handler raised or panicked, or its answer could not be sent |
+| `Protocol(message)` | a message could not be decoded |
+
+On the server, `on_request` sets the one handler of a request; a second call
+replaces it. In Python, what the handler returns is the answer, and raising
+`RequestRejected` refuses the request without reporting an error; any other
+exception goes to the error handler as well:
+
+```python
+from egui_states import RequestRejected
+
+
+@server.states.files.delete.on_request
+def delete(name: str) -> None:
+    if not os.path.exists(name):
+        raise RequestRejected(f"{name} does not exist")
+    os.remove(name)
+```
+
+In Rust the handler returns the answer, or a `Result` whose `Err` rejects the
+request; a panic is logged and reaches the client as a handler error:
+
+```rust
+let _list = server.states.files.list.on_request(|folder| {
+    let entries = std::fs::read_dir(&folder).map_err(|e| e.to_string())?;
+    Ok(entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect())
+});
+```
+
+The handler runs on a callback worker and holds it while it runs, also while
+it waits, for example for the user to confirm. What it changes before it
+returns reaches the client before the answer, with the exceptions listed in
+[requests](docs/architecture.md#requests).
 
 ## File transfers
 
@@ -375,7 +452,9 @@ client taking over, wait for `connect()` as before. Between attempts
 `get_state()` reports `Reconnecting`; `connect()` tries at once and
 `disconnect()` stops. The waits can be set in `Reconnect`; each is at least
 100 ms. Each connection synchronizes every state from the
-server, so what the UI changed while disconnected is replaced.
+server, so what the UI changed while disconnected is replaced. A request that
+was pending when the connection ended fails with `Disconnected`; requests are
+never carried over to a new connection.
 
 ## One client at a time
 

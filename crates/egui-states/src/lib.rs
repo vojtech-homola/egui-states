@@ -39,6 +39,8 @@
 //!   needs a target with 64-bit atomics, as every desktop target and wasm32
 //!   has.
 //! - [`Signal`] is a client-to-server event without retained client state.
+//! - [`Request`] sends a request to one server handler and receives its
+//!   answer.
 //! - [`ValueTake`], [`DataTake`], and [`DataMultiTake`] are one-shot
 //!   server-to-client transfers.
 //! - [`VecState`] and [`MapState`] are server-controlled collections.

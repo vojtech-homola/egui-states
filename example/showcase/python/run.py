@@ -6,13 +6,14 @@ import logging
 from pathlib import Path
 import signal
 import threading
+import time
 from typing import assert_never
 
 import numpy as np
 from showcase_bindings import ShowcaseState, StatesServer
 from showcase_bindings.enums import Command, PrimaryChoice, SecondaryChoice, Status
-from showcase_bindings.structs import HandledCommand, ImageInfo, Measurement, Point, SampleInfo, Summary
-from egui_states import TransferError, TransferHandle, TransferOffer, TransferStatus
+from showcase_bindings.structs import HandledCommand, ImageInfo, Measurement, Point, SampleInfo, Summary, Validation
+from egui_states import RequestRejected, TransferError, TransferHandle, TransferOffer, TransferStatus
 
 PORT = 8091
 WEB_PATH = Path(__file__).resolve().parents[1] / "gui" / "web"
@@ -151,6 +152,23 @@ def register_callbacks(server: StatesServer) -> None:  # noqa: PLR0915
             del history[0]
         history.add_item(HandledCommand(command, status))
         states.commands.status.set(status)
+
+    @states.requests.validate.on_request
+    def validate(name: str) -> Validation:
+        # A rejection is the handler's answer "no"; the client shows the reason.
+        if not name.strip():
+            raise RequestRejected("enter a name")
+        if name.isidentifier():
+            return Validation(True, "usable as a Python identifier")
+        return Validation(False, "not usable as a Python identifier")
+
+    @states.requests.slow.on_request
+    def slow(seconds: int) -> str:
+        # The handler holds a callback worker while it waits.
+        time.sleep(seconds)
+        finished = states.requests.slow_finished
+        finished.set(finished.get() + 1)
+        return f"waited {seconds} s on the Python server"
 
     states.commands.command.connect(on_command)
     states.transfers.request_download.connect(send_sample)
