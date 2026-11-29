@@ -27,6 +27,7 @@ use crate::client::net::timer::{self, Sleep};
 use crate::client::states_creator::{StatesCreatorClient, ValuesList};
 use crate::event::Event;
 use crate::protocol::close;
+use crate::protocol::query::QueryFailure;
 use crate::protocol::{ClientHeader, FastVec, ServerHeader};
 
 use crate::client::net::Target;
@@ -1116,6 +1117,20 @@ impl ClientCore {
     #[inline]
     pub(crate) fn lane_ack(&self) {
         self.0.sender.send(ChannelMessage::LaneAck);
+    }
+
+    /// Tells the server that question `number` of the query state `id` gets
+    /// no answer.
+    pub(crate) fn send_query_failed(
+        &self,
+        id: u64,
+        number: u32,
+        failure: QueryFailure,
+        message: String,
+    ) {
+        self.0
+            .sender
+            .send(ChannelMessage::QueryFailed(id, number, failure, message));
     }
 }
 

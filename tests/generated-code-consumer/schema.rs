@@ -1,5 +1,5 @@
 use egui_states::{
-    Data, Request, Signal, State, StatesCreator, Static, StaticAtomic, Value, ValueAtomic,
+    Data, Query, Request, Signal, State, StatesCreator, Static, StaticAtomic, Value, ValueAtomic,
 };
 use std::collections::HashMap;
 
@@ -96,6 +96,9 @@ pub struct Initials {
     pub reset: Signal<()>,
     pub lookup: Request<Choice, Option<Inner>>,
     pub ping: Request<()>,
+    pub confirm: Query<Choice, Option<Inner>>,
+    #[state(queue = 3)]
+    pub notice: Query<()>,
 }
 
 // Reusing a state containing a HashMap used to fail nondeterministically.

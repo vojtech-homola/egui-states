@@ -96,6 +96,12 @@ def test_generated_python_is_usable(codegen_probe, tmp_path):
     assert initials.lookup.on_request(lambda choice: None) is not None
     assert initials.ping.on_request(lambda: None) is not None
     assert initials.ping.on_request(None) is None
+    # Queries take their questions through the generated classes.
+    for query in (initials.confirm, initials.notice):
+        assert callable(query.ask) and callable(query.send)
+        assert callable(query.is_busy) and callable(query.cancel)
+    assert type(initials.confirm).__name__ == "Query"
+    assert type(initials.notice).__name__ == "QueryEmpty"
     assert not server.is_running()
     server.stop()
 

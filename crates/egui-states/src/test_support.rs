@@ -144,10 +144,26 @@ pub(crate) fn tls_connect(
 /// server's.
 #[cfg(all(feature = "client", any(feature = "server", feature = "python")))]
 pub(crate) fn server_logs(level: log::Level) -> std::sync::mpsc::Receiver<String> {
+    logs(level, false)
+}
+
+/// Returns the messages the client logs at `level` from now on, like
+/// [`server_logs`] for the server's; a test that checks them runs
+/// [`isolated`] too.
+#[cfg(feature = "client")]
+pub(crate) fn client_logs(level: log::Level) -> std::sync::mpsc::Receiver<String> {
+    logs(level, true)
+}
+
+/// The messages logged at `level` from now on, by the client or by the rest.
+#[cfg(feature = "client")]
+fn logs(level: log::Level, client: bool) -> std::sync::mpsc::Receiver<String> {
     use std::sync::Mutex;
     use std::sync::mpsc::{Sender, channel};
 
-    struct Capture(Mutex<Vec<(log::Level, Sender<String>)>>);
+    type Listener = (log::Level, bool, Sender<String>);
+
+    struct Capture(Mutex<Vec<Listener>>);
 
     impl log::Log for Capture {
         fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -158,9 +174,9 @@ pub(crate) fn server_logs(level: log::Level) -> std::sync::mpsc::Receiver<String
             let from_client = record
                 .module_path()
                 .is_some_and(|module| module.starts_with("egui_states::client"));
-            if self.enabled(record.metadata()) && !from_client {
-                for (level, sender) in self.0.lock().unwrap().iter() {
-                    if *level == record.level() {
+            if self.enabled(record.metadata()) {
+                for (level, client, sender) in self.0.lock().unwrap().iter() {
+                    if *level == record.level() && *client == from_client {
                         let _ = sender.send(record.args().to_string());
                     }
                 }
@@ -175,6 +191,6 @@ pub(crate) fn server_logs(level: log::Level) -> std::sync::mpsc::Receiver<String
         log::set_max_level(log::LevelFilter::Trace);
     }
     let (sender, receiver) = channel();
-    CAPTURE.0.lock().unwrap().push((level, sender));
+    CAPTURE.0.lock().unwrap().push((level, client, sender));
     receiver
 }

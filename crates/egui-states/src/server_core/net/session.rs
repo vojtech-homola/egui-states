@@ -321,6 +321,9 @@ pub(crate) async fn run<L: Listener>(
             for v in values.ack.values() {
                 v.reset();
             }
+            for query in values.queries.values() {
+                query.reset();
+            }
             // Nothing was written to this client yet; tell it why it goes.
             close_unread(
                 &mut pending,
@@ -338,6 +341,11 @@ pub(crate) async fn run<L: Listener>(
             for message in held.take().into_iter().flatten() {
                 sender.send(FastVec::Heap(message));
             }
+        }
+        // Questions asked during the sync waited for it; they follow the
+        // initial state.
+        for query in values.queries.values() {
+            query.open();
         }
         let (chunk_tx, chunks) = mpsc::channel(1);
         let pump_engine = transfers.clone();
@@ -818,6 +826,26 @@ async fn reader<S: FrameSource>(
                 Some(request) => request.cancel(number),
                 None => signals.error(format_args!("Request with id {} not found", id)),
             },
+            Ok(ClientMessage::QueryAnswer(id, type_id, number, data)) => {
+                match values.queries.get(&id) {
+                    Some(query) => {
+                        if let Err(e) = query.answer(type_id, number, data) {
+                            signals.error(format_args!("query failed: {}", e));
+                        }
+                    }
+                    None => signals.error(format_args!("Query with id {} not found", id)),
+                }
+            }
+            Ok(ClientMessage::QueryFailed(id, number, failure, message)) => {
+                match values.queries.get(&id) {
+                    Some(query) => {
+                        if let Err(e) = query.failed(number, failure, message) {
+                            signals.error(e);
+                        }
+                    }
+                    None => signals.error(format_args!("Query with id {} not found", id)),
+                }
+            }
         }
     }
 
@@ -1123,6 +1151,11 @@ async fn writer<K: FrameSink>(
 
     signals.info("client disconnected");
     connected.store(false, Ordering::Release);
+    // The reader is gone, so no answer slips in; every question fails
+    // before `on_disconnect` runs, so it sees no busy query.
+    for query in values.queries.values() {
+        query.reset();
+    }
     signals.on_disconnect();
 
     // reset all pendings values

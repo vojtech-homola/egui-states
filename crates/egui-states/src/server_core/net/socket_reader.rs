@@ -4,6 +4,7 @@ use bytes::Bytes;
 
 use crate::protocol::ClientHeader;
 use crate::protocol::file_transfer::TransferFrame;
+use crate::protocol::query::QueryFailure;
 use crate::server_core::net::heartbeat::Activity;
 use crate::server_core::net::transport::{FrameSource, Incoming};
 
@@ -24,6 +25,11 @@ pub(crate) enum ClientMessage {
     Request(u64, u32, u32, Bytes),
     /// Stops waiting for a request: state id, request number.
     RequestCancel(u64, u32),
+    /// The answer to a question: state id, type id, question number, value.
+    QueryAnswer(u64, u32, u32, Bytes),
+    /// A question the client could not answer: state id, question number,
+    /// why, message.
+    QueryFailed(u64, u32, QueryFailure, Bytes),
 }
 
 /// What a client did while it waited to be served.
@@ -130,6 +136,12 @@ impl<S: FrameSource> SocketReader<S> {
                 ClientMessage::Request(id, type_id, number, payload)
             }
             ClientHeader::RequestCancel(id, number) => ClientMessage::RequestCancel(id, number),
+            ClientHeader::QueryAnswer(id, type_id, number, _) => {
+                ClientMessage::QueryAnswer(id, type_id, number, payload)
+            }
+            ClientHeader::QueryFailed(id, number, failure, _) => {
+                ClientMessage::QueryFailed(id, number, failure, payload)
+            }
         })
     }
 }

@@ -1,13 +1,12 @@
 //! The server's side of the wire format: encoding its messages and
 //! decoding the client's.
 
-use std::borrow::Cow;
-
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::VALUE_MAX_SIZE;
 use crate::protocol::fastvec::{FastVec, serialize_to_data};
 use crate::protocol::header::{ClientHeader, ServerHeader};
+use crate::protocol::limits::cut_failure_message;
 use crate::protocol::request::RequestFailure;
 
 /// Chunk size of bulk transfers: Data, takes, image sets and collection
@@ -100,22 +99,31 @@ impl ServerHeader {
         data.extend_from_slice(&payload);
         Ok(data)
     }
-}
 
-/// Bytes of the message of a failed request at most, the ellipsis that marks
-/// a cut included. A rejection reason, an exception text or a panic message
-/// may be of any length, and one over the WebSocket message limit would make
-/// the client drop the connection.
-pub(crate) const MAX_FAILURE_MESSAGE: usize = 4096;
-
-/// `message`, cut on a character boundary to [`MAX_FAILURE_MESSAGE`] bytes
-/// with `…` at the end when it is longer.
-fn cut_failure_message(message: &str) -> Cow<'_, str> {
-    if message.len() <= MAX_FAILURE_MESSAGE {
-        return Cow::Borrowed(message);
+    /// Question `number` of the query state `id`.
+    pub fn serialize_query<const N: usize>(
+        id: u64,
+        type_id: u32,
+        number: u32,
+        question: &[u8],
+    ) -> Result<FastVec<N>, &'static str> {
+        let header = ServerHeader::Query(id, type_id, number, question.len() as u32);
+        let mut data = FastVec::<N>::new();
+        serialize_to_data(&header, &mut data).map_err(|_| "Failed to serialize header")?;
+        data.extend_from_slice(question);
+        Ok(data)
     }
-    let end = message.floor_char_boundary(MAX_FAILURE_MESSAGE - '…'.len_utf8());
-    Cow::Owned(format!("{}…", &message[..end]))
+
+    /// Takes back question `number` of the query state `id`.
+    pub fn serialize_query_withdraw<const N: usize>(
+        id: u64,
+        number: u32,
+    ) -> Result<FastVec<N>, &'static str> {
+        let mut data = FastVec::<N>::new();
+        serialize_to_data(&ServerHeader::QueryWithdraw(id, number), &mut data)
+            .map_err(|_| "Failed to serialize header")?;
+        Ok(data)
+    }
 }
 
 impl ClientHeader {
@@ -126,7 +134,9 @@ impl ClientHeader {
             | Self::Signal(.., size)
             | Self::Message(size)
             | Self::Transfer(.., size)
-            | Self::Request(.., size) => *size,
+            | Self::Request(.., size)
+            | Self::QueryAnswer(.., size)
+            | Self::QueryFailed(.., size) => *size,
             Self::Ack(_)
             | Self::AckKey(..)
             | Self::Handshake(..)
@@ -209,24 +219,7 @@ mod tests {
     use crate::protocol::fastvec::serialize;
     use crate::protocol::image::ImageUpdateHeader;
     use crate::protocol::image::{ImageHeader, ImageMultiHeader, ImageSetHeader, ImageType};
-
-    #[test]
-    fn a_failure_message_is_cut_on_a_character_boundary() {
-        let fits = "x".repeat(MAX_FAILURE_MESSAGE);
-        assert_eq!(cut_failure_message(&fits), fits);
-
-        let long = "x".repeat(MAX_FAILURE_MESSAGE + 1);
-        let cut = cut_failure_message(&long);
-        assert_eq!(cut.len(), MAX_FAILURE_MESSAGE);
-        assert!(cut.ends_with("x…"), "{cut}");
-
-        // Two bytes per character: the cut moves back to a boundary.
-        let wide = "é".repeat(MAX_FAILURE_MESSAGE);
-        let cut = cut_failure_message(&wide);
-        assert!(cut.len() <= MAX_FAILURE_MESSAGE, "{}", cut.len());
-        assert!(cut.ends_with("é…"), "{cut}");
-        assert_eq!(cut.chars().count(), (MAX_FAILURE_MESSAGE - 3) / 2 + 1);
-    }
+    use crate::protocol::limits::MAX_FAILURE_MESSAGE;
 
     #[test]
     fn every_kind_of_failure_message_is_cut() {
@@ -247,6 +240,32 @@ mod tests {
                     if kind == failure && length as usize == payload.len()
             ));
         }
+    }
+
+    #[test]
+    fn a_question_and_its_withdrawal_carry_their_numbers() {
+        let data = ServerHeader::serialize_query::<64>(300, 7, 2, &[1, 2, 3]).unwrap();
+        let bytes = data.into_bytes();
+        let (header, payload) = postcard::take_from_bytes::<ServerHeader>(&bytes).unwrap();
+        assert!(matches!(header, ServerHeader::Query(300, 7, 2, 3)));
+        assert_eq!(payload, [1, 2, 3]);
+
+        let data = ServerHeader::serialize_query_withdraw::<64>(300, 2).unwrap();
+        let bytes = data.into_bytes();
+        let (header, payload) = postcard::take_from_bytes::<ServerHeader>(&bytes).unwrap();
+        assert!(matches!(header, ServerHeader::QueryWithdraw(300, 2)));
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn query_messages_of_the_client_declare_their_payload() {
+        use crate::protocol::query::QueryFailure;
+
+        assert_eq!(ClientHeader::QueryAnswer(1, 2, 3, 9).payload_len(), 9);
+        assert_eq!(
+            ClientHeader::QueryFailed(1, 3, QueryFailure::Protocol, 4).payload_len(),
+            4
+        );
     }
 
     #[test]

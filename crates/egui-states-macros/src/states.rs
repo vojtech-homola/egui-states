@@ -93,19 +93,20 @@ const BULK_HANDLES: [&str; 6] = [
 ];
 
 /// State handles that `#[state(queue)]` applies to.
-const QUEUE_HANDLES: [&str; 4] = ["Value", "ValueAtomic", "Signal", "ValueTake"];
+const QUEUE_HANDLES: [&str; 5] = ["Value", "ValueAtomic", "Signal", "ValueTake", "Query"];
 
 /// State handles that `#[state(init = ...)]` applies to.
 const INIT_HANDLES: [&str; 4] = ["Value", "ValueAtomic", "Static", "StaticAtomic"];
 
 /// The other state handles.
-const HANDLES: [&str; 11] = [
+const HANDLES: [&str; 12] = [
     "Value",
     "ValueAtomic",
     "Static",
     "StaticAtomic",
     "Signal",
     "Request",
+    "Query",
     "ValueTake",
     "MapState",
     "VecState",
@@ -267,6 +268,7 @@ fn field_initializer(field: &syn::Field, c: &syn::Ident) -> syn::Result<proc_mac
         "StaticAtomic" => quote!(#c.static_atomic(#field_name, #initial)),
         "Signal" => quote!(#c.signal(#field_name)),
         "Request" => quote!(#c.request(#field_name)),
+        "Query" => quote!(#c.query(#field_name)),
         "ValueTake" => quote!(#c.value_take(#field_name)),
         "Image" => quote!(#c.image(#field_name)),
         "ImageMulti" => quote!(#c.image_multi(#field_name)),
@@ -304,12 +306,10 @@ fn field_initializer(field: &syn::Field, c: &syn::Ident) -> syn::Result<proc_mac
                 ),
             ));
         }
-        Some((_, Some(capacity))) if type_name != "ValueTake" => {
+        Some((_, Some(capacity))) if !matches!(type_name.as_str(), "ValueTake" | "Query") => {
             return Err(syn::Error::new_spanned(
                 capacity,
-                format!(
-                    "`queue = N` applies to ValueTake, whose queue is on the client; `{type_name}` takes `queue`"
-                ),
+                format!("`queue = N` applies to ValueTake and Query; `{type_name}` takes `queue`"),
             ));
         }
         Some((_, Some(capacity))) => quote!(#c.queue_capacity(#capacity, |#c| #initializer)),

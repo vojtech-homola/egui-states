@@ -28,14 +28,16 @@ impl ServerHeader {
             Self::ImageMulti(_, ImageMultiHeader::Modify(_, _, size)) => *size,
             Self::Transfer(.., size)
             | Self::RequestDone(.., size)
-            | Self::RequestFailed(.., size) => *size,
+            | Self::RequestFailed(.., size)
+            | Self::Query(.., size) => *size,
             Self::MultiData(..) | Self::DataMultiTake(..) | Self::ImageMulti(..) => 0,
             Self::Update(_)
             | Self::TransferLimits(..)
             | Self::LaneMark
             | Self::ConnectPending(_)
             | Self::Heartbeat(_)
-            | Self::KeepAlive => 0,
+            | Self::KeepAlive
+            | Self::QueryWithdraw(..) => 0,
         }
     }
 
@@ -64,7 +66,9 @@ impl ServerHeader {
             | Self::ValueTake(..)
             | Self::Static(..)
             | Self::RequestDone(..)
-            | Self::RequestFailed(..) => true,
+            | Self::RequestFailed(..)
+            | Self::Query(..)
+            | Self::QueryWithdraw(..) => true,
             Self::ValueVec(_, _, header, _) => {
                 !matches!(header, VecHeader::Begin(_) | VecHeader::Chunk(_))
             }
@@ -113,6 +117,8 @@ impl ServerHeader {
             Self::KeepAlive => "Incomplete KeepAlive message",
             Self::RequestDone(..) => "Incomplete data for RequestDone message",
             Self::RequestFailed(..) => "Incomplete data for RequestFailed message",
+            Self::Query(..) => "Incomplete data for Query message",
+            Self::QueryWithdraw(..) => "Incomplete QueryWithdraw message",
         }
     }
 

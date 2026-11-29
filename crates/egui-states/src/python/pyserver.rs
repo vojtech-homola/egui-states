@@ -4,9 +4,10 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
     PyIndexError, PyKeyError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError,
@@ -21,6 +22,7 @@ use crate::hashing::NoHashMap;
 type SignalEvent<'py> = (u64, Bound<'py, PyAny>, bool, Option<Bound<'py, PyAny>>);
 use crate::file_transfer::TransferProfile;
 use crate::file_transfer::engine::Engine;
+use crate::protocol::cut_failure_message;
 use crate::protocol::data::header_type_id;
 use crate::protocol::request::RequestFailure;
 use crate::python::pyadmission::PyConnectRequest;
@@ -29,7 +31,7 @@ use crate::python::{
     pydata::{contiguous_bytes, data_buffer, data_slice},
     pyimage,
     pyparsing::{self, Place},
-    pytransfer::{self, Offer, PyTransferHandle, PyTransferOffer, SendTarget},
+    pytransfer::{self, Offer, PyTransferHandle, PyTransferOffer, SendTarget, duration},
     pytypes::{PyObjectClass, PyObjectType},
 };
 use crate::server_core::admission::{
@@ -43,9 +45,28 @@ use crate::server_core::signals::{self, Claim, SignalsManager};
 use crate::server_core::states::data::{Data, DataMulti, DataSlice};
 use crate::server_core::states::data_take::{DataMultiTake, DataTake};
 use crate::server_core::states::image::{multi::ImageMulti, single::Image};
+use crate::server_core::states::query::{Outcome, QueryCore, QueryFault, TIMEOUT_MESSAGE};
 use crate::server_core::states::request::RequestCore;
 use crate::server_core::states::value::{SignalCore, ValueCore, ValueStaticCore, ValueTakeCore};
 use crate::server_core::states::{map::ValueMap, vec::ValueList};
+
+/// How long `query_ask` waits without the GIL before it checks for signals.
+const QUERY_WAIT_SLICE: Duration = Duration::from_millis(100);
+/// The kind `query_ask` returns for a timeout.
+const QUERY_TIMEOUT: u8 = 6;
+
+/// `(kind, message)` of a question that ended with `fault`, for `query_ask`:
+/// the `QueryErrorKind` plus one.
+fn query_failure<'py>(py: Python<'py>, fault: &QueryFault) -> PyResult<(u8, Bound<'py, PyAny>)> {
+    let kind = match fault {
+        QueryFault::NotConnected => 1,
+        QueryFault::Disconnected => 2,
+        QueryFault::Cancelled => 3,
+        QueryFault::TooLarge => 4,
+        QueryFault::Protocol(_) => 5,
+    };
+    Ok((kind, fault.to_string().into_bound_py_any(py)?))
+}
 
 /// A registered state and, where Python converts its values, their type.
 enum PyState {
@@ -56,6 +77,8 @@ enum PyState {
     /// A request keeps the type of its answer; the type of the request is
     /// with the signal types.
     Request(Arc<RequestCore>, PyObjectType),
+    /// A query keeps the types of its question and its answer.
+    Query(Arc<QueryCore>, PyObjectType, PyObjectType),
     Map(Arc<ValueMap>, PyObjectType),
     Vec(Arc<ValueList>, PyObjectType),
     /// The image and Data kinds keep their header type, `None` without one.
@@ -78,6 +101,7 @@ impl PyState {
             Self::Static(state, _) => &state.name,
             Self::Signal(state, _) => &state.name,
             Self::Request(state, _) => &state.name,
+            Self::Query(state, ..) => &state.name,
             Self::Map(state, _) => &state.name,
             Self::Vec(state, _) => &state.name,
             Self::Image(state, _) => &state.name,
@@ -117,6 +141,9 @@ pub(crate) struct StateServerCore {
     temps: RwLock<Option<NoHashMap<u64, PyObjectType>>>,
     /// The answer types of the requests, until the server is finalized.
     answer_types: RwLock<NoHashMap<u64, PyObjectType>>,
+    /// The question and answer types of the queries, until the server is
+    /// finalized; questions do not go through the signal types.
+    query_types: RwLock<NoHashMap<u64, (PyObjectType, PyObjectType)>>,
 }
 
 impl StateServerCore {
@@ -141,6 +168,14 @@ impl StateServerCore {
     #[inline]
     fn inner_request(&self, value_id: u64) -> PyResult<(&Arc<RequestCore>, &PyObjectType)> {
         lookup!(self, value_id, PyState::Request(request, answer) => (request, answer), "Request with ID not found.")
+    }
+
+    #[inline]
+    fn inner_query(
+        &self,
+        value_id: u64,
+    ) -> PyResult<(&Arc<QueryCore>, &PyObjectType, &PyObjectType)> {
+        lookup!(self, value_id, PyState::Query(query, question, answer) => (query, question, answer), "Query with ID not found.")
     }
 
     #[inline]
@@ -398,6 +433,7 @@ impl StateServerCore {
             inner: OnceLock::new(),
             temps: RwLock::new(Some(types)),
             answer_types: RwLock::new(NoHashMap::default()),
+            query_types: RwLock::new(NoHashMap::default()),
         })
     }
 
@@ -480,6 +516,14 @@ impl StateServerCore {
                         .remove(&id)
                         .ok_or_else(|| missing("request answer", id))?;
                     PyState::Request(state, answer)
+                }
+                StateRef::Query(state) => {
+                    let (question, answer) = self
+                        .query_types
+                        .write()
+                        .remove(&id)
+                        .ok_or_else(|| missing("query", id))?;
+                    PyState::Query(state, question, answer)
                 }
             };
             states.insert(id, state);
@@ -704,6 +748,93 @@ impl StateServerCore {
             }
         };
         request.fail(failure, &message.to_string_lossy());
+        Ok(())
+    }
+
+    // queries ----------------------------------------------------------
+    /// Asks the client `question` and waits for the answer, for at most
+    /// `timeout` seconds.
+    ///
+    /// Returns `(0, answer)`, or `(kind, message)` without one: kind 1 to 5
+    /// is the `QueryErrorKind` plus one, and 6 a timeout. A question of the
+    /// wrong type raises, as does a timeout that is not a finite number of
+    /// at least 0. The wait runs without the GIL, in slices of 100 ms with
+    /// signal checks between them; an exception a signal handler raises
+    /// withdraws the question like a timeout and propagates.
+    fn query_ask<'py>(
+        &self,
+        py: Python<'py>,
+        value_id: u64,
+        question: &Bound<PyAny>,
+        timeout: Option<f64>,
+    ) -> PyResult<(u8, Bound<'py, PyAny>)> {
+        let (query, question_type, answer_type) = self.inner_query(value_id)?;
+        let timeout = duration(timeout)?;
+        let mut creator = ValueCreator::new();
+        pyparsing::serialize_py(question, question_type, &mut creator)?;
+        let data = creator.finalize();
+        // A deadline too far to represent is no deadline.
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let number = match py.detach(|| query.enqueue(data)) {
+            Ok(number) => number,
+            Err(fault) => return query_failure(py, &fault),
+        };
+        let outcome = loop {
+            let slice = Instant::now() + QUERY_WAIT_SLICE;
+            let until = deadline.map_or(slice, |deadline| deadline.min(slice));
+            if let Some(outcome) = py.detach(|| query.wait(number, Some(until))) {
+                break Some(outcome);
+            }
+            if let Err(error) = py.check_signals() {
+                // An outcome decided in the meantime is dropped.
+                py.detach(|| query.withdraw(number));
+                return Err(error);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break py.detach(|| query.withdraw(number));
+            }
+        };
+        match outcome {
+            None => Ok((QUERY_TIMEOUT, TIMEOUT_MESSAGE.into_bound_py_any(py)?)),
+            Some(Outcome::Failed(fault)) => query_failure(py, &fault),
+            Some(Outcome::Answer(_)) if matches!(answer_type, PyObjectType::Empty) => {
+                Ok((0, py.None().into_bound(py)))
+            }
+            Some(Outcome::Answer(answer)) => {
+                let mut parser = ValueParser::new(answer);
+                match pyparsing::deserialize_py(py, &mut parser, answer_type) {
+                    Ok(answer) => Ok((0, answer)),
+                    Err(error) => {
+                        let message = format!("the answer could not be decoded: {error}");
+                        let message = cut_failure_message(&message).into_owned();
+                        query_failure(py, &QueryFault::Protocol(message))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts `question` to the client without waiting; false when it is too
+    /// large, no client is connected or the capacity is full. A question of
+    /// the wrong type raises.
+    fn query_send(&self, py: Python, value_id: u64, question: &Bound<PyAny>) -> PyResult<bool> {
+        let (query, question_type, _) = self.inner_query(value_id)?;
+        let mut creator = ValueCreator::new();
+        pyparsing::serialize_py(question, question_type, &mut creator)?;
+        let data = creator.finalize();
+        Ok(py.detach(|| query.send(data)))
+    }
+
+    /// Whether a question is shown on the client or waits for its turn.
+    fn query_is_busy(&self, py: Python, value_id: u64) -> PyResult<bool> {
+        let (query, ..) = self.inner_query(value_id)?;
+        Ok(py.detach(|| query.is_busy()))
+    }
+
+    /// Withdraws every question; every waiting `query_ask` returns kind 3.
+    fn query_cancel(&self, py: Python, value_id: u64) -> PyResult<()> {
+        let (query, ..) = self.inner_query(value_id)?;
+        py.detach(|| query.cancel());
         Ok(())
     }
 
@@ -1950,6 +2081,30 @@ impl StateServerCore {
         Ok(value_id)
     }
 
+    fn add_query(
+        &self,
+        py: Python,
+        name: String,
+        question_type: &Bound<PyObjectClass>,
+        answer_type: &Bound<PyObjectClass>,
+        capacity: usize,
+    ) -> PyResult<u64> {
+        let question_type = question_type.borrow().object_type.clone_py(py);
+        let answer_type = answer_type.borrow().object_type.clone_py(py);
+        let question_id = question_type.get_hash(py)?;
+        let answer_id = answer_type.get_hash(py)?;
+
+        let value_id = self
+            .server
+            .write()
+            .add_query(&name, question_id, answer_id, capacity)
+            .map_err(|e| PyValueError::new_err(format!("Failed to add Query: {}", e)))?;
+        self.query_types
+            .write()
+            .insert(value_id, (question_type, answer_type));
+        Ok(value_id)
+    }
+
     fn add_vec(
         &self,
         py: Python,
@@ -2294,7 +2449,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::ClientHeader;
-    use crate::python::pytypes::{STR, U8, U16, U32, opt, tu};
+    use crate::python::pytypes::{EMP, STR, U8, U16, U32, opt, tu};
 
     /// A missing key is the only argument of its `KeyError`, also when it is
     /// a tuple or `None`, which Python would otherwise unpack.
@@ -2501,5 +2656,106 @@ mod tests {
             "{message}"
         );
         Python::attach(|py| core.stop(py));
+    }
+
+    /// An answer of the client that does not decode for Python returns as a
+    /// protocol failure from `query_ask`, and a `()` answer as `None`.
+    #[test]
+    fn an_answer_that_does_not_decode_is_a_protocol_failure() {
+        use crate::protocol::ServerHeader;
+
+        if crate::test_support::isolated() {
+            return;
+        }
+        Python::initialize();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (core, ids, type_ids) = Python::attach(|py| {
+            let core =
+                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
+                    .unwrap();
+            let text = Bound::new(py, STR).unwrap();
+            let empty = Bound::new(py, EMP).unwrap();
+            let text_query = core
+                .add_query(py, "root.text".to_string(), &text, &text, 1)
+                .unwrap();
+            let unit_query = core
+                .add_query(py, "root.unit".to_string(), &text, &empty, 1)
+                .unwrap();
+            let type_ids = (
+                text.borrow().object_type.get_hash(py).unwrap(),
+                empty.borrow().object_type.get_hash(py).unwrap(),
+            );
+            core.finalize(py).unwrap();
+            core.start(py, port, Some([127, 0, 0, 1]), None).unwrap();
+            (
+                Arc::new(Py::new(py, core).unwrap()),
+                (text_query, unit_query),
+                type_ids,
+            )
+        });
+        let mut client = silent_client(port);
+        client
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let wait_connected = Instant::now() + Duration::from_secs(5);
+        while !Python::attach(|py| core.borrow(py).is_connected()) {
+            assert!(Instant::now() < wait_connected, "no connection");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let ask = |id: u64| {
+            let core = core.clone();
+            std::thread::spawn(move || {
+                Python::attach(|py| {
+                    let question = "q".into_bound_py_any(py).unwrap();
+                    let (kind, value) = core
+                        .borrow(py)
+                        .query_ask(py, id, &question, Some(5.0))
+                        .unwrap();
+                    (kind, value.repr().unwrap().to_string())
+                })
+            })
+        };
+        let question = |client: &mut tungstenite::WebSocket<TcpStream>| loop {
+            let Message::Binary(frame) = client.read().unwrap() else {
+                continue;
+            };
+            let mut rest = &frame[..];
+            while !rest.is_empty() {
+                let (header, size) = ServerHeader::deserialize(rest).unwrap();
+                let end = size + header.payload_len() as usize;
+                rest = &rest[end..];
+                if let ServerHeader::Query(_, _, number, _) = header {
+                    return number;
+                }
+            }
+        };
+
+        let asked = ask(ids.0);
+        let number = question(&mut client);
+        // A string of five bytes with one.
+        let mut bytes =
+            postcard::to_stdvec(&ClientHeader::QueryAnswer(ids.0, type_ids.0, number, 2)).unwrap();
+        bytes.extend([5, b'a']);
+        client.send(Message::Binary(bytes.into())).unwrap();
+        let (kind, message) = asked.join().unwrap();
+        assert_eq!(kind, 5, "{message}");
+        assert!(
+            message.contains("the answer could not be decoded"),
+            "{message}"
+        );
+
+        let asked = ask(ids.1);
+        let number = question(&mut client);
+        let bytes =
+            postcard::to_stdvec(&ClientHeader::QueryAnswer(ids.1, type_ids.1, number, 0)).unwrap();
+        client.send(Message::Binary(bytes.into())).unwrap();
+        assert_eq!(asked.join().unwrap(), (0, "None".to_owned()));
+        Python::attach(|py| core.borrow(py).stop(py));
     }
 }

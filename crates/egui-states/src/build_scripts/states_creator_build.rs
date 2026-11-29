@@ -14,6 +14,7 @@ use crate::client::states::initial_value::{InitValue, InitialValue};
 
 use crate::client::messages::MessageSender;
 use crate::client::states::map::MapState;
+use crate::client::states::query::Query;
 use crate::client::states::request::Request;
 use crate::client::states::values::{Signal, Static, StaticAtomic, Value, ValueAtomic, ValueTake};
 use crate::client::states::vec::VecState;
@@ -139,6 +140,9 @@ pub(crate) enum StateType {
     Signal(String, ObjectType, bool),
     /// Name, request type and answer type.
     Request(String, ObjectType, ObjectType),
+    /// Name, question type, answer type and how many questions of `send()`
+    /// the server stores.
+    Query(String, ObjectType, ObjectType, usize),
     /// Name, element type, header type (`None` for a state without one) and
     /// whether the field is marked for low send priority.
     Data(String, DataType, Option<ObjectType>, bool),
@@ -180,6 +184,7 @@ impl StateType {
             | Self::ValueVec(name, ..)
             | Self::Signal(name, ..)
             | Self::Request(name, ..)
+            | Self::Query(name, ..)
             | Self::Data(name, ..)
             | Self::DataTake(name, ..)
             | Self::DataMulti(name, ..)
@@ -202,6 +207,9 @@ pub(crate) struct StatesCreatorBuild {
     low_priority: bool,
     /// Set inside [`StatesCreator::queue`], not for substates.
     queue: bool,
+    /// The capacity of a query, set inside [`StatesCreator::queue`] and
+    /// [`StatesCreator::queue_capacity`], not for substates.
+    query_capacity: Option<usize>,
 }
 
 impl StatesCreatorBuild {
@@ -216,6 +224,7 @@ impl StatesCreatorBuild {
             version_hasher: StableHasher::new(),
             low_priority: false,
             queue: false,
+            query_capacity: None,
         }
     }
 
@@ -436,6 +445,40 @@ impl StatesCreator for StatesCreatorBuild {
             Resp::get_type().get_hash(),
             self.sender.clone(),
             Default::default(),
+            egui::Context::default(),
+        )
+    }
+
+    fn query<Req, Resp>(&mut self, name: &str) -> Query<Req, Resp>
+    where
+        Req: for<'a> Deserialize<'a> + Typed + Send + Sync + 'static,
+        Resp: Serialize + Typed + Send + Sync + 'static,
+    {
+        self.collect_rust_derives::<Req>();
+        self.collect_rust_derives::<Resp>();
+        let (full_name, id) = state_path(&self.parent, name);
+        let type_hash = states_creator::query_hash::<Req, Resp>();
+        hash_id_type(
+            &mut self.version_hasher,
+            id,
+            type_hash,
+            states_creator::QUERY_HASH_ID,
+        );
+
+        self.states.push(StateType::Query(
+            name.to_owned(),
+            Req::get_type(),
+            Resp::get_type(),
+            // A hand-written state may pass 0, which the server rejects.
+            self.query_capacity.unwrap_or(1).max(1),
+        ));
+        // Codegen only walks the layout, so the handle needs no connection.
+        Query::new(
+            full_name,
+            id,
+            Req::get_type().get_hash(),
+            Resp::get_type().get_hash(),
+            self.sender.clone(),
             egui::Context::default(),
         )
     }
@@ -664,8 +707,17 @@ impl StatesCreator for StatesCreatorBuild {
 
     fn queue<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let outer = std::mem::replace(&mut self.queue, true);
+        let outer_capacity = self.query_capacity.replace(crate::QUERY_QUEUE);
         let result = f(self);
         self.queue = outer;
+        self.query_capacity = outer_capacity;
+        result
+    }
+
+    fn queue_capacity<R>(&mut self, capacity: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = self.query_capacity.replace(capacity);
+        let result = f(self);
+        self.query_capacity = outer;
         result
     }
 

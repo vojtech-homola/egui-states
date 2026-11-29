@@ -78,6 +78,13 @@ mod tests {
             bindings::enums::Choice::Low => None,
         });
         let _ping = initials.ping.on_request(|()| ());
+        // Without a client a question gets no answer, and nothing is queued.
+        assert!(matches!(
+            initials.confirm.ask(bindings::enums::Choice::High, None),
+            Err(egui_states::server::QueryError::NotConnected)
+        ));
+        assert!(!initials.notice.send(()));
+        assert!(!initials.notice.is_busy());
     }
 
     #[cfg(feature = "awkward")]
