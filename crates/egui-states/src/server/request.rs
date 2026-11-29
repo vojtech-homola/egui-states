@@ -277,7 +277,11 @@ impl<Req, Resp> Request<Req, Resp> {
     fn has_handler(&self) -> bool {
         self.slot.current.lock().is_some()
     }
+}
 
+#[cfg(all(test, feature = "client"))]
+impl<Req, Resp> Request<Req, Resp> {
+    /// The id the client sends its requests to.
     pub(super) fn id(&self) -> u64 {
         self.id
     }
