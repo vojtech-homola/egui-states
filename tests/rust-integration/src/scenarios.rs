@@ -614,10 +614,12 @@ fn image_headers(port: u16, state: &State, connection: Connection) {
     drop(connection);
     let (next, _connection) = connect(port);
     let i = &next.image;
-    wait("stored image header for a new client", || {
-        (i.framed.header() == Some(framed.clone())).then_some(())
+    // The two states arrive one after the other, so both are waited for.
+    wait("stored image headers for a new client", || {
+        (i.framed.header() == Some(framed.clone())
+            && i.framed_keys.header(5) == Some(renamed.clone()))
+        .then_some(())
     });
-    assert_eq!(i.framed_keys.header(5), Some(renamed));
 }
 
 /// Every variant shape of the enum with data, as the servers' `all_commands`.
