@@ -1875,6 +1875,43 @@ mod tests {
     }
 
     #[test]
+    fn a_shown_download_is_freed_with_its_endpoint_and_engine() {
+        use crate::file_transfer::engine::{Role, Side};
+        let engine = Engine::new(Side::Client, Some(Arc::new(|_| {})));
+        let view = engine.register(DOWN, Role::Receive, 0).unwrap();
+        engine.attach(Arc::new(|_| {}));
+        let download = Download::<()>::new(DOWN, engine.clone(), view);
+        let body = OfferBody {
+            name: "a.bin".to_string(),
+            files: vec![FileEntry {
+                name: "a.bin".to_string(),
+                size: 2,
+                modified: None,
+            }],
+        };
+        let payload = crate::protocol::file_transfer::encode_offer(&body, &[]).unwrap();
+        let offer = TransferFrame::Offer {
+            serial: 1,
+            meta_type: 0,
+        };
+        engine.handle_frame(DOWN, offer, Bytes::from(payload));
+        download.read_offer(|_| ());
+        assert!(download.accept_memory(10));
+        let chunk = TransferFrame::Chunk {
+            serial: 1,
+            last: true,
+        };
+        engine.handle_frame(DOWN, chunk, Bytes::from_static(b"ok"));
+        assert_eq!(download.status(), TransferStatus::Done);
+
+        // The data is not taken: the view still shows the transfer.
+        let weak = Arc::downgrade(&download.view);
+        drop(download);
+        drop(engine);
+        assert!(weak.upgrade().is_none(), "the view outlives its endpoint");
+    }
+
+    #[test]
     fn take_data_leaves_done_until_clear() {
         let f = Fixture::connected();
         let download = f.download::<()>();

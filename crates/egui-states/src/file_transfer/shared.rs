@@ -23,8 +23,10 @@ pub(crate) struct TransferShared {
     changed: Condvar,
     repaint: Option<Repaint>,
     /// What the client endpoint of the transfer shows; it follows every
-    /// status change.
-    view: Option<Arc<EndpointView>>,
+    /// status change. Weak: the view shows the transfer, so a strong
+    /// reference would keep both alive once the endpoint is gone. The
+    /// engine's endpoint and the client's handle keep the view.
+    view: Option<Weak<EndpointView>>,
     /// The engine that runs the transfer, for `cancel`.
     #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(super) engine: Weak<engine::Inner>,
@@ -50,7 +52,7 @@ impl TransferShared {
         endpoint: u64,
         key: u64,
         repaint: Option<Repaint>,
-        view: Option<Arc<EndpointView>>,
+        view: Option<&Arc<EndpointView>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             name: OnceLock::new(),
@@ -65,7 +67,7 @@ impl TransferShared {
             }),
             changed: Condvar::new(),
             repaint,
-            view,
+            view: view.map(Arc::downgrade),
             engine,
             endpoint,
             key,
@@ -92,10 +94,14 @@ impl TransferShared {
 
     /// Keeps the data of a transfer received into memory: on a client
     /// endpoint the endpoint keeps it, so that a new offer does not take it
-    /// away.
+    /// away. Data of an endpoint that is gone is dropped.
     pub(super) fn set_data(&self, data: Vec<u8>) {
         match &self.view {
-            Some(view) => view.store_data(data),
+            Some(view) => {
+                if let Some(view) = view.upgrade() {
+                    view.store_data(data);
+                }
+            }
             None => self.state.lock().data = Some(data),
         }
     }
@@ -114,7 +120,7 @@ impl TransferShared {
             // While the lock is held, so the view sees the changes of one
             // transfer in their order, also when they come from several
             // threads.
-            if let Some(view) = &self.view {
+            if let Some(view) = self.view.as_ref().and_then(Weak::upgrade) {
                 view.on_status(self, &status);
             }
             state.status = status;

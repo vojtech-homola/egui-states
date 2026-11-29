@@ -441,7 +441,7 @@ impl Engine {
     /// A new transfer of `endpoint`, shown by `view` on a client.
     fn new_shared(
         &self,
-        view: Option<Arc<EndpointView>>,
+        view: Option<&Arc<EndpointView>>,
         endpoint: u64,
         key: u64,
     ) -> Arc<TransferShared> {
@@ -1028,7 +1028,7 @@ impl Engine {
         if !ep.has_receiver {
             return reject_as(state, RejectKind::NoReceiver, "");
         }
-        let shared = self.new_shared(ep.view.clone(), endpoint, key);
+        let shared = self.new_shared(ep.view.as_ref(), endpoint, key);
         let meta = Bytes::copy_from_slice(meta);
         shared.bind(
             &body.name,
@@ -1397,7 +1397,7 @@ impl Engine {
             let view = state
                 .endpoints
                 .get(&endpoint)
-                .and_then(|ep| ep.view.clone());
+                .and_then(|ep| ep.view.as_ref());
             self.new_shared(view, endpoint, key)
         });
         shared.bind(
@@ -1496,7 +1496,7 @@ impl Engine {
                 return Reserve::Failed;
             }
         };
-        let shared = self.new_shared(Some(view.clone()), endpoint, key);
+        let shared = self.new_shared(Some(&view), endpoint, key);
         let ep = state.endpoints.get_mut(&endpoint).expect("checked above");
         ep.reserved = Some(shared.clone());
         state.next_key += 1;
