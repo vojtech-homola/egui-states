@@ -650,8 +650,9 @@ fn file_transfers(state: &State) {
     transfer_phase(s, 43);
 }
 
-/// Uploads: the servers accept the typed endpoint's offers into memory and
-/// have no receiver on the other; they check the upload on command 44.
+/// Uploads: the servers accept the typed endpoint's offers into memory, fail
+/// for the label "fail", and have no receiver on the other endpoint; they
+/// check the upload on command 44.
 fn uploads(state: &State) {
     use egui_states::{TransferError, TransferStatus};
     use egui_states_test_schema::transfers::TransferInfo;
@@ -665,6 +666,22 @@ fn uploads(state: &State) {
     let sent = t.inputs.send_bytes(b"upload".to_vec(), "u.bin", info);
     let status = wait("upload", || sent.is_finished().then(|| sent.status()));
     assert_eq!(status, TransferStatus::Done);
+    let failing = TransferInfo {
+        run: 13,
+        label: "fail".into(),
+    };
+    let failed = t.inputs.send_bytes(b"bad".to_vec(), "bad.bin", failing);
+    let status = wait("failing receiver", || {
+        failed.is_finished().then(|| failed.status())
+    });
+    assert!(
+        matches!(
+            &status,
+            TransferStatus::Failed(TransferError::Receiver(message))
+                if message.contains("the test receiver refuses run 13")
+        ),
+        "{status:?}"
+    );
     let refused = t.logs.send_bytes(b"log".to_vec(), "log.txt", ());
     let status = wait("refusal", || {
         refused.is_finished().then(|| refused.status())

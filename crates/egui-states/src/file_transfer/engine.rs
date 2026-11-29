@@ -326,9 +326,29 @@ pub(crate) struct OfferToken {
     serial: u32,
     shared: Arc<TransferShared>,
     answered: bool,
+    /// Set while a receiver runs: a drop then leaves the rejection to it.
+    defer: Option<Arc<Mutex<Defer>>>,
 }
 
-const NOT_ANSWERED: &str = "the offer was not answered";
+/// Whether the drop of an unanswered token waits for its receiver.
+struct Defer {
+    /// The receiver still runs; a drop only records itself.
+    armed: bool,
+    /// The token was dropped unanswered while armed.
+    dropped: bool,
+}
+
+/// The rejection of an offer whose token is dropped while its receiver runs;
+/// [`Self::finish`] makes it, once the receiver has returned.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) struct DeferredReject {
+    marker: Arc<Mutex<Defer>>,
+    /// Answers for the dropped token; it never rejects on its own drop.
+    token: OfferToken,
+}
+
+/// The reason of an offer that was not answered.
+pub(crate) const NOT_ANSWERED: &str = "the offer was not answered";
 
 impl Engine {
     pub(crate) fn new(side: Side, repaint: Option<Repaint>) -> Self {
@@ -1386,6 +1406,7 @@ impl Engine {
                 serial: t.serial,
                 shared: t.shared.clone(),
                 answered: false,
+                defer: None,
             },
             body: t.body.clone(),
             meta: t.meta.clone(),
@@ -1597,6 +1618,30 @@ fn cancelled(reason: Option<String>) -> TransferStatus {
 }
 
 impl OfferToken {
+    /// Holds back the rejection on drop until the returned
+    /// [`DeferredReject`] is finished: a receiver that drops the token, or
+    /// fails, decides how the offer is rejected once it has returned. A
+    /// token still alive then is left alone.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn defer_drop(&mut self) -> DeferredReject {
+        let marker = Arc::new(Mutex::new(Defer {
+            armed: true,
+            dropped: false,
+        }));
+        self.defer = Some(marker.clone());
+        DeferredReject {
+            marker,
+            token: OfferToken {
+                engine: self.engine.clone(),
+                endpoint: self.endpoint,
+                serial: self.serial,
+                shared: self.shared.clone(),
+                answered: true,
+                defer: None,
+            },
+        }
+    }
+
     /// The handle the transfer will have.
     #[cfg_attr(any(not(feature = "client"), target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn shared(&self) -> &Arc<TransferShared> {
@@ -1792,9 +1837,42 @@ impl OfferToken {
 
 impl Drop for OfferToken {
     fn drop(&mut self) {
-        if !self.answered {
-            self.reject_inner(RejectKind::Rejected, NOT_ANSWERED, None);
+        if self.answered {
+            return;
         }
+        if let Some(marker) = &self.defer {
+            let mut defer = marker.lock();
+            if defer.armed {
+                defer.dropped = true;
+                return;
+            }
+        }
+        self.reject_inner(RejectKind::Rejected, NOT_ANSWERED, None);
+    }
+}
+
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+impl DeferredReject {
+    /// Ends the deferral. An offer whose token was dropped unanswered
+    /// meanwhile is rejected as `kind` with `reason`; from now on a drop
+    /// rejects as usual.
+    pub(crate) fn finish(&self, kind: RejectKind, reason: &str) {
+        let dropped = {
+            let mut defer = self.marker.lock();
+            defer.armed = false;
+            std::mem::take(&mut defer.dropped)
+        };
+        if dropped {
+            self.token.reject_inner(kind, reason, None);
+        }
+    }
+}
+
+impl Drop for DeferredReject {
+    fn drop(&mut self) {
+        // Once finished this does nothing; otherwise the offer is not left
+        // hanging.
+        self.finish(RejectKind::Rejected, NOT_ANSWERED);
     }
 }
 

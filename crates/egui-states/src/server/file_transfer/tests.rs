@@ -655,6 +655,150 @@ fn uploads_reach_the_server_receiver() {
 /// A minimal browser: one HTTP request, the status, headers and body.
 /// An offer the receiver cannot accept the way it asks is rejected: the
 /// receiver gets the error, and the endpoint no transfer.
+/// Sends a small upload and returns how it ended.
+fn upload(peers: &Peers, meta: u32) -> TransferStatus {
+    finished(&peers.states.inputs.send_bytes(vec![1, 2, 3], "u.bin", meta))
+}
+
+fn accept(offer: super::TransferOffer<u32>) {
+    offer.accept_memory(16).unwrap();
+}
+
+#[test]
+fn an_upload_without_a_receiver_fails_with_no_receiver() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    assert_eq!(
+        upload(&peers, 0),
+        TransferStatus::Failed(TransferError::NoReceiver)
+    );
+    let receiver = peers.inputs.on_offer(accept);
+    assert_eq!(upload(&peers, 0), TransferStatus::Done);
+    drop(receiver);
+    assert_eq!(
+        upload(&peers, 0),
+        TransferStatus::Failed(TransferError::NoReceiver)
+    );
+}
+
+#[test]
+fn a_second_on_offer_replaces_the_first() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (a, b) = (seen.clone(), seen.clone());
+    let _first = peers.inputs.on_offer(move |offer| {
+        a.lock().unwrap().push("first");
+        accept(offer);
+    });
+    let _second = peers.inputs.on_offer(move |offer| {
+        b.lock().unwrap().push("second");
+        accept(offer);
+    });
+    assert_eq!(upload(&peers, 0), TransferStatus::Done);
+    assert_eq!(upload(&peers, 0), TransferStatus::Done);
+    assert_eq!(*seen.lock().unwrap(), ["second", "second"]);
+}
+
+#[test]
+fn dropping_a_replaced_receiver_handle_keeps_the_newer_one() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    let first = peers.inputs.on_offer(|offer| offer.reject("the first"));
+    let second = peers.inputs.on_offer(accept);
+    drop(first);
+    assert_eq!(upload(&peers, 0), TransferStatus::Done);
+    drop(second);
+    assert_eq!(
+        upload(&peers, 0),
+        TransferStatus::Failed(TransferError::NoReceiver)
+    );
+}
+
+#[test]
+fn a_receiver_that_panics_fails_the_upload_with_receiver_and_its_message() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    let _receiver = peers.inputs.on_offer(|offer| {
+        if *offer.meta() == 5 {
+            panic!("the receiver broke on {}", offer.meta());
+        }
+        accept(offer);
+    });
+    assert_eq!(
+        upload(&peers, 5),
+        TransferStatus::Failed(TransferError::Receiver(
+            "the receiver broke on 5".to_string()
+        ))
+    );
+    // The receiver stays and takes the next offer.
+    assert_eq!(upload(&peers, 1), TransferStatus::Done);
+}
+
+#[test]
+fn a_receiver_that_returns_err_fails_the_upload_with_receiver() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    let _receiver = peers.inputs.on_offer(|offer| -> crate::server::Result<()> {
+        Err(format!("no room for {}", offer.name()).into())
+    });
+    assert_eq!(
+        upload(&peers, 0),
+        TransferStatus::Failed(TransferError::Receiver("no room for u.bin".to_string()))
+    );
+}
+
+#[test]
+fn an_unanswered_offer_is_rejected_as_not_answered() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    let _receiver = peers.inputs.on_offer(|offer| {
+        let _ = offer.name();
+    });
+    assert_eq!(
+        upload(&peers, 0),
+        TransferStatus::Failed(TransferError::Rejected(
+            "the offer was not answered".to_string()
+        ))
+    );
+}
+
+#[test]
+fn an_offer_moved_out_of_the_receiver_can_be_answered_later() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    let parked = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = parked.clone();
+    // The receiver fails after it moved the offer out: the offer is left
+    // alone.
+    let _receiver = peers
+        .inputs
+        .on_offer(move |offer| -> crate::server::Result<()> {
+            *slot.lock().unwrap() = Some(offer);
+            Err("parked".into())
+        });
+    let sent = peers.states.inputs.send_bytes(vec![1, 2, 3], "u.bin", 0);
+    let offer = wait("parked offer", || parked.lock().unwrap().take());
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(sent.status(), TransferStatus::Pending);
+    accept(offer);
+    assert_eq!(finished(&sent), TransferStatus::Done);
+}
+
 #[test]
 fn a_refused_accept_is_not_a_transfer_of_the_endpoint() {
     if crate::test_support::isolated() {

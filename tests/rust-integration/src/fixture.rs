@@ -544,6 +544,11 @@ impl Fixture {
             seen.lock().unwrap().push(handle);
         }));
         callbacks.push(server.states.transfers.inputs.on_offer(|offer| {
+            // The uploads scenario checks how the client sees a receiver
+            // that fails.
+            if offer.meta().label == "fail" {
+                panic!("the test receiver refuses run {}", offer.meta().run);
+            }
             offer.accept_memory(1024).unwrap();
         }));
         let uploaded = Arc::new(Mutex::new(Vec::new()));

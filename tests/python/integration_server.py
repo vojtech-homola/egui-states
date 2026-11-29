@@ -322,7 +322,14 @@ def configure(states):  # noqa: PLR0915
     finished = []
     uploaded = []
     states.transfers.files.connect(finished.append)
-    states.transfers.inputs.on_offer(lambda offer: offer.accept_memory(1024))
+
+    def receive_input(offer):
+        # The uploads scenario checks how the client sees a receiver that fails.
+        if offer.meta().label == "fail":
+            raise ValueError(f"the test receiver refuses run {offer.meta().run}")
+        offer.accept_memory(1024)
+
+    states.transfers.inputs.on_offer(receive_input)
     states.transfers.inputs.connect(uploaded.append)
     enum_commands = []
     enum_uploads = []
@@ -540,6 +547,12 @@ def _run_scenario(probe, scenario, errors, warnings, client_policy):
             unsendable = [error for error in errors if getattr(error, "state", None) == "root.integration.unsendable"]
             assert len(unsendable) == 2, f"Expected two unsendable answers: {errors!r}"
             errors = [error for error in errors if error not in failed and error not in unsendable]
+        if scenario == "uploads":
+            # The receiver that raises is reported once.
+            refused = [error for error in errors if getattr(error, "state", None) == "root.transfers.inputs"]
+            assert len(refused) == 1, f"Expected one receiver error: {errors!r}"
+            assert "ValueError: the test receiver refuses run 13" in str(refused[0]), refused
+            errors = [error for error in errors if error not in refused]
         assert not errors, f"Unexpected callback errors: {errors!r}"
     expected = {"rejected-client": "wrong version", "busy-client": "another client is connected"}.get(scenario)
     if expected is not None:

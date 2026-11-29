@@ -1,14 +1,17 @@
 //! The server handles of the file transfer endpoints.
 
 use std::marker::PhantomData;
-use std::panic::Location;
+use std::panic::{AssertUnwindSafe, Location, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use parking_lot::Mutex;
 
 use crate::file_transfer::engine::Engine;
-use crate::file_transfer::engine::OfferToken;
+use crate::file_transfer::engine::{NOT_ANSWERED, OfferToken, RawOffer};
 use crate::file_transfer::fs::{FileSink, Target};
 use crate::file_transfer::sink::Sink;
 use crate::file_transfer::source::Source;
@@ -17,7 +20,7 @@ use crate::protocol::file_transfer::OfferBody;
 use crate::protocol::file_transfer::{AcceptMode, RejectKind};
 use crate::server::Result;
 use crate::server::callbacks::{CallbackHandle, CallbackResult};
-use crate::server::state_server::{StateServer, WeakServer, returned};
+use crate::server::state_server::{StateServer, WeakServer, panic_message, returned};
 use crate::server_core::file_transfer as core;
 use crate::server_core::file_transfer::{EVENT_FINISHED, EVENT_OFFER};
 use crate::server_core::signals::SignalsManager;
@@ -78,7 +81,92 @@ pub struct Download<M = ()> {
 /// endpoint carries at most one unfinished transfer at a time.
 pub struct Upload<M = ()> {
     endpoint: EndpointRef,
+    slot: Arc<ReceiverSlot<M>>,
     _meta: PhantomData<fn() -> M>,
+}
+
+type Receiver<M> = Arc<dyn Fn(TransferOffer<M>) -> Result<()> + Send + Sync>;
+
+/// The receiver that answers the offers, if one is set.
+struct Installed<M> {
+    /// Tells this receiver from the one that replaced it.
+    token: u64,
+    location: &'static Location<'static>,
+    receiver: Receiver<M>,
+}
+
+struct ReceiverSlot<M> {
+    current: Mutex<Option<Installed<M>>>,
+    next_token: AtomicU64,
+}
+
+/// Hands each offer to the current receiver.
+struct OfferDispatch<M> {
+    label: String,
+    id: u64,
+    engine: Engine,
+    slot: Arc<ReceiverSlot<M>>,
+    signals: SignalsManager,
+}
+
+impl<M: TransferMeta> OfferDispatch<M> {
+    fn run(&self) {
+        let current = self
+            .slot
+            .current
+            .lock()
+            .as_ref()
+            .map(|installed| (installed.receiver.clone(), installed.location));
+        let Some(RawOffer {
+            mut token,
+            body,
+            meta,
+        }) = self.engine.take_offer(self.id)
+        else {
+            return;
+        };
+        let Some((receiver, location)) = current else {
+            // The receiver went away after the offer arrived.
+            token.reject(RejectKind::NoReceiver, "", None);
+            return;
+        };
+        let meta = match postcard::from_bytes::<M>(&meta) {
+            Ok(meta) => meta,
+            Err(error) => {
+                token.fail(TransferError::Meta(error.to_string()));
+                return;
+            }
+        };
+        // An offer the receiver drops is rejected once it returns, as how
+        // it returned tells.
+        let deferred = token.defer_drop();
+        let offer = TransferOffer::new(token, &body, meta);
+        match catch_unwind(AssertUnwindSafe(|| receiver(offer))) {
+            Ok(Ok(())) => deferred.finish(RejectKind::Rejected, NOT_ANSWERED),
+            Ok(Err(error)) => {
+                deferred.finish(RejectKind::Receiver, error.message());
+                self.report(location, "failed", error.message());
+            }
+            Err(payload) => {
+                let message = panic_message(payload.as_ref()).to_owned();
+                deferred.finish(RejectKind::Receiver, &message);
+                self.report(location, "panicked", &message);
+            }
+        }
+    }
+
+    /// Logs a failure of the receiver, in the form of other callback
+    /// failures.
+    #[cold]
+    fn report(&self, location: &Location, what: &str, message: &str) {
+        let text = format!(
+            "Callback error in {}: callback at {location} {what}: {message}",
+            self.label
+        );
+        if catch_unwind(AssertUnwindSafe(|| self.signals.error(&text))).is_err() {
+            eprintln!("egui_states: {text}");
+        }
+    }
 }
 
 impl<M: TransferMeta> Download<M> {
@@ -206,9 +294,34 @@ impl<M: TransferMeta> Download<M> {
 
 impl<M: TransferMeta> Upload<M> {
     /// Registers an upload endpoint under `name`.
+    #[track_caller]
     pub fn new(server: &StateServer, name: impl Into<String>) -> Result<Self> {
+        let name = name.into();
+        let label = format!("Upload {name}");
+        let endpoint = EndpointRef::new(server, name, meta_type_id::<M>(), false)?;
+        let slot = Arc::new(ReceiverSlot {
+            current: Mutex::new(None),
+            next_token: AtomicU64::new(1),
+        });
+        let dispatch = OfferDispatch {
+            label,
+            id: endpoint.id,
+            engine: endpoint.engine.clone(),
+            slot: slot.clone(),
+            signals: endpoint.signals.clone(),
+        };
+        // The dispatcher lives as long as the server, as the endpoint stays
+        // registered; it owns no `StateServer`. The receiver, which may, is
+        // dropped with the handle `on_offer` returns.
+        server.add_lasting_callback(endpoint.id, Location::caller(), move |payload, _| {
+            if payload.first() == Some(&EVENT_OFFER) {
+                dispatch.run();
+            }
+            Ok(())
+        });
         Ok(Self {
-            endpoint: EndpointRef::new(server, name.into(), meta_type_id::<M>(), false)?,
+            endpoint,
+            slot,
             _meta: PhantomData,
         })
     }
@@ -234,43 +347,62 @@ impl<M: TransferMeta> Upload<M> {
         self.endpoint.connect(Location::caller(), callback)
     }
 
-    /// Calls `receiver` on a callback worker with every offer the client
-    /// sends.
+    /// Sets the receiver that answers the client's offers, replacing an
+    /// earlier one.
     ///
-    /// Answer the offer by accepting or rejecting it; dropping it rejects it.
-    /// It may be moved elsewhere and answered later. While no receiver is
-    /// connected, the client's upload fails with
-    /// [`TransferError::NoReceiver`]. Retain the returned handle; dropping it
-    /// unregisters the receiver.
+    /// The receiver runs on a callback worker with every offer the client
+    /// sends. Answer the offer by accepting or rejecting it:
+    /// `offer.reject(reason)` refuses it on purpose, and the client sees
+    /// [`TransferError::Rejected`] with `reason`. An offer the receiver drops
+    /// unanswered is rejected the same way, once it returns. The offer may
+    /// also be moved elsewhere and answered later.
+    ///
+    /// An `Err` the receiver returns is logged on the server, as is a panic;
+    /// the client sees either as [`TransferError::Receiver`] with its
+    /// message, unless the offer was answered or moved elsewhere first.
+    ///
+    /// Retain the returned handle: dropping it removes the receiver, if it
+    /// is still the current one. While no receiver is set, the client's
+    /// upload fails with [`TransferError::NoReceiver`].
     #[track_caller]
     pub fn on_offer<R: CallbackResult>(
         &self,
         receiver: impl Fn(TransferOffer<M>) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
+        let slot = self.slot.clone();
         let engine = self.endpoint.engine.clone();
         let id = self.endpoint.id;
-        let handle =
-            self.endpoint
-                .server
-                .add_raw_callback(id, Location::caller(), move |payload, _| {
-                    if payload.first() == Some(&EVENT_OFFER)
-                        && let Some(raw) = engine.take_offer(id)
-                    {
-                        match postcard::from_bytes::<M>(&raw.meta) {
-                            Ok(meta) => {
-                                let offer = TransferOffer::new(raw.token, &raw.body, meta);
-                                return returned(receiver(offer));
-                            }
-                            Err(error) => {
-                                raw.token.fail(TransferError::Meta(error.to_string()));
-                            }
-                        }
-                    }
-                    Ok(())
-                });
-        self.endpoint.engine.set_receiver(id, true);
-        let engine = self.endpoint.engine.clone();
-        handle.on_disconnect(move || engine.set_receiver(id, false))
+        let token = slot.next_token.fetch_add(1, Ordering::Relaxed);
+        let installed = Installed {
+            token,
+            location: Location::caller(),
+            receiver: Arc::new(move |offer| receiver(offer).into_result()),
+        };
+        // The engine's flag changes under the lock of the slot, so it always
+        // follows the last change of the receiver. The replaced receiver is
+        // dropped after the lock is released, as its drop may run any code.
+        let replaced = {
+            let mut current = slot.current.lock();
+            let replaced = current.replace(installed);
+            engine.set_receiver(id, true);
+            replaced
+        };
+        drop(replaced);
+        CallbackHandle::detached(id).on_disconnect(move || {
+            let removed = {
+                let mut current = slot.current.lock();
+                if current
+                    .as_ref()
+                    .is_some_and(|installed| installed.token == token)
+                {
+                    engine.set_receiver(id, false);
+                    current.take()
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        })
     }
 
     #[cfg(any(all(test, feature = "client"), feature = "bench"))]
@@ -451,6 +583,7 @@ impl<M> Clone for Upload<M> {
     fn clone(&self) -> Self {
         Self {
             endpoint: self.endpoint.clone(),
+            slot: self.slot.clone(),
             _meta: PhantomData,
         }
     }
