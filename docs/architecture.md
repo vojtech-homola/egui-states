@@ -425,8 +425,9 @@ there, a link included. When a transfer fails, the partial file is removed
 and complete files of the set stay.
 
 **One at a time.** An endpoint carries at most one unfinished transfer: a
-second send fails with `Busy` or, on the server with `wait`, waits; waiting
-senders are served in call order. Endpoints are independent, but only one
+second send on the server fails with `Busy` or, with `wait`, waits, and
+waiting senders are served in call order; on the client it returns `false`
+and changes nothing. Endpoints are independent, but only one
 transfer per direction sends data at a time, so a transfer accepted on a
 second endpoint stays pending until the first finishes. A server endpoint
 without a receiver rejects uploads, and the client sees `NoReceiver`; a
@@ -461,7 +462,9 @@ answered already does nothing.
 
 **Disconnects.** A transfer belongs to one connection. A disconnect fails every
 transfer on both sides as disconnected, and nothing is resumed after a
-reconnect. A client process that exits during a transfer can leave a
+reconnect. An offer the client has not answered yet is no transfer of the
+client: its `Download` goes back to `Idle`, also while a destination is being
+picked. A client process that exits during a transfer can leave a
 temporary `.part` file behind.
 
 **Browsers.** A page cannot write to disk, and the browser's file APIs need

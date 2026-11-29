@@ -416,7 +416,8 @@ impl Engine {
         role: Role,
         meta_type: u32,
     ) -> Option<Arc<EndpointView>> {
-        // A client takes its offers with `take_offer` at any time.
+        // A client endpoint always takes its offers: they wait for the
+        // application to read and answer them.
         let client = self.0.side == Side::Client;
         let has_receiver = client;
         let view = client.then(|| EndpointView::new(self.0.repaint.clone()));

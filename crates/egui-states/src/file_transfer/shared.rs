@@ -264,7 +264,8 @@ fn files_done(sizes: &[u64], done: u64) -> u32 {
     count
 }
 
-/// One upload or download.
+/// One transfer of a server endpoint: a download it sends, or an upload it
+/// receives.
 ///
 /// A handle is cheap to clone, and every clone shows the same transfer.
 /// Dropping it does not cancel the transfer.
@@ -286,16 +287,11 @@ impl TransferHandle {
     }
 
     /// Returns how far the transfer has come.
-    ///
-    /// While the transfer runs, each call asks the egui client to repaint
-    /// again in 100 ms, so a progress bar keeps moving without other repaint
-    /// requests.
     pub fn progress(&self) -> TransferProgress {
         self.shared.progress()
     }
 
-    /// Returns the file name, or the name of the set; empty while a file is
-    /// still being picked.
+    /// Returns the file name, or the name of the set.
     pub fn name(&self) -> &str {
         self.shared.name()
     }
@@ -311,7 +307,7 @@ impl TransferHandle {
         self.shared.cancel(None);
     }
 
-    /// Takes the data of a download accepted into memory, once, after it is
+    /// Takes the data of an upload received into memory, once, after it is
     /// done; `None` for any other transfer.
     pub fn take_data(&self) -> Option<Vec<u8>> {
         self.shared.take_data()

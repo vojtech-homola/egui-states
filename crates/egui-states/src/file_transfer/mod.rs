@@ -172,7 +172,8 @@ pub enum TransferStatus {
 pub struct TransferProgress {
     /// Bytes across all files.
     pub done: u64,
-    /// Bytes in total; always known in this version.
+    /// Bytes in total. `None` when there is no transfer to show: a client
+    /// endpoint in `Idle`, or after a send that failed before it started.
     pub total: Option<u64>,
     /// Files completely transferred.
     pub files_done: u32,
@@ -230,7 +231,8 @@ pub enum TransferError {
     Protocol(String),
     /// A wait on the server ran out.
     Timeout,
-    /// The input of a server send is invalid.
+    /// The input of a send is invalid, on the server or the client: a bad
+    /// name, a set of files without a name, or too many files.
     InvalidInput(String),
 }
 
