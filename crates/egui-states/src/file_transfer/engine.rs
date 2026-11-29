@@ -1951,6 +1951,9 @@ impl OfferToken {
         let engine = self.engine.clone();
         let mut fx = Effects::default();
         let mut refused = None;
+        // The data an earlier memory download left, dropped once the lock is
+        // released.
+        let mut old_data = None;
         {
             let mut state = engine.0.state.lock();
             if !self.is_open(&state) {
@@ -2003,6 +2006,10 @@ impl OfferToken {
                     .get(&self.endpoint)
                     .and_then(|ep| ep.view.as_ref())
                 {
+                    // This accept starts a transfer, so the data of the
+                    // previous one goes; an accept that does not start one
+                    // leaves it.
+                    old_data = view.take_data();
                     view.set_kind_for(&self.shared, view::PENDING);
                 }
                 engine.emit(
@@ -2017,6 +2024,7 @@ impl OfferToken {
             }
         }
         engine.apply(fx);
+        drop(old_data);
         match refused {
             Some(error) => Err(error),
             None => Ok(self.shared.clone()),

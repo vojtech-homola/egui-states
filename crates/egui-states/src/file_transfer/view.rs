@@ -44,7 +44,8 @@ struct ViewSlot {
     /// The error of `Failed`, set before the kind is stored.
     error: Option<TransferError>,
     /// The data of a download accepted into memory, until it is taken,
-    /// cleared or replaced by the next accept; a new offer leaves it.
+    /// cleared, or dropped by the next accept that starts a transfer; a new
+    /// offer, and an accept that starts none, leave it.
     data: Option<Vec<u8>>,
 }
 
@@ -142,11 +143,6 @@ impl EndpointView {
 
     pub(crate) fn take_data(&self) -> Option<Vec<u8>> {
         self.slot.lock().data.take()
-    }
-
-    pub(crate) fn drop_data(&self) {
-        let data = self.slot.lock().data.take();
-        drop(data);
     }
 
     /// Goes to `Idle` if `shared` is shown.

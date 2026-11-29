@@ -291,7 +291,9 @@ An accept or `reject` answers the offer last read and returns `false` when
 there is none to answer. `cancel()` stops a download in any busy state, also
 an offer not answered yet, and returns to `Idle`; so does a rejected or
 withdrawn offer and a closed save dialog. Data accepted into memory with
-`accept_memory` waits for `take_data()`.
+`accept_memory` stays until `take_data()`, `clear()`, or the next accept that
+starts a transfer; a new offer, and an accept that starts none (the offer is
+gone, the endpoint refuses it, or the save dialog is closed), leave it.
 
 An `Upload` is the transfer itself: a send returns at once, `false` while
 one is still pending or running, and the endpoint's `status()` and

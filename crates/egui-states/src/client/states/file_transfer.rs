@@ -51,6 +51,10 @@ use crate::protocol::file_transfer::{AcceptMode, FileEntry, OfferBody, RejectKin
 /// state and [`Self::clear`] forgets a finished one. Reading the status is
 /// one atomic load, and any change of it requests a repaint.
 ///
+/// Data accepted into memory stays on the endpoint until
+/// [`Self::take_data`], [`Self::clear`], or the next accept that starts a
+/// transfer; a new offer, and an accept that starts none, leave it.
+///
 /// `M` is the type of the metadata that comes with each offer, `()` for
 /// none. The endpoint carries at most one unfinished transfer at a time.
 /// Clones show the same endpoint.
@@ -432,9 +436,12 @@ impl<M: TransferMeta> Download<M> {
     /// Takes the data of a download accepted into memory, once; `None`
     /// otherwise.
     ///
-    /// The data stays until this call, [`Self::clear`] or the next accept,
-    /// also when a new offer arrives. The status stays as it is: `Done`
-    /// stays until `clear`.
+    /// The data stays until this call, [`Self::clear`], or the next accept
+    /// that starts a transfer. A new offer leaves it, and so does an accept
+    /// that starts none: the offer is gone, the endpoint refuses it (several
+    /// files into a file, more than the memory limit), or the picker is
+    /// closed or returns for an offer that is gone. The status stays as it
+    /// is: `Done` stays until `clear`.
     pub fn take_data(&self) -> Option<Vec<u8>> {
         self.view.take_data()
     }
@@ -478,7 +485,6 @@ impl<M: TransferMeta> Download<M> {
         let Some((token, _)) = self.answer() else {
             return false;
         };
-        self.view.drop_data();
         token.accept(Sink::memory(limit), AcceptMode::Lane, None);
         true
     }
@@ -497,7 +503,7 @@ impl<M: TransferMeta> Download<M> {
         let Some((token, offer)) = self.answer() else {
             return false;
         };
-        self.accept_files(
+        accept_files(
             token,
             &offer,
             crate::file_transfer::fs::Target::File(path.into()),
@@ -522,7 +528,7 @@ impl<M: TransferMeta> Download<M> {
         let Some((token, offer)) = self.answer() else {
             return false;
         };
-        self.accept_files(
+        accept_files(
             token,
             &offer,
             crate::file_transfer::fs::Target::Dir(dir.into()),
@@ -572,7 +578,6 @@ impl<M: TransferMeta> Download<M> {
         } else {
             AcceptMode::Http
         };
-        self.view.drop_data();
         token.accept(Sink::Browser, mode, None);
         true
     }
@@ -583,9 +588,10 @@ impl<M: TransferMeta> Download<M> {
     /// `pick` runs on a thread of its own, so a blocking dialog does not stop
     /// the UI; the status is `Pending` meanwhile, and the offer can no longer
     /// be read. `None` rejects the offer as cancelled by the user and returns
-    /// to `Idle`. An offer of several files fails at once, and `pick` is not
-    /// run. Returns `false` without effect when there is no offer to answer;
-    /// see [`Download`].
+    /// to `Idle`. A `pick` that panics fails the offer with
+    /// [`TransferError::Io`], and the status shows it. An offer of several
+    /// files fails at once, and `pick` is not run. Returns `false` without
+    /// effect when there is no offer to answer; see [`Download`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn accept_file_with(
         &self,
@@ -608,7 +614,8 @@ impl<M: TransferMeta> Download<M> {
 
     /// Accepts the offer into a folder that `pick` returns, for example from
     /// a folder dialog; see [`Self::accept_dir`] and
-    /// [`Self::accept_file_with`].
+    /// [`Self::accept_file_with`]. As there, `None` rejects the offer and
+    /// returns to `Idle`, and a `pick` that panics fails it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn accept_dir_with(
         &self,
@@ -619,16 +626,6 @@ impl<M: TransferMeta> Download<M> {
         };
         self.pick_then(token, offer, pick, crate::file_transfer::fs::Target::Dir);
         true
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn accept_files(
-        &self,
-        token: OfferToken,
-        offer: &DownloadOffer<M>,
-        target: crate::file_transfer::fs::Target,
-    ) {
-        accept_files(&self.view, token, offer, target);
     }
 
     /// Runs `pick` on a thread of its own, then accepts into what it picked.
@@ -644,20 +641,26 @@ impl<M: TransferMeta> Download<M> {
         // A thread of its own: a dialog may stay open for minutes, and the
         // runtime's threads carry the connection. The token is shared with
         // the thread, so that it is still here to fail when the thread does
-        // not start. A thread that dies drops the token, which rejects the
-        // offer.
+        // not start.
         let token = Arc::new(parking_lot::Mutex::new(Some(token)));
         let taken = token.clone();
-        let view = self.view.clone();
         let spawned = std::thread::Builder::new()
             .name("egui_states_pick".to_string())
             .spawn(move || {
                 let Some(token) = taken.lock().take() else {
                     return;
                 };
-                match pick(&offer) {
-                    Some(path) => accept_files(&view, token, &offer, target(path)),
-                    None => token.reject(RejectKind::Rejected, "cancelled by user", None),
+                // A picker that panics fails the offer, as it fails a send;
+                // the panic itself is reported by the panic hook.
+                let picked =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pick(&offer)));
+                match picked {
+                    Ok(Some(path)) => accept_files(token, &offer, target(path)),
+                    Ok(None) => token.reject(RejectKind::Rejected, "cancelled by user", None),
+                    Err(_) => {
+                        let error = "picking the destination panicked".to_string();
+                        token.fail(TransferError::Io(error));
+                    }
                 }
             });
         if let Err(error) = spawned
@@ -668,11 +671,9 @@ impl<M: TransferMeta> Download<M> {
     }
 }
 
-/// Accepts `offer` into files at `target`, dropping the data an earlier
-/// memory download left.
+/// Accepts `offer` into files at `target`.
 #[cfg(not(target_arch = "wasm32"))]
 fn accept_files<M>(
-    view: &EndpointView,
     token: OfferToken,
     offer: &DownloadOffer<M>,
     target: crate::file_transfer::fs::Target,
@@ -685,7 +686,6 @@ fn accept_files<M>(
         sink: Box::new(FileSink::new(target, &body.files)),
         single,
     };
-    view.drop_data();
     token.accept(sink, AcceptMode::Lane, Some(path));
 }
 

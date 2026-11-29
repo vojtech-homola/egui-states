@@ -447,7 +447,11 @@ when nothing is shown, `Offered` for an offer not answered yet, then
 `Pending`, `Running`, `Done` or `Failed`. A cancel, a rejection, a withdrawn
 offer and a closed picker go back to `Idle` at once, and a late status of the
 transfer they left is ignored. The data of a memory download stays on the
-endpoint, so a new offer does not take it away.
+endpoint until it is taken, cleared, or dropped by the next accept that
+starts a transfer. The engine drops it in the same critical section that
+starts that transfer, so a new offer, and an accept that starts none (the
+offer is gone, the sink refuses it, a picker is closed or answers an offer
+that is gone), leave it.
 
 A `Download` answers an offer by its key: every transfer of an engine has a
 key that is never used again, and `read_offer` remembers the key of the offer
