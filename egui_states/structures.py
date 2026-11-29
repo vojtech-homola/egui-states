@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import operator
 import os
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Buffer, Callable, Iterator, Sequence
-from typing import Any, Final, SupportsIndex
+from typing import Any, Final, SupportsIndex, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -379,6 +380,213 @@ class SignalEmpty(_SignalBase):
     def disconnect_all(self) -> None:
         """Disconnect all callbacks from the signal."""
         self._signals_manager.clear_callbacks(self._value_id)
+
+
+class RequestRejected(Exception):  # noqa: N818
+    """Raised by a request handler to refuse a request on purpose.
+
+    The client receives the reason as ``RequestError::Rejected``, cut to
+    4096 bytes. Unlike any other exception a handler raises, a rejection is
+    not passed to the server's error handler.
+
+    Args:
+        reason (str): Why the request is refused, shown to the client.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+
+    @property
+    def reason(self) -> str:
+        """The reason shown to the client."""
+        return str(self.args[0]) if self.args else ""
+
+
+# The failure kinds `StateServerCore.request_fail` takes.
+_REQUEST_NO_HANDLER: Final = 0
+_REQUEST_REJECTED: Final = 1
+_REQUEST_HANDLER: Final = 2
+
+
+class _RequestBase[R](_CallbackBase):
+    """What :class:`Request` and :class:`RequestEmpty` share."""
+
+    def __init__(self, request_id: int | None, answer_id: int | None) -> None:
+        """Initialize the request.
+
+        Args:
+            request_id (int | None): Index of the request's protocol type in
+                the generated type list, or ``None`` for ``()``.
+            answer_id (int | None): Index of the answer's protocol type in
+                the generated type list, or ``None`` for ``()``, whose handler
+                return value is ignored.
+        """
+        self._request_id = request_id
+        self._answer_id = answer_id
+        self._handler: Callable[..., R] | None = None
+        # Keeps the handler and the native "has handler" flag in step.
+        self._handler_lock = threading.Lock()
+
+    def _initialize(self, name: str, types: list[PyObjectType]) -> None:
+        request = emp if self._request_id is None else types[self._request_id]
+        answer = emp if self._answer_id is None else types[self._answer_id]
+        self._value_id = self._server.add_request(name, request, answer)
+        self._signals_manager._add_request(self._value_id, self._serve)
+        del self._request_id
+        del self._answer_id
+
+    def _set_handler(self, handler: Callable[..., R] | None) -> None:
+        with self._handler_lock:
+            self._handler = handler
+            self._server.request_set_handler(self._value_id, handler is not None)
+
+    def _serve(self, args: tuple[Any, ...]) -> None:
+        """Run the handler for the request a worker delivers and send its result.
+
+        Whatever happens after the handler ran, the request is answered: a
+        failure that cannot be sent is reported and replaced by a handler
+        error with a fixed message.
+
+        Args:
+            args (tuple[Any, ...]): The decoded request as the handler's
+                arguments: empty for ``()``.
+        """
+        server = self._server
+        value_id = self._value_id
+        if not server.request_begin(value_id):
+            return
+        handler = self._handler
+        if handler is None:
+            server.request_fail(value_id, _REQUEST_NO_HANDLER, "")
+            return
+        try:
+            answer = handler(*args)
+        except RequestRejected as rejection:
+            self._fail(handler, args, rejection)
+            return
+        except BaseException as error:
+            self._fail(handler, args, error)
+            self._report_error(handler, args, error)
+            return
+        try:
+            server.request_answer(value_id, answer)
+        except BaseException as error:
+            # The answer could not be sent, and the request is failed already.
+            self._report_error(handler, args, error)
+
+    def _fail(self, handler: Callable[..., R], args: tuple[Any, ...], error: BaseException) -> None:
+        """Fail the request being served for what the handler raised; never raises.
+
+        Args:
+            handler (Callable[..., R]): The handler that ran, for a report.
+            args (tuple[Any, ...]): Its arguments, for a report.
+            error (BaseException): What the handler raised: a rejection, or a
+                handler error.
+        """
+        try:
+            if isinstance(error, RequestRejected):
+                kind, message = _REQUEST_REJECTED, error.reason
+            else:
+                kind, message = _REQUEST_HANDLER, self._signals_manager._describe_exception(error)
+            self._server.request_fail(self._value_id, kind, message)
+            return
+        except BaseException as fail_error:
+            self._report_error(handler, args, fail_error)
+        try:
+            self._server.request_fail(self._value_id, _REQUEST_HANDLER, "the failure could not be sent")
+        except BaseException as fail_error:
+            self._report_error(handler, args, fail_error)
+
+    def _report_error(self, handler: Callable[..., R], args: tuple[Any, ...], error: BaseException) -> None:
+        """Pass an error of serving a request to the error handler; never raises.
+
+        Args:
+            handler (Callable[..., R]): The handler that ran.
+            args (tuple[Any, ...]): Its arguments.
+            error (BaseException): What was raised.
+        """
+        manager = self._signals_manager
+        manager._report(manager._callback_error(self._value_id, handler, args, error))
+
+
+class Request[Q, R](_RequestBase[R]):
+    """Client-to-server request answered by one handler.
+
+    The handler set with :meth:`on_request` runs on a callback worker, and
+    what it returns is sent to the client as the answer. Raise
+    :class:`RequestRejected` to refuse a request; any other exception reaches
+    the client as a handler error and goes to the server's error handler.
+    Without a handler, requests are answered with "no handler" at once.
+
+    Requests to one state are handled one at a time, and a handler holds its
+    worker for as long as it runs. A request the client cancelled before its
+    handler started is skipped; a running handler finishes and its answer is
+    dropped, as is the answer to a request of a connection that has ended.
+    State changes the handler makes before it returns reach the client before
+    the answer, except for low-priority states, the later parts of an image
+    update split with ``max_lines`` that does not wait, file transfer data,
+    changes made while a new connection is still being synchronized, and
+    work handed to another thread.
+    """
+
+    @overload
+    def on_request(self, handler: Callable[[Q], R]) -> Callable[[Q], R]: ...
+    @overload
+    def on_request(self, handler: None) -> None: ...
+    def on_request(self, handler: Callable[[Q], R] | None) -> Callable[[Q], R] | None:
+        """Set the function that answers the client's requests.
+
+        A new handler replaces the previous one; a request that is already
+        running finishes on the handler that started it. ``None`` removes the
+        handler, and requests are then answered with "no handler".
+
+        Args:
+            handler (Callable[[Q], R] | None): The handler, which returns the
+                answer, or ``None``.
+
+        Returns:
+            Callable[[Q], R] | None: ``handler``, so the method also works as
+                a decorator.
+        """
+        self._set_handler(handler)
+        return handler
+
+
+class RequestEmpty[R](_RequestBase[R]):
+    """Client-to-server request without a value, answered by one handler.
+
+    It behaves like :class:`Request`; its handler takes no argument.
+    """
+
+    def __init__(self, answer_id: int | None) -> None:
+        """Initialize the request.
+
+        Args:
+            answer_id (int | None): Index of the answer's protocol type in
+                the generated type list, or ``None`` for ``()``.
+        """
+        super().__init__(None, answer_id)
+
+    @overload
+    def on_request(self, handler: Callable[[], R]) -> Callable[[], R]: ...
+    @overload
+    def on_request(self, handler: None) -> None: ...
+    def on_request(self, handler: Callable[[], R] | None) -> Callable[[], R] | None:
+        """Set the function that answers the client's requests.
+
+        A new handler replaces the previous one; ``None`` removes it. See
+        :meth:`Request.on_request`.
+
+        Args:
+            handler (Callable[[], R] | None): The handler, which returns the
+                answer, or ``None``.
+
+        Returns:
+            Callable[[], R] | None: ``handler``, so the method also works as
+                a decorator.
+        """
+        self._set_handler(handler)
+        return handler
 
 
 class _Unset:

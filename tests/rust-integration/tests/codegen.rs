@@ -106,6 +106,7 @@ compile_fail! {
     state_low_priority_value: "state-low-priority-value" => "`low_priority` applies to Image, ImageMulti",
     state_option: "state-option" => "unknown `state` option",
     state_queue_image: "state-queue-image" => "`queue` applies to Value, ValueAtomic, Signal",
+    state_queue_request: "state-queue-request" => "`queue` applies to Value, ValueAtomic, Signal, ValueTake; not to `Request`",
     state_queue_zero: "state-queue-zero" => "`queue = N` takes a capacity of at least 1",
     state_queue_capacity_value: "state-queue-capacity-value" => "`queue = N` applies to ValueTake, whose queue is on the client; `Value` takes `queue`",
     state_duplicate_queue: "state-duplicate-queue" => "duplicate `state` option",

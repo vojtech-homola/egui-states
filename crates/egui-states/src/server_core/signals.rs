@@ -311,10 +311,14 @@ impl SignalsManager {
     /// Like [`Self::set`], but the change carries `attachment`: the callbacks
     /// that run for it read it with [`Self::attachment`]. It is dropped when
     /// they have run, or with the change if it is never delivered.
-    pub(crate) fn set_attached(&self, id: u64, value: Bytes, attachment: Attachment) {
+    ///
+    /// Returns whether the change was stored, which it is not when no
+    /// consumer is registered for `id`.
+    pub(crate) fn set_attached(&self, id: u64, value: Bytes, attachment: Attachment) -> bool {
         self.values
             .lock()
-            .set(id, value, None, Some(attachment), &self.event);
+            .set(id, value, None, Some(attachment), &self.event)
+            .is_none()
     }
 
     /// The attachment of the change the callbacks of `id` are running for.

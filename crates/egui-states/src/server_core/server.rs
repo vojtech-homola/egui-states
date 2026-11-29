@@ -33,6 +33,7 @@ use crate::server_core::states::data_take::{DataMultiTake, DataTake};
 use crate::server_core::states::image::multi::ImageMulti;
 use crate::server_core::states::image::single::Image;
 use crate::server_core::states::map::ValueMap;
+use crate::server_core::states::request::RequestCore;
 use crate::server_core::states::value::{SignalCore, ValueCore, ValueStaticCore, ValueTakeCore};
 use crate::server_core::states::vec::ValueList;
 #[cfg(feature = "tls")]
@@ -64,6 +65,7 @@ pub(crate) enum StateRef {
     ValueTake(Arc<ValueTakeCore>),
     Static(Arc<ValueStaticCore>),
     Signal(Arc<SignalCore>),
+    Request(Arc<RequestCore>),
     Vec(Arc<ValueList>),
     Map(Arc<ValueMap>),
     Image(Arc<Image>),
@@ -96,7 +98,9 @@ impl StateRef {
             Self::DataMulti(_) => 8,
             Self::DataTake(_) => 9,
             Self::DataMultiTake(_) => 10,
-            Self::Signal(_) | Self::Download(_) | Self::Upload(_) => return None,
+            Self::Signal(_) | Self::Request(_) | Self::Download(_) | Self::Upload(_) => {
+                return None;
+            }
         })
     }
 
@@ -113,7 +117,9 @@ impl StateRef {
             Self::DataMulti(state) => state.clone(),
             Self::DataTake(state) => state.clone(),
             Self::DataMultiTake(state) => state.clone(),
-            Self::Signal(_) | Self::Download(_) | Self::Upload(_) => return None,
+            Self::Signal(_) | Self::Request(_) | Self::Download(_) | Self::Upload(_) => {
+                return None;
+            }
         })
     }
 
@@ -132,6 +138,7 @@ impl StateRef {
             | Self::Vec(_)
             | Self::Map(_)
             | Self::Signal(_)
+            | Self::Request(_)
             | Self::Download(_)
             | Self::Upload(_) => return None,
         })
@@ -159,6 +166,9 @@ impl StatesList {
                 }
                 StateRef::Signal(signal) => {
                     server_list.signals.insert(*id, signal.clone());
+                }
+                StateRef::Request(request) => {
+                    server_list.requests.insert(*id, request.clone());
                 }
                 _ => {}
             }
@@ -201,6 +211,7 @@ fn data_type(type_id: u8) -> Result<DataType, String> {
 pub(crate) struct ServerStatesList {
     pub(crate) values: NoHashMap<u64, Arc<ValueCore>>,
     pub(crate) signals: NoHashMap<u64, Arc<SignalCore>>,
+    pub(crate) requests: NoHashMap<u64, Arc<RequestCore>>,
     pub(crate) ack: NoHashMap<u64, Arc<dyn Acknowledge>>,
     pub(crate) sync: Vec<Arc<dyn SyncTrait>>,
 }
@@ -823,6 +834,32 @@ impl Server {
         Ok(id)
     }
 
+    /// Registers a request with the request type `req_type` and the answer
+    /// type `resp_type`. Its changes are always registered with the signals,
+    /// so a request waiting for a worker is never dropped unanswered; the
+    /// front-end tells the core whether a handler is set.
+    pub(crate) fn add_request(
+        &mut self,
+        name: &str,
+        req_type: u32,
+        resp_type: u32,
+    ) -> Result<u64, String> {
+        let (sender, connected, signals) = self.channels();
+        let id = self.register(name, "Request", |id| {
+            Ok(StateRef::Request(RequestCore::new(
+                name.to_string(),
+                id,
+                req_type,
+                resp_type,
+                sender,
+                connected,
+                signals,
+            )))
+        })?;
+        self.signals.set_register(id, true, false);
+        Ok(id)
+    }
+
     pub(crate) fn add_vec(&mut self, name: &str, type_id: u32) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
         self.register(name, "Vec", |id| {
@@ -1027,6 +1064,7 @@ impl Server {
         get_value_take: ValueTake(ValueTakeCore),
         get_static: Static(ValueStaticCore),
         get_signal: Signal(SignalCore),
+        get_request: Request(RequestCore),
         get_vec: Vec(ValueList),
         get_map: Map(ValueMap),
         get_image: Image(Image),

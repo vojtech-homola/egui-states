@@ -1,6 +1,8 @@
 # ruff: noqa: PLC0415
 """Python server implementation for the shared native-client scenarios."""
 
+import threading
+
 import numpy as np
 from egui_states_test_bindings import StatesServer  # ty: ignore[import-not-found]
 from tests.preparation import run
@@ -353,6 +355,7 @@ def configure(states):  # noqa: PLR0915
     st.cached.set(np.array([8, 9], dtype=np.uint8), cache=True)
     st.cached_multi[91].set(np.array([500, 600], dtype=np.uint16), cache=True)
     st.value.connect(st.callback_value.set)
+    gate = configure_requests(st)
 
     def command(number):  # noqa: PLR0915
         if number == 1:
@@ -445,12 +448,56 @@ def configure(states):  # noqa: PLR0915
         elif number == 44:
             check_uploads(uploaded)
             st.phase.set(44)
+        elif number in {50, 51}:
+            if number == 50:
+                gate.clear()
+            else:
+                gate.set()
+            st.phase.set(number)
         elif number in {98, 99}:
             st.phase.set(number)
         else:
             raise AssertionError(f"unknown command: {number}")
 
     st.command.connect(command)
+
+
+def configure_requests(st):
+    """Set the request handlers; the returned gate holds the slow request.
+
+    Args:
+        st (Any): The integration states.
+
+    Returns:
+        threading.Event: The gate the slow handler waits for; commands 50
+            and 51 close and open it.
+    """
+    from egui_states import RequestRejected
+
+    gate = threading.Event()
+    gate.set()
+
+    def reject(reason):
+        raise RequestRejected(reason)
+
+    def fail(number):
+        # A lone surrogate, as in a file name decoded with `surrogateescape`,
+        # still reaches the client, with a replacement character.
+        raise ValueError(f"bad {number} \udcff")
+
+    def slow(number):
+        st.request_started.set(number)
+        gate.wait(10)
+        return number
+
+    st.echo.on_request(lambda text: f"echo {text}")
+    st.ping.on_request(lambda: None)
+    st.reject.on_request(reject)
+    st.fail.on_request(fail)
+    st.slow.on_request(slow)
+    st.ordered.on_request(st.request_value.set)
+    st.unsendable.on_request(lambda number: number if number == 0 else "x" * (2 << 20))
+    return gate
 
 
 def run_scenario(probe, scenario):
@@ -484,6 +531,15 @@ def _run_scenario(probe, scenario, errors, warnings, client_policy):
 
     finally:
         server.stop()
+        if scenario == "requests":
+            # The failing handler reports its error once; a rejection does not.
+            failed = [error for error in errors if getattr(error, "state", None) == "root.integration.fail"]
+            assert len(failed) == 1, f"Expected one request error: {errors!r}"
+            assert "ValueError: bad 3" in str(failed[0]), failed
+            # Each answer that could not be sent is reported as well.
+            unsendable = [error for error in errors if getattr(error, "state", None) == "root.integration.unsendable"]
+            assert len(unsendable) == 2, f"Expected two unsendable answers: {errors!r}"
+            errors = [error for error in errors if error not in failed and error not in unsendable]
         assert not errors, f"Unexpected callback errors: {errors!r}"
     expected = {"rejected-client": "wrong version", "busy-client": "another client is connected"}.get(scenario)
     if expected is not None:

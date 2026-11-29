@@ -39,6 +39,8 @@
 //!   needs a target with 64-bit atomics, as every desktop target and wasm32
 //!   has.
 //! - [`Signal`] is a client-to-server event without retained client state.
+//! - [`Request`] sends a request to one server handler and receives its
+//!   answer.
 //! - [`ValueTake`], [`DataTake`], and [`DataMultiTake`] are one-shot
 //!   server-to-client transfers.
 //! - [`VecState`] and [`MapState`] are server-controlled collections.
@@ -134,6 +136,7 @@ pub use client::{
         image::{Image, ImageMulti},
         initial_value::{InitValue, InitialValue},
         map::MapState,
+        request::{Request, RequestError, RequestStatus},
         values::{
             Changed, Diff, DiffAtomic, Signal, Static, StaticAtomic, VALUE_TAKE_QUEUE, Value,
             ValueAtomic, ValueTake,
@@ -175,7 +178,7 @@ pub use typed::{ObjectType, RustDerive, Typed, TypedGuard, VariantFields};
 
 // Wire protocol version advertised during the WebSocket handshake. A mismatch
 // rejects the connection; bump this only for an incompatible message change.
-pub(crate) const PROTOCOL_VERSION: u16 = 7;
+pub(crate) const PROTOCOL_VERSION: u16 = 8;
 
 /// The `log` target of everything the library logs, on the server and the
 /// client, so an application filters all of it by one name.

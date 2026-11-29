@@ -92,6 +92,10 @@ def test_generated_python_is_usable(codegen_probe, tmp_path):
     assert initials.counter.get() == 7
     assert initials.flag.get() is True
     assert initials.plain.get() == 0
+    # Requests take their handler through the generated classes.
+    assert initials.lookup.on_request(lambda choice: None) is not None
+    assert initials.ping.on_request(lambda: None) is not None
+    assert initials.ping.on_request(None) is None
     assert not server.is_running()
     server.stop()
 

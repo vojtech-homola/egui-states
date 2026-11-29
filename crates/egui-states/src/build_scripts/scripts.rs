@@ -193,10 +193,10 @@ impl CustomTypes {
             // A value without content has no Python spelling as a field or
             // an element, and no stored value.
             ObjectType::Empty if nested => panic!(
-                "State {state}: the unit type `()` is not supported inside another type; only a Signal or a ValueTake takes it, as its whole type"
+                "State {state}: the unit type `()` is not supported inside another type; only a Signal, a ValueTake or a Request takes it, as its whole type"
             ),
             ObjectType::Empty => panic!(
-                "State {state}: the unit type `()` is supported only as the type of a Signal or a ValueTake"
+                "State {state}: the unit type `()` is supported only as the type of a Signal, a ValueTake or a Request"
             ),
             ObjectType::Enum(name, variants) => {
                 check_class_name("Enum", name, &ENUMS_MODULE_NAMES, target);
@@ -288,6 +288,14 @@ pub(crate) fn get_custom_types(values: &[StateType], target: Target) -> CustomTy
             StateType::ValueMap(_, key_info, value_info) => {
                 types.collect(state, key_info, false, target);
                 types.collect(state, value_info, false, target);
+            }
+            // Either type may be the unit type, as a whole.
+            StateType::Request(_, request, answer) => {
+                for info in [request, answer] {
+                    if *info != ObjectType::Empty {
+                        types.collect(state, info, false, target);
+                    }
+                }
             }
             _ => { /* ignore other types */ }
         }

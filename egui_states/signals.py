@@ -209,6 +209,8 @@ class SignalsManager:
                 to log them as errors to the ``egui_states`` logger.
         """
         self._callbacks: dict[int, list[Callable[..., Any]]] = {}
+        # The request states, each with what serves its requests.
+        self._requests: dict[int, Callable[[tuple[Any, ...]], None]] = {}
         self._callbacks_previous: dict[int, list[Callable[..., Any]]] = {}
         self._server: StateServerCore = server
 
@@ -348,12 +350,41 @@ class SignalsManager:
             previous (Any): Replaced value, when ``has_previous`` is true.
         """
         args = () if arg == () else (arg,)
+        serve = self._requests.get(value_id)
+        if serve is not None:
+            serve(args)
+            return
         for callback in self._callbacks.get(value_id) or ():
             self._invoke(value_id, callback, *args)
 
         if has_previous:
             for callback in self._callbacks_previous.get(value_id) or ():
                 self._invoke(value_id, callback, arg, previous)
+
+    def _add_request(self, value_id: int, serve: Callable[[tuple[Any, ...]], None]) -> None:
+        """Hand the events of a request state to its request.
+
+        The native server keeps the state registered for its whole life, so a
+        request is never dropped unanswered.
+
+        Args:
+            value_id (int): Native protocol id of the request.
+            serve (Callable[[tuple[Any, ...]], None]): Runs the handler for one
+                request, given the decoded request as the handler's arguments.
+        """
+        self._requests[value_id] = serve
+
+    @staticmethod
+    def _describe_exception(error: BaseException) -> str:
+        """Return the type and the message of an exception, for the client.
+
+        Args:
+            error (BaseException): The exception.
+
+        Returns:
+            str: ``Type: message``, or only the type without a message.
+        """
+        return _exception(error)
 
     @staticmethod
     def _default_error_handler(error: CallbackError) -> None:

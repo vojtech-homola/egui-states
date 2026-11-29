@@ -20,6 +20,10 @@ pub(crate) enum ChannelMessage {
     AckKey(u64, u32),
     /// Answers a mark of the server's low-priority lane.
     LaneAck,
+    /// A request: state id, type id, request number, value.
+    Request(u64, u32, u32, MessageData),
+    /// Stops waiting for a request: state id, request number.
+    RequestCancel(u64, u32),
     /// An encoded file transfer message.
     Raw(Vec<u8>),
     /// Panics the send task, to test that its panics are contained.
@@ -85,6 +89,14 @@ fn parse_to_send(message: ChannelMessage, data: &mut FastVec<64>) {
             let header = ClientHeader::Message(msg_data.len() as u32);
             serialize_to_data(&header, data).unwrap();
             data.extend_from_data(&msg_data);
+        }
+        ChannelMessage::Request(id, type_id, number, msg_data) => {
+            let header = ClientHeader::Request(id, type_id, number, msg_data.len() as u32);
+            serialize_to_data(&header, data).unwrap();
+            data.extend_from_data(&msg_data);
+        }
+        ChannelMessage::RequestCancel(id, number) => {
+            serialize_to_data(&ClientHeader::RequestCancel(id, number), data).unwrap();
         }
         ChannelMessage::Raw(message) => data.extend_from_data(&FastVec::<0>::Heap(message)),
         #[cfg(test)]
@@ -309,6 +321,14 @@ pub(crate) async fn handle_message(
                 client.send_ack(id);
                 return Err(format!("Value with id {} not found", id));
             }
+        },
+        ServerHeader::RequestDone(id, type_id, number, _) => match vals.request(id) {
+            Some(request) => request.answer(type_id, number, &payload)?,
+            None => return Err(format!("Request with id {} not found", id)),
+        },
+        ServerHeader::RequestFailed(id, number, failure, _) => match vals.request(id) {
+            Some(request) => request.fail(number, failure, &payload)?,
+            None => return Err(format!("Request with id {} not found", id)),
         },
         ServerHeader::Static(id, type_id, ..) => match vals.static_value(id) {
             Some(value) => value.update_value(type_id, &payload)?,
@@ -988,11 +1008,13 @@ mod serializer_tests {
                 ClientHeader::Value(_, _, _, size)
                 | ClientHeader::Signal(_, _, size)
                 | ClientHeader::Message(size)
-                | ClientHeader::Transfer(_, _, size) => size as usize,
+                | ClientHeader::Transfer(_, _, size)
+                | ClientHeader::Request(_, _, _, size) => size as usize,
                 ClientHeader::Ack(_)
                 | ClientHeader::AckKey(..)
                 | ClientHeader::Handshake(..)
-                | ClientHeader::LaneAck => 0,
+                | ClientHeader::LaneAck
+                | ClientHeader::RequestCancel(..) => 0,
             };
             rest = &after[payload..];
             headers.push(header);

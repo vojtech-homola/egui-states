@@ -20,6 +20,10 @@ pub(crate) enum ClientMessage {
     Transfer(u64, TransferFrame, Bytes),
     /// Answers the oldest unanswered mark of the low-priority lane.
     LaneAck,
+    /// A request: state id, type id, request number, value.
+    Request(u64, u32, u32, Bytes),
+    /// Stops waiting for a request: state id, request number.
+    RequestCancel(u64, u32),
 }
 
 /// What a client did while it waited to be served.
@@ -122,6 +126,10 @@ impl<S: FrameSource> SocketReader<S> {
             ClientHeader::Transfer(endpoint, frame, _) => {
                 ClientMessage::Transfer(endpoint, frame, payload)
             }
+            ClientHeader::Request(id, type_id, number, _) => {
+                ClientMessage::Request(id, type_id, number, payload)
+            }
+            ClientHeader::RequestCancel(id, number) => ClientMessage::RequestCancel(id, number),
         })
     }
 }

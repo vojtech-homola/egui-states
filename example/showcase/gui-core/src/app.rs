@@ -10,6 +10,7 @@ mod commands;
 mod data;
 mod helpers;
 mod image;
+mod requests;
 mod sections;
 mod transfers;
 
@@ -32,6 +33,7 @@ struct ViewState {
     /// The summary of `root.data.samples`, computed only when it changed.
     samples_summary: String,
     command_inputs: commands::CommandInputs,
+    request_inputs: requests::RequestInputs,
 }
 
 impl ViewState {
@@ -51,6 +53,7 @@ impl ViewState {
             last_offer_note: String::new(),
             samples_summary: "not set".to_string(),
             command_inputs: commands::CommandInputs::default(),
+            request_inputs: requests::RequestInputs::default(),
         }
     }
 }
@@ -214,4 +217,6 @@ fn show_content(ui: &mut egui::Ui, state: &mut ViewState) {
     transfers::show_transfers(ui, state);
     ui.separator();
     commands::show_commands(ui, state);
+    ui.separator();
+    requests::show_requests(ui, state);
 }

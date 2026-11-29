@@ -1,5 +1,7 @@
 //! A test protocol independent of the examples, with observable callback results.
-use egui_states::{DataMultiTake, DataTake, MapState, Signal, Static, Value, ValueTake, VecState};
+use egui_states::{
+    DataMultiTake, DataTake, MapState, Request, Signal, Static, Value, ValueTake, VecState,
+};
 
 #[derive(egui_states::State)]
 pub struct IntegrationState {
@@ -19,4 +21,24 @@ pub struct IntegrationState {
     pub multi: DataMultiTake<u16>,
     pub cached: DataTake<u8>,
     pub cached_multi: DataMultiTake<u16>,
+    /// Answers `echo {text}`.
+    pub echo: Request<String, String>,
+    /// Answers `()`.
+    pub ping: Request<()>,
+    /// Rejects every request, with the request as the reason.
+    pub reject: Request<String, u32>,
+    /// Fails every request: Python raises, Rust panics.
+    pub fail: Request<u32>,
+    /// Has no handler.
+    pub missing: Request<u8, u8>,
+    /// Sets `request_started`, waits while commands 50 and 51 close and open
+    /// its gate, then answers the request.
+    pub slow: Request<u32, u32>,
+    pub request_started: Static<u32>,
+    /// Sets `request_value` before it answers.
+    pub ordered: Request<i32>,
+    /// Answers with what cannot be sent: a string over the value size
+    /// limit, or in Python for 0 a number.
+    pub unsendable: Request<u32, String>,
+    pub request_value: Static<i32>,
 }

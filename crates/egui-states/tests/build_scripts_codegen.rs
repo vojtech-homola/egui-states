@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use egui_states::build_scripts::{generate_python, generate_rust};
 use egui_states::{
     ClientBuilder, Data, DataMulti, DataMultiTake, DataTake, Download, Image, ImageMulti, MapState,
-    Signal, State, StatesCreator, Static, StaticAtomic, Upload, Value, ValueAtomic, ValueTake,
-    VecState,
+    Request, Signal, State, StatesCreator, Static, StaticAtomic, Upload, Value, ValueAtomic,
+    ValueTake, VecState,
 };
 
 #[egui_states::typed(rust_derive(Debug, PartialEq, Eq, Hash))]
@@ -327,6 +327,9 @@ impl State for AllKinds {
         let _: ValueTake<String> = c.value_take("take");
         let _: Signal<u8> = c.signal("signal");
         let _: Signal<()> = c.queue(|c| c.signal("empty"));
+        let _: Request<String, GeneratedOuter> = c.request("request");
+        let _: Request<(), Vec<u8>> = c.request("request_empty");
+        let _: Request<GeneratedEnum> = c.request("request_unit");
         let _: Image = c.image("image");
         let _: ImageMulti = c.image_multi("images");
         let _: MapState<u16, GeneratedOuter> = c.map("map");
@@ -787,7 +790,7 @@ fn layout_hash_of_a_fixed_schema_is_stable() {
 /// registration cannot change the hash of any of them.
 #[test]
 fn layout_hash_of_a_schema_with_every_kind_is_stable() {
-    const GOLDEN: u64 = 11746098588710645841;
+    const GOLDEN: u64 = 9222265502055788407;
     assert_eq!(
         ClientBuilder::<AllKinds>::new(egui::Context::default(), 0).get_version_hash(),
         GOLDEN
@@ -1169,6 +1172,8 @@ one_state! {
     Data<u8, [(); 2]> => |c| c.data("state"),
     Image<HashMap<u8, ()>> => |c| c.image("state"),
     Download<Option<()>> => |c| c.download("state"),
+    Request<Option<()>, u8> => |c| c.request("state"),
+    Request<u8, Vec<()>> => |c| c.request("state"),
     Value<()> => |c| c.value("state", ()),
     Static<()> => |c| c.add_static("state", ()),
     VecState<()> => |c| c.vec("state"),
@@ -1190,11 +1195,13 @@ fn a_unit_inside_another_type_is_rejected() {
         rejections::<OneState<Data<u8, [(); 2]>>>("unit_in_array"),
         rejections::<OneState<Image<HashMap<u8, ()>>>>("unit_in_map"),
         rejections::<OneState<Download<Option<()>>>>("unit_in_meta"),
+        rejections::<OneState<Request<Option<()>, u8>>>("unit_in_request"),
+        rejections::<OneState<Request<u8, Vec<()>>>>("unit_in_answer"),
     ];
     for message in nested.as_flattened() {
         assert_eq!(
             message,
-            "State state: the unit type `()` is not supported inside another type; only a Signal or a ValueTake takes it, as its whole type"
+            "State state: the unit type `()` is not supported inside another type; only a Signal, a ValueTake or a Request takes it, as its whole type"
         );
     }
 }
@@ -1213,7 +1220,7 @@ fn a_unit_as_a_stored_value_or_an_item_is_rejected() {
     for message in whole.as_flattened() {
         assert_eq!(
             message,
-            "State state: the unit type `()` is supported only as the type of a Signal or a ValueTake"
+            "State state: the unit type `()` is supported only as the type of a Signal, a ValueTake or a Request"
         );
     }
 }
@@ -1227,6 +1234,9 @@ fn a_unit_is_the_whole_type_of_a_signal_or_a_take_value() {
     struct Units {
         signal: Signal<()>,
         take: ValueTake<()>,
+        save: Request<String>,
+        poll: Request<(), u32>,
+        ping: Request<()>,
         data: Data<u8, ()>,
         image: Image<()>,
         upload: Upload<()>,
@@ -1236,13 +1246,23 @@ fn a_unit_is_the_whole_type_of_a_signal_or_a_take_value() {
     generate_rust::<Units>(&dir).unwrap();
     generate_python::<Units>(dir.join("python")).unwrap();
     let rust = std::fs::read_to_string(dir.join("mod.rs")).unwrap();
-    for expected in ["pub signal: s::Signal<()>,", "pub take: s::ValueTake<()>,"] {
+    for expected in [
+        "pub signal: s::Signal<()>,",
+        "pub take: s::ValueTake<()>,",
+        "pub save: s::Request<::std::string::String, ()>,",
+        "save: s::Request::<::std::string::String, ()>::new(server, format!(\"{parent}.save\"))?,",
+        "pub poll: s::Request<(), u32>,",
+        "pub ping: s::Request<(), ()>,",
+    ] {
         assert!(rust.contains(expected), "missing {expected} in\n{rust}");
     }
     let python = std::fs::read_to_string(dir.join("python/__init__.py")).unwrap();
     for expected in [
         "self.signal: s.SignalEmpty = s.SignalEmpty()\n",
         "self.take: s.ValueTakeEmpty = s.ValueTakeEmpty()\n",
+        "self.save: s.Request[str, None] = s.Request[str, None](1, None)\n",
+        "self.poll: s.RequestEmpty[int] = s.RequestEmpty[int](2)\n",
+        "self.ping: s.RequestEmpty[None] = s.RequestEmpty[None](None)\n",
         "self.data: s.Data[np.uint8] = s.Data(np.uint8)\n",
         "self.image: s.Image = s.Image()\n",
         "self.upload: s.Upload = s.Upload()\n",

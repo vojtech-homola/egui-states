@@ -99,6 +99,8 @@ server disconnecting it would otherwise be undone at once.
 - `Signal` carries an event from the client to server callbacks without
   retaining a value. A Rust server may also emit it directly to its local
   callbacks.
+- `Request` carries a request from the client to one server handler and its
+  answer back; see [Requests](#requests).
 - `ValueTake` and `DataTake` carry a server-to-client value that the client
   consumes once. `DataMultiTake` maintains the same lifecycle independently
   for each numeric key.
@@ -131,7 +133,8 @@ example a progress indicator or a live measurement, leaves the user little or
 no chance to change it, especially over a slower network. Store values that the
 server streams in a `Static`, and send user requests to change them as a
 `Signal`, which the server never discards; the server callback then decides
-whether to apply the request.
+whether to apply the request. When the UI needs to know the outcome, a
+[`Request`](#requests) answers it.
 
 ## Callback delivery modes
 
@@ -159,6 +162,71 @@ dropped.
 `connect_previous` receives the value last delivered to that callback. In
 single mode this is not necessarily the immediately preceding network update:
 if `a -> b -> c` coalesces to `c`, the callback receives `(c, a)`.
+
+## Requests
+
+A `Request<Req, Resp>` is a client-to-server request with one answer. The
+client keeps one request pending at a time; its status kind is an atomic, so
+`status()`, `is_busy()` and `is_free()` take no lock for `Idle`, `Pending`
+and `Done`.
+
+| Client status | Reached by |
+|---|---|
+| `Idle` | nothing sent yet, `take()`, `cancel()`, `clear()` |
+| `Pending` | an accepted `send()` |
+| `Done` | the answer arrived |
+| `Failed(error)` | the request ended without an answer |
+
+Each accepted `send()` takes the next request number of the field, and the
+answer carries it back. The client takes an answer only while it is
+`Pending` with that number, so a late answer to a cancelled request is
+dropped. `cancel()` returns to `Idle` and tells the server, which skips the
+request if its handler has not started; a handler that is already running
+finishes and its answer is dropped. A new request can be sent at once, so the
+server briefly holds the cancelled request running and the new one waiting.
+
+On the server, a request goes through the callback workers like a signal in
+single mode: requests to one state run one at a time, and a handler holds its
+worker for as long as it runs. The request id stays registered for as long
+as the server lives, whether or not the state's handles do, so a request
+waiting for a worker is answered even when its handler is removed meanwhile.
+Only removing the handler ends it: in Rust, dropping the handle `on_request`
+returned, not dropping the `Request`. A request that arrives without a
+handler is answered with `NoHandler` at once, without a worker.
+
+| Server side | Client sees | Reported on the server |
+|---|---|---|
+| the handler returns | `Done` | no |
+| Python raises `RequestRejected`, Rust returns `Err` | `Failed(Rejected(reason))` | no |
+| Python raises anything else, Rust panics | `Failed(Handler(message))` | yes |
+| the answer does not encode, or is over 1 MiB | `Failed(Handler(message))` | yes |
+| the request does not decode, or the server knows no request with its id | `Failed(Protocol(message))` | yes |
+| no handler | `Failed(NoHandler)` | no |
+
+The server sends a failure message, a reason, an exception text or a panic
+message, with at most 4096 bytes: a longer one is cut on a character boundary
+and ends with `…`, so it stays far below the WebSocket message limit.
+
+When a connection ends, the client fails a pending request with
+`Disconnected` and keeps a finished result. The server drops the waiting
+request with the other pending changes, and a per-state generation drops the
+answer of a running one, so it never reaches a later connection.
+
+The messages travel on the normal lane, and an answer is not acknowledged.
+Each connection has one ordered normal lane, every normal-lane `set` queues
+its message before it returns, and the worker queues the answer after the
+handler returns. What the handler changed before it returned therefore
+reaches the client before the answer, with these exceptions:
+
+| Change made in the handler | Before the answer? |
+|---|---|
+| `Value`, `Static`, `ValueTake`, `VecState`, `MapState` | yes |
+| normal-lane `Data*` and `Image*` sets, fills, headers and unsplit updates | yes |
+| `Image` update split with `max_lines` that does not wait | no, for the parts after the first |
+| any `low_priority` state | no: its lane is sent only while the normal lane is idle |
+| file transfer data | no: it has a channel of its own |
+| a change made while a new connection is still being synchronized | no: the synchronization sends it later |
+| work handed to another thread without waiting for it | no |
 
 ## Transfers and acknowledgements
 

@@ -1,5 +1,7 @@
 //! Identical client assertions for the generated Python and Rust servers.
-use egui_states::{Client, ClientBuilder, CloseReason, ConnectionState};
+use egui_states::{
+    Client, ClientBuilder, CloseReason, ConnectionState, RequestError, RequestStatus,
+};
 use egui_states_test_schema::{State, integration::IntegrationState};
 use std::time::{Duration, Instant};
 
@@ -331,8 +333,129 @@ pub fn run(port: u16, scenario: &str) {
         "data-enums" => data_enums(&state),
         "file-transfers" => file_transfers(&state),
         "uploads" => uploads(&state),
+        "requests" => requests(port, &state, connection),
         _ => panic!("unknown scenario: {scenario}"),
     }
+}
+
+/// Waits until `status` returns a failure, and returns its error.
+fn failed(label: &str, mut status: impl FnMut() -> RequestStatus) -> RequestError {
+    wait(label, || match status() {
+        RequestStatus::Failed(error) => Some(error),
+        _ => None,
+    })
+}
+
+/// Every outcome of a request, a cancel followed by an immediate send, and a
+/// disconnect while a request is pending.
+fn requests(port: u16, state: &State, connection: Connection) {
+    let s = &state.integration;
+
+    // An answer, taken once.
+    assert!(s.echo.send("hi"));
+    once("echo answer", String::from("echo hi"), || s.echo.take());
+    assert_eq!(s.echo.status(), RequestStatus::Idle);
+    assert!(s.ping.send(()));
+    once("unit answer", (), || s.ping.take());
+
+    // A rejection, a handler error and a missing handler.
+    s.reject.send("not allowed");
+    assert_eq!(
+        failed("rejection", || s.reject.status()),
+        RequestError::Rejected("not allowed".into())
+    );
+    s.fail.send(3u32);
+    match failed("handler error", || s.fail.status()) {
+        RequestError::Handler(message) => assert!(message.contains("bad 3"), "{message}"),
+        error => panic!("expected a handler error, got {error:?}"),
+    }
+    s.missing.send(1u8);
+    assert_eq!(
+        failed("missing handler", || s.missing.status()),
+        RequestError::NoHandler
+    );
+    // An error stays until the next send.
+    assert!(s.reject.take().is_none());
+    assert!(matches!(s.reject.status(), RequestStatus::Failed(_)));
+
+    // An answer that cannot be sent: too large, or in Python for 0 not a
+    // string.
+    for number in [1u32, 0] {
+        s.unsendable.send(number);
+        match failed("unsendable answer", || s.unsendable.status()) {
+            RequestError::Handler(message) => assert!(
+                message.starts_with("the answer could not be sent: "),
+                "{message}"
+            ),
+            error => panic!("expected a handler error, got {error:?}"),
+        }
+    }
+
+    // What the handler changed before it returned is there with the answer.
+    for number in [5, -6] {
+        s.ordered.send(number);
+        wait("ordered answer", || s.ordered.take());
+        assert_eq!(s.request_value.get(), number);
+    }
+
+    // A cancel and an immediate send: only the second answer arrives.
+    s.command.emit(50u32);
+    phase(s, 50);
+    s.slow.send(1u32);
+    wait("first slow request started", || {
+        (s.request_started.get() == 1).then_some(())
+    });
+    // The closed gate holds the answer, so the request is still pending.
+    assert!(s.slow.is_busy());
+    assert!(!s.slow.is_free());
+    s.slow.cancel();
+    assert_eq!(s.slow.status(), RequestStatus::Idle);
+    assert!(s.slow.send(2u32));
+    s.command.emit(51u32);
+    phase(s, 51);
+    once("second slow answer", 2, || s.slow.take());
+    barrier(s);
+    assert_eq!(s.slow.status(), RequestStatus::Idle);
+
+    // A disconnect fails a pending request, and its answer reaches no
+    // later connection.
+    s.command.emit(50u32);
+    phase(s, 50);
+    s.slow.send(3u32);
+    wait("third slow request started", || {
+        (s.request_started.get() == 3).then_some(())
+    });
+    drop(connection);
+    assert_eq!(
+        failed("disconnected request", || s.slow.status()),
+        RequestError::Disconnected
+    );
+    let (next, _connection) = connect(port);
+    let n = &next.integration;
+    // The new client waits with the number of the old request, 3, while that
+    // handler still runs, so it would take the old answer for its own if the
+    // server did not drop it. Its cancelled requests are replaced while they
+    // wait.
+    for number in [10u32, 11] {
+        assert!(n.slow.send(number));
+        n.slow.cancel();
+    }
+    assert!(n.slow.send(4u32));
+    n.command.emit(51u32);
+    phase(n, 51);
+    once("slow answer on the new connection", 4, || n.slow.take());
+    barrier(n);
+    assert_eq!(n.slow.status(), RequestStatus::Idle);
+    assert_eq!(
+        s.slow.status(),
+        RequestStatus::Failed(RequestError::Disconnected)
+    );
+    // Without a connection a send fails at once.
+    assert!(s.slow.send(9u32));
+    assert_eq!(
+        s.slow.status(),
+        RequestStatus::Failed(RequestError::NotConnected)
+    );
 }
 
 /// Typed image headers arrive with their images, stay or change with

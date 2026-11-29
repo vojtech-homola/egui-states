@@ -2,6 +2,7 @@ pub mod collections;
 pub mod commands;
 pub mod data;
 pub mod image;
+pub mod requests;
 pub mod sections;
 pub mod transfers;
 
@@ -26,4 +27,5 @@ pub struct ShowcaseState {
     pub image: ImageStates,
     pub transfers: transfers::TransferStates,
     pub commands: commands::CommandStates,
+    pub requests: requests::RequestStates,
 }

@@ -2,6 +2,7 @@
 """Callback registration, delivery, and removal through generated state handles."""
 
 import logging
+import pickle
 import sys
 import threading
 import time
@@ -9,7 +10,7 @@ from typing import Any, override
 import weakref
 
 import pytest
-from egui_states import signals
+from egui_states import Request, RequestEmpty, RequestRejected, signals
 
 from egui_states_test_bindings import (  # ty: ignore[import-not-found]
     State,
@@ -783,3 +784,188 @@ def test_registration_methods_work_as_decorators(
     states.values.title.disconnect_all()
     states.signals.number_signal.disconnect_all()
     states.signals.empty_signal.disconnect_all()
+
+
+def test_request_handlers_replace_each_other_and_can_be_removed(
+    local_bundle: tuple[StatesServer, State, list[Exception]],
+) -> None:
+    _server, states, _errors = local_bundle
+    echo = states.integration.echo
+    ping = states.integration.ping
+    assert isinstance(echo, Request)
+    assert isinstance(ping, RequestEmpty)
+
+    def first(text: str) -> str:
+        return text
+
+    def second(text: str) -> str:
+        return text * 2
+
+    # `on_request` returns the handler, so it works as a decorator.
+    assert echo.on_request(first) is first
+    assert echo._handler is first
+    assert echo.on_request(second) is second
+    assert echo._handler is second
+    assert echo.on_request(None) is None
+    assert echo._handler is None
+
+    @ping.on_request
+    def pong() -> None:
+        return None
+
+    assert ping._handler is pong
+
+
+def test_request_rejected_carries_its_reason() -> None:
+    rejection = RequestRejected("the folder is not empty")
+    assert rejection.reason == "the folder is not empty"
+    assert str(rejection) == "the folder is not empty"
+    copy = pickle.loads(pickle.dumps(rejection))
+    assert isinstance(copy, RequestRejected)
+    assert copy.reason == rejection.reason
+
+
+class _RequestServer:
+    """Forwards to the native server and records the failures of requests.
+
+    ``request_begin`` always says to run, so ``_serve`` can be called outside
+    a delivery; the native ``request_fail`` then sends nothing but still
+    converts its message.
+    """
+
+    def __init__(self, server: Any, fail_raises: int = 0) -> None:
+        self._server = server
+        self._fail_raises = fail_raises
+        self.failures: list[tuple[int, str]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._server, name)
+
+    @staticmethod
+    def request_begin(_value_id: int) -> bool:
+        return True
+
+    def request_fail(self, value_id: int, kind: int, message: str) -> None:
+        self.failures.append((kind, message))
+        if self._fail_raises:
+            self._fail_raises -= 1
+            raise RuntimeError("the failure could not be queued")
+        self._server.request_fail(value_id, kind, message)
+
+
+def test_request_failures_with_unencodable_text_are_sent_and_reported(
+    local_bundle: tuple[StatesServer, State, list[Exception]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _server, states, errors = local_bundle
+    echo = states.integration.echo
+    server = _RequestServer(echo._server)
+    monkeypatch.setattr(echo, "_server", server)
+
+    def bad_file(text: str) -> str:
+        raise ValueError(f"bad filename: {text}")
+
+    def refuse(text: str) -> str:
+        raise RequestRejected(f"cannot open {text}")
+
+    # A lone surrogate, as a file name decoded with `surrogateescape` has.
+    name = b"\xff".decode(errors="surrogateescape")
+    echo.on_request(bad_file)
+    echo._serve((name,))
+    assert server.failures == [(2, f"ValueError: bad filename: {name}")]
+    assert len(errors) == 1
+    cause = errors.pop().__cause__
+    assert isinstance(cause, ValueError)
+    assert cause.args == (f"bad filename: {name}",)
+
+    server.failures.clear()
+    echo.on_request(refuse)
+    echo._serve((name,))
+    assert server.failures == [(1, f"cannot open {name}")]
+    assert not errors
+
+
+def test_a_request_failure_that_cannot_be_sent_is_reported_and_replaced(
+    local_bundle: tuple[StatesServer, State, list[Exception]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _server, states, errors = local_bundle
+    echo = states.integration.echo
+    server = _RequestServer(echo._server, fail_raises=1)
+    monkeypatch.setattr(echo, "_server", server)
+
+    def broken(_text: str) -> str:
+        raise ValueError("broken")
+
+    echo.on_request(broken)
+    echo._serve(("x",))
+    assert server.failures == [(2, "ValueError: broken"), (2, "the failure could not be sent")]
+    causes = [type(error.__cause__) for error in errors]
+    assert causes == [RuntimeError, ValueError]
+    errors.clear()
+
+    # A reason that cannot be read is a failure to send the rejection.
+    class Unprintable:
+        def __str__(self) -> str:
+            raise TypeError("no text")
+
+    def refuse(_text: str) -> str:
+        raise RequestRejected(Unprintable())  # ty: ignore[invalid-argument-type]
+
+    server.failures.clear()
+    echo.on_request(refuse)
+    echo._serve(("x",))
+    assert server.failures == [(2, "the failure could not be sent")]
+    assert [type(error.__cause__) for error in errors] == [TypeError]
+    errors.clear()
+
+
+def test_concurrent_request_handler_changes_leave_the_native_flag_in_step(
+    local_bundle: tuple[StatesServer, State, list[Exception]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _server, states, _errors = local_bundle
+    echo = states.integration.echo
+    native = echo._server
+    entered = threading.Event()
+    resume = threading.Event()
+    flags: list[bool] = []
+
+    class Pausing:
+        """Holds the first flag change until ``resume`` is set."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(native, name)
+
+        @staticmethod
+        def request_set_handler(value_id: int, has_handler: bool) -> None:
+            if not entered.is_set():
+                entered.set()
+                assert resume.wait(5)
+            flags.append(has_handler)
+            native.request_set_handler(value_id, has_handler)
+
+    monkeypatch.setattr(echo, "_server", Pausing())
+
+    def handler(text: str) -> str:
+        return text
+
+    remover = threading.Thread(target=echo.on_request, args=(None,))
+    remover.start()
+    assert entered.wait(5)
+    setter_started = threading.Event()
+
+    def install() -> None:
+        setter_started.set()
+        echo.on_request(handler)
+
+    setter = threading.Thread(target=install)
+    setter.start()
+    assert setter_started.wait(5)
+    # The setter waits for the removal to finish instead of overtaking it.
+    time.sleep(0.05)
+    resume.set()
+    remover.join(5)
+    setter.join(5)
+    assert echo._handler is handler
+    assert flags == [False, True]

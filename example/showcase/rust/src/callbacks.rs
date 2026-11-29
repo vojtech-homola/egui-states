@@ -40,6 +40,33 @@ pub fn register_callbacks(server: &StatesServer) -> Vec<s::CallbackHandle> {
         result.set(text)
     }));
 
+    callbacks.push(states.requests.validate.on_request(|name| {
+        // An `Err` is the handler's answer "no"; the client shows the reason.
+        if name.trim().is_empty() {
+            return Err("enter a name".into());
+        }
+        let valid = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let message = match valid {
+            true => "usable as a Rust identifier",
+            false => "not usable as a Rust identifier",
+        };
+        Ok(crate::bindings::structs::Validation {
+            valid,
+            message: message.into(),
+        })
+    }));
+    let finished = states.requests.slow_finished.clone();
+    callbacks.push(states.requests.slow.on_request(move |seconds| {
+        // The handler holds a callback worker while it waits.
+        std::thread::sleep(std::time::Duration::from_secs(seconds.into()));
+        finished.set(finished.get()? + 1)?;
+        Ok(format!("waited {seconds} s on the Rust server"))
+    }));
+
     // One queued signal keeps the commands in order; `match` reads each
     // variant's fields.
     let commands = states.commands.clone();

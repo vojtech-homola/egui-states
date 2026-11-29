@@ -20,6 +20,7 @@ use crate::PROTOCOL_VERSION;
 use crate::event::Event;
 use crate::file_transfer::engine::Engine;
 use crate::protocol::close::{self, Close};
+use crate::protocol::request::RequestFailure;
 use crate::protocol::{FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT, ServerHeader, serialize};
 use crate::server_core::admission::{ClientPolicy, Request};
 use crate::server_core::http::origin::OriginPolicy;
@@ -790,6 +791,33 @@ async fn reader<S: FrameSource>(
                 transfers.handle_frame(endpoint, frame, payload);
             }
             Ok(ClientMessage::LaneAck) => answers.answer(),
+            Ok(ClientMessage::Request(id, type_id, number, data)) => match values.requests.get(&id)
+            {
+                Some(request) => {
+                    if let Err(e) = request.receive(type_id, number, data) {
+                        signals.error(format_args!("request failed: {}", e));
+                    }
+                }
+                None => {
+                    // Possible when the layouts differ, as the handshake
+                    // checks them only for a server given a version. The
+                    // client is told, or it waits for good.
+                    let message = format!("Request with id {id} not found");
+                    if let Ok(failure) = ServerHeader::serialize_request_failed(
+                        id,
+                        number,
+                        RequestFailure::Protocol,
+                        &message,
+                    ) {
+                        sender.send(failure);
+                    }
+                    signals.error(message);
+                }
+            },
+            Ok(ClientMessage::RequestCancel(id, number)) => match values.requests.get(&id) {
+                Some(request) => request.cancel(number),
+                None => signals.error(format_args!("Request with id {} not found", id)),
+            },
         }
     }
 
@@ -1100,6 +1128,10 @@ async fn writer<K: FrameSink>(
     // reset all pendings values
     for v in values.ack.values() {
         v.reset();
+    }
+    // Answers of requests from this connection are dropped.
+    for request in values.requests.values() {
+        request.reset();
     }
 
     MessageReceiver {

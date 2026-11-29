@@ -30,6 +30,7 @@ use crate::server_core::states::data_take::{
 use crate::server_core::states::image::multi::ImageMulti as CoreImageMulti;
 use crate::server_core::states::image::single::Image as CoreImage;
 use crate::server_core::states::map::ValueMap as CoreMap;
+use crate::server_core::states::request::RequestCore as CoreRequest;
 use crate::server_core::states::value::{
     SignalCore as CoreSignal, ValueCore as CoreValue, ValueStaticCore as CoreStatic,
     ValueTakeCore as CoreValueTake,
@@ -520,6 +521,34 @@ impl StateServer {
         callback: impl Fn(Bytes, Option<Bytes>) -> RawResult + Send + Sync + 'static,
         argument: Argument,
     ) -> CallbackHandle {
+        let callback_id = self.register_callback(value_id, location, callback, argument);
+        CallbackHandle {
+            server: Arc::downgrade(&self.inner),
+            value_id,
+            callback_id,
+            cleanup: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Registers a callback that stays registered until the server is
+    /// dropped. There is no handle: the callback must not own the server, or
+    /// the server is never dropped.
+    pub(super) fn add_lasting_callback(
+        &self,
+        value_id: u64,
+        location: &'static Location<'static>,
+        callback: impl Fn(Bytes, Option<Bytes>) -> RawResult + Send + Sync + 'static,
+    ) {
+        self.register_callback(value_id, location, callback, Argument::None);
+    }
+
+    fn register_callback(
+        &self,
+        value_id: u64,
+        location: &'static Location<'static>,
+        callback: impl Fn(Bytes, Option<Bytes>) -> RawResult + Send + Sync + 'static,
+        argument: Argument,
+    ) -> u64 {
         let state = self
             .inner
             .names
@@ -530,20 +559,14 @@ impl StateServer {
                 label: format!("state with id {value_id}").into(),
                 describe: None,
             });
-        let callback_id = self.inner.callbacks.add(
+        self.inner.callbacks.add(
             &self.inner.signals,
             value_id,
             Arc::new(callback),
             state,
             location,
             argument,
-        );
-        CallbackHandle {
-            server: Arc::downgrade(&self.inner),
-            value_id,
-            callback_id,
-            cleanup: parking_lot::Mutex::new(None),
-        }
+        )
     }
 
     fn start_signal_workers(&self) {
@@ -653,6 +676,29 @@ impl StateServer {
             ServerError::new(format!("signal not found after registration: {name}"))
         })?;
         Ok((id, value))
+    }
+
+    pub(super) fn add_request<Req, Resp>(&self, name: String) -> Result<(u64, Arc<CoreRequest>)>
+    where
+        Req: Typed,
+        Resp: Typed,
+    {
+        let req_type = Req::get_type().get_hash();
+        let resp_type = Resp::get_type().get_hash();
+        let mut server = self.inner.server.write();
+        let id = server
+            .add_request(&name, req_type, resp_type)
+            .map_err(ServerError::new)?;
+        self.name_state(id, "Request", &name, Some(Req::get_type));
+        let value = server.get_request(id).ok_or_else(|| {
+            ServerError::new(format!("request not found after registration: {name}"))
+        })?;
+        Ok((id, value))
+    }
+
+    /// The signals of the server, which log its diagnostics.
+    pub(super) fn signals(&self) -> CoreSignalsManager {
+        self.inner.signals.clone()
     }
 
     pub(super) fn add_vec<T>(&self, name: String) -> Result<(u64, Arc<CoreVec>)>
@@ -988,7 +1034,7 @@ pub(super) fn returned(result: impl CallbackResult) -> RawResult {
 }
 
 /// The message a panic was raised with.
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
+pub(super) fn panic_message(payload: &(dyn Any + Send)) -> &str {
     match payload.downcast_ref::<&'static str>() {
         Some(message) => message,
         None => payload
@@ -2367,7 +2413,9 @@ mod connection_tests {
                 ServerHeader::Value(.., length) | ServerHeader::Static(.., length) => {
                     *length as usize
                 }
-                ServerHeader::ValueVec(.., length) => *length as usize,
+                ServerHeader::ValueVec(.., length)
+                | ServerHeader::RequestDone(.., length)
+                | ServerHeader::RequestFailed(.., length) => *length as usize,
                 ServerHeader::Update(_)
                 | ServerHeader::TransferLimits(..)
                 | ServerHeader::Heartbeat(_)
@@ -4058,6 +4106,283 @@ mod connection_tests {
             assert!(server.is_web_running());
         }
         assert_eq!(server.web_path().as_deref(), Some(page.0.as_path()));
+    }
+
+    /// Requests sent by a raw client, so it can send what the egui client
+    /// never would.
+    mod requests {
+        use super::*;
+        use crate::protocol::request::RequestFailure;
+        use crate::server::Request;
+
+        /// How the server ended a request: the encoded answer, or the
+        /// failure with its message.
+        #[derive(Debug, PartialEq)]
+        enum Outcome {
+            Done(Vec<u8>),
+            Failed(RequestFailure, String),
+        }
+
+        fn failed(failure: RequestFailure, message: &str) -> Outcome {
+            Outcome::Failed(failure, message.to_owned())
+        }
+
+        impl Peer {
+            fn request(&mut self, id: u64, type_id: u32, number: u32, payload: &[u8]) {
+                let header = ClientHeader::Request(id, type_id, number, payload.len() as u32);
+                self.send(header, payload);
+            }
+
+            /// The next `count` ends of requests, as `(id, number, outcome)`
+            /// in the order they arrive.
+            fn outcomes(&mut self, count: usize) -> Vec<(u64, u32, Outcome)> {
+                let mut outcomes = Vec::new();
+                while outcomes.len() < count {
+                    let messages = match self.next(Duration::from_secs(5)) {
+                        Event::Frame(messages) => messages,
+                        Event::Closed(code) => panic!("connection closed: {code:?}"),
+                        Event::Silent => panic!("only {outcomes:?} within 5s"),
+                    };
+                    for (header, payload) in messages {
+                        match header {
+                            ServerHeader::RequestDone(id, _, number, _) => {
+                                outcomes.push((id, number, Outcome::Done(payload)));
+                            }
+                            ServerHeader::RequestFailed(id, number, failure, _) => {
+                                let message = match failure {
+                                    RequestFailure::NoHandler => String::new(),
+                                    _ => postcard::from_bytes(&payload).unwrap(),
+                                };
+                                outcomes.push((id, number, Outcome::Failed(failure, message)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                assert_eq!(outcomes.len(), count, "more ends than expected");
+                outcomes
+            }
+        }
+
+        /// Starts `server` on a free port and connects a raw client.
+        fn start(server: &StateServer) -> Peer {
+            server.finalize().unwrap();
+            let port = free_port();
+            server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+            Peer::connect(port, None)
+        }
+
+        fn type_id<T: Typed>() -> u32 {
+            T::get_type().get_hash()
+        }
+
+        /// The handler keeps answering after every `Request` handle is
+        /// dropped, as long as its own handle lives.
+        #[test]
+        fn a_handler_outlives_the_request_handles() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let request = Request::<u8, u8>::new(&server, "root.request").unwrap();
+            let _handler = request.on_request(|n| n + 1);
+            let id = request.id();
+            drop(request);
+
+            let mut peer = start(&server);
+            peer.request(id, type_id::<u8>(), 1, &[4]);
+            assert_eq!(peer.outcomes(1), [(id, 1, Outcome::Done(vec![5]))]);
+            server.stop();
+        }
+
+        /// A request waiting for a worker is answered when its `Request`
+        /// handle is dropped meanwhile, and with `NoHandler` when its handler
+        /// is removed meanwhile.
+        #[test]
+        fn a_waiting_request_is_answered_after_its_handles_are_dropped() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let mut options = ServerOptions::new();
+            options.signal_workers = 1;
+            let server = StateServer::with_options(options).unwrap();
+            let block = Request::<()>::new(&server, "root.block").unwrap();
+            let kept = Request::<u8, u8>::new(&server, "root.kept").unwrap();
+            let removed = Request::<u8, u8>::new(&server, "root.removed").unwrap();
+            let barrier = Request::<()>::new(&server, "root.barrier").unwrap();
+            let (started_tx, started) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel::<()>();
+            let release_rx = Mutex::new(release_rx);
+            let _blocking = block.on_request(move |()| {
+                started_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            });
+            let _kept = kept.on_request(|n| n + 1);
+            let removed_handler = removed.on_request(|n| n + 1);
+            let ids = [block.id(), kept.id(), removed.id(), barrier.id()];
+
+            let mut peer = start(&server);
+            // The only worker is busy with `block`, so the next two wait.
+            peer.request(ids[0], type_id::<()>(), 1, &[]);
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            peer.request(ids[1], type_id::<u8>(), 1, &[4]);
+            peer.request(ids[2], type_id::<u8>(), 1, &[4]);
+            // Answered by the reader, so both requests before it arrived.
+            peer.request(ids[3], type_id::<()>(), 1, &[]);
+            assert_eq!(
+                peer.outcomes(1),
+                [(ids[3], 1, failed(RequestFailure::NoHandler, ""))]
+            );
+
+            drop(kept);
+            drop(removed);
+            drop(removed_handler);
+            release.send(()).unwrap();
+            let mut outcomes = peer.outcomes(3);
+            outcomes.sort_by_key(|(id, ..)| ids.iter().position(|known| known == id));
+            assert_eq!(
+                outcomes,
+                [
+                    (ids[0], 1, Outcome::Done(Vec::new())),
+                    (ids[1], 1, Outcome::Done(vec![5])),
+                    (ids[2], 1, failed(RequestFailure::NoHandler, "")),
+                ]
+            );
+            server.stop();
+        }
+
+        /// A request for an id the server does not know is answered with
+        /// a protocol failure, as the layouts are checked only when the
+        /// server is given a version.
+        #[test]
+        fn a_request_for_an_unknown_id_is_a_protocol_failure() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let mut peer = start(&server);
+            peer.request(17, type_id::<u8>(), 3, &[0]);
+            assert_eq!(
+                peer.outcomes(1),
+                [(
+                    17,
+                    3,
+                    failed(RequestFailure::Protocol, "Request with id 17 not found")
+                )]
+            );
+            server.stop();
+        }
+
+        /// A request whose value does not decode is a protocol failure, and
+        /// the handler does not run.
+        #[test]
+        fn a_request_that_does_not_decode_is_a_protocol_failure() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let request = Request::<String, String>::new(&server, "root.request").unwrap();
+            let _handler = request.on_request(|_| -> String { panic!("the handler ran") });
+            let mut peer = start(&server);
+            // A string of five bytes with one.
+            peer.request(request.id(), type_id::<String>(), 2, &[5, b'a']);
+            let (id, number, outcome) = peer.outcomes(1).pop().unwrap();
+            assert_eq!((id, number), (request.id(), 2));
+            match outcome {
+                Outcome::Failed(RequestFailure::Protocol, message) => assert!(
+                    message.starts_with("the request could not be decoded: "),
+                    "{message}"
+                ),
+                outcome => panic!("expected a protocol failure, got {outcome:?}"),
+            }
+            server.stop();
+        }
+
+        /// A long rejection reason reaches the client cut to 4096 bytes.
+        #[test]
+        fn a_long_rejection_reason_is_cut() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let request = Request::<u8, u8>::new(&server, "root.request").unwrap();
+            let _handler = request.on_request(|_| Err("é".repeat(VALUE_MAX_SIZE).into()));
+            let mut peer = start(&server);
+            peer.request(request.id(), type_id::<u8>(), 1, &[0]);
+            match peer.outcomes(1).pop().unwrap().2 {
+                Outcome::Failed(RequestFailure::Rejected, reason) => {
+                    assert!(reason.len() <= 4096, "{}", reason.len());
+                    assert!(reason.ends_with("é…"), "{reason}");
+                }
+                outcome => panic!("expected a rejection, got {outcome:?}"),
+            }
+            server.stop();
+        }
+
+        /// Serializes as an error, so it is never sent.
+        struct Unencodable;
+
+        impl Serialize for Unencodable {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot be encoded"))
+            }
+        }
+
+        // SAFETY: never serialized successfully, so no value ever has to
+        // match the description.
+        unsafe impl Typed for Unencodable {
+            fn get_type() -> ObjectType {
+                ObjectType::U8
+            }
+        }
+
+        /// An answer that cannot be sent fails the request once, with a
+        /// handler error.
+        #[test]
+        fn an_answer_that_cannot_be_sent_fails_the_request_once() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let mut options = ServerOptions::new();
+            options.signal_workers = 1;
+            let server = StateServer::with_options(options).unwrap();
+            let oversized = Request::<u8, String>::new(&server, "root.oversized").unwrap();
+            let unencodable = Request::<u8, Unencodable>::new(&server, "root.unencodable").unwrap();
+            let ping = Request::<()>::new(&server, "root.ping").unwrap();
+            let _handlers = (
+                oversized.on_request(|_| "x".repeat(VALUE_MAX_SIZE)),
+                unencodable.on_request(|_| Unencodable),
+                ping.on_request(|()| ()),
+            );
+
+            let mut peer = start(&server);
+            for request in [oversized.id(), unencodable.id()] {
+                peer.request(request, type_id::<u8>(), 1, &[0]);
+                let (id, number, outcome) = peer.outcomes(1).pop().unwrap();
+                assert_eq!((id, number), (request, 1));
+                match outcome {
+                    Outcome::Failed(RequestFailure::Handler, message) => assert!(
+                        message.starts_with("the answer could not be sent: "),
+                        "{message}"
+                    ),
+                    outcome => panic!("expected a handler error, got {outcome:?}"),
+                }
+                // The only worker sent everything for the request before it
+                // took this one, so a second failure would come first.
+                peer.request(ping.id(), type_id::<()>(), 1, &[]);
+                assert_eq!(
+                    peer.outcomes(1),
+                    [(ping.id(), 1, Outcome::Done(Vec::new()))]
+                );
+            }
+            server.stop();
+        }
     }
 
     /// Connections with TLS.

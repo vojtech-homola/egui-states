@@ -1,11 +1,14 @@
 //! The server's side of the wire format: encoding its messages and
 //! decoding the client's.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::VALUE_MAX_SIZE;
 use crate::protocol::fastvec::{FastVec, serialize_to_data};
 use crate::protocol::header::{ClientHeader, ServerHeader};
+use crate::protocol::request::RequestFailure;
 
 /// Chunk size of bulk transfers: Data, takes, image sets and collection
 /// replacements. Kept this small because the WebSocket library moves the
@@ -62,6 +65,57 @@ impl ServerHeader {
         data.extend_from_slice(value_data);
         Ok(data)
     }
+
+    /// The answer to request `number` of the request state `id`.
+    pub fn serialize_request_done<const N: usize>(
+        id: u64,
+        type_id: u32,
+        number: u32,
+        answer: &[u8],
+    ) -> Result<FastVec<N>, &'static str> {
+        let header = ServerHeader::RequestDone(id, type_id, number, answer.len() as u32);
+        let mut data = FastVec::<N>::new();
+        serialize_to_data(&header, &mut data).map_err(|_| "Failed to serialize header")?;
+        data.extend_from_slice(answer);
+        Ok(data)
+    }
+
+    /// The failure of request `number` of the request state `id`; `message`
+    /// is sent for every kind but [`RequestFailure::NoHandler`], cut to
+    /// [`MAX_FAILURE_MESSAGE`] bytes.
+    pub fn serialize_request_failed<const N: usize>(
+        id: u64,
+        number: u32,
+        failure: RequestFailure,
+        message: &str,
+    ) -> Result<FastVec<N>, &'static str> {
+        let payload = match failure {
+            RequestFailure::NoHandler => Vec::new(),
+            _ => postcard::to_stdvec(&cut_failure_message(message))
+                .map_err(|_| "Failed to serialize the message")?,
+        };
+        let header = ServerHeader::RequestFailed(id, number, failure, payload.len() as u32);
+        let mut data = FastVec::<N>::new();
+        serialize_to_data(&header, &mut data).map_err(|_| "Failed to serialize header")?;
+        data.extend_from_slice(&payload);
+        Ok(data)
+    }
+}
+
+/// Bytes of the message of a failed request at most, the ellipsis that marks
+/// a cut included. A rejection reason, an exception text or a panic message
+/// may be of any length, and one over the WebSocket message limit would make
+/// the client drop the connection.
+pub(crate) const MAX_FAILURE_MESSAGE: usize = 4096;
+
+/// `message`, cut on a character boundary to [`MAX_FAILURE_MESSAGE`] bytes
+/// with `…` at the end when it is longer.
+fn cut_failure_message(message: &str) -> Cow<'_, str> {
+    if message.len() <= MAX_FAILURE_MESSAGE {
+        return Cow::Borrowed(message);
+    }
+    let end = message.floor_char_boundary(MAX_FAILURE_MESSAGE - '…'.len_utf8());
+    Cow::Owned(format!("{}…", &message[..end]))
 }
 
 impl ClientHeader {
@@ -71,8 +125,13 @@ impl ClientHeader {
             Self::Value(.., size)
             | Self::Signal(.., size)
             | Self::Message(size)
-            | Self::Transfer(.., size) => *size,
-            Self::Ack(_) | Self::AckKey(..) | Self::Handshake(..) | Self::LaneAck => 0,
+            | Self::Transfer(.., size)
+            | Self::Request(.., size) => *size,
+            Self::Ack(_)
+            | Self::AckKey(..)
+            | Self::Handshake(..)
+            | Self::LaneAck
+            | Self::RequestCancel(..) => 0,
         }
     }
 
@@ -150,6 +209,45 @@ mod tests {
     use crate::protocol::fastvec::serialize;
     use crate::protocol::image::ImageUpdateHeader;
     use crate::protocol::image::{ImageHeader, ImageMultiHeader, ImageSetHeader, ImageType};
+
+    #[test]
+    fn a_failure_message_is_cut_on_a_character_boundary() {
+        let fits = "x".repeat(MAX_FAILURE_MESSAGE);
+        assert_eq!(cut_failure_message(&fits), fits);
+
+        let long = "x".repeat(MAX_FAILURE_MESSAGE + 1);
+        let cut = cut_failure_message(&long);
+        assert_eq!(cut.len(), MAX_FAILURE_MESSAGE);
+        assert!(cut.ends_with("x…"), "{cut}");
+
+        // Two bytes per character: the cut moves back to a boundary.
+        let wide = "é".repeat(MAX_FAILURE_MESSAGE);
+        let cut = cut_failure_message(&wide);
+        assert!(cut.len() <= MAX_FAILURE_MESSAGE, "{}", cut.len());
+        assert!(cut.ends_with("é…"), "{cut}");
+        assert_eq!(cut.chars().count(), (MAX_FAILURE_MESSAGE - 3) / 2 + 1);
+    }
+
+    #[test]
+    fn every_kind_of_failure_message_is_cut() {
+        let long = "y".repeat(VALUE_MAX_SIZE);
+        for failure in [
+            RequestFailure::Rejected,
+            RequestFailure::Handler,
+            RequestFailure::Protocol,
+        ] {
+            let data = ServerHeader::serialize_request_failed::<64>(1, 2, failure, &long).unwrap();
+            let bytes = data.into_bytes();
+            let (header, payload) = postcard::take_from_bytes::<ServerHeader>(&bytes).unwrap();
+            let message: String = postcard::from_bytes(payload).unwrap();
+            assert_eq!(message.len(), MAX_FAILURE_MESSAGE);
+            assert!(matches!(
+                header,
+                ServerHeader::RequestFailed(1, 2, kind, length)
+                    if kind == failure && length as usize == payload.len()
+            ));
+        }
+    }
 
     #[test]
     fn every_data_and_image_header_fits_the_reserved_length() {

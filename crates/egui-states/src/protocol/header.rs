@@ -7,6 +7,7 @@ use crate::protocol::collections::{MapHeader, VecHeader};
 use crate::protocol::data::{DataHeader, DataMultiTakeHeader, DataTakeHeader, MultiDataHeader};
 use crate::protocol::file_transfer::TransferFrame;
 use crate::protocol::image::{ImageHeader, ImageMultiHeader};
+use crate::protocol::request::RequestFailure;
 
 // ServerHeader ---------------------------------------------------------------
 // ----------------------------------------------------------------------------
@@ -46,6 +47,12 @@ pub(crate) enum ServerHeader {
     /// Sent when the server had nothing else to send for a heartbeat
     /// interval, so that the client keeps hearing from it.
     KeepAlive,
+    /// The answer to a request: state id, answer type id, request number,
+    /// payload length.
+    RequestDone(u64, u32, u32, u32),
+    /// A request that ended without an answer: state id, request number,
+    /// why, payload length.
+    RequestFailed(u64, u32, RequestFailure, u32),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +68,10 @@ pub(crate) enum ClientHeader {
     LaneAck,
     /// Acknowledges a transfer of one key of a keyed state: state id, key.
     AckKey(u64, u32),
+    /// A request: state id, request type id, request number, payload length.
+    Request(u64, u32, u32, u32),
+    /// Stops waiting for a request: state id, request number.
+    RequestCancel(u64, u32),
 }
 
 #[cfg(test)]
@@ -122,6 +133,8 @@ mod tests {
             ServerHeader::ConnectPending(1),
             ServerHeader::Heartbeat(1),
             ServerHeader::KeepAlive,
+            ServerHeader::RequestDone(1, 2, 3, 0),
+            ServerHeader::RequestFailed(1, 3, RequestFailure::NoHandler, 0),
         ];
         for (index, header) in server.iter().enumerate() {
             let data: FastVec<32> = serialize(header).unwrap();
@@ -141,6 +154,8 @@ mod tests {
             ClientHeader::Transfer(1, TransferFrame::Reject { serial: 0 }, 0),
             ClientHeader::LaneAck,
             ClientHeader::AckKey(1, 2),
+            ClientHeader::Request(1, 2, 3, 0),
+            ClientHeader::RequestCancel(1, 3),
         ];
         for (index, header) in client.iter().enumerate() {
             let data: FastVec<32> = serialize(header).unwrap();
@@ -306,6 +321,15 @@ mod tests {
             ],
         );
         assert_tags(
+            "RequestFailure",
+            &[
+                RequestFailure::NoHandler,
+                RequestFailure::Rejected,
+                RequestFailure::Handler,
+                RequestFailure::Protocol,
+            ],
+        );
+        assert_tags(
             "MapHeader",
             &[
                 MapHeader::All(0),
@@ -456,6 +480,24 @@ mod tests {
         assert_eq!(bytes(&ServerHeader::Update(1.0)), [10, 0, 0, 0x80, 0x3f]);
         assert_eq!(bytes(&ClientHeader::Ack(300)), [2, 0xac, 0x02]);
         assert_eq!(bytes(&ClientHeader::AckKey(300, 5)), [7, 0xac, 0x02, 5]);
+        assert_eq!(
+            bytes(&ClientHeader::Request(300, 7, 2, 4)),
+            [8, 0xac, 0x02, 7, 2, 4]
+        );
+        assert_eq!(bytes(&ClientHeader::RequestCancel(5, 2)), [9, 5, 2]);
+        assert_eq!(
+            bytes(&ServerHeader::RequestDone(300, 7, 2, 4)),
+            [18, 0xac, 0x02, 7, 2, 4]
+        );
+        assert_eq!(
+            bytes(&ServerHeader::RequestFailed(
+                5,
+                2,
+                RequestFailure::Rejected,
+                3
+            )),
+            [19, 5, 2, 1, 3]
+        );
         assert_eq!(
             bytes(&ClientHeader::Handshake(7, Some(1), None)),
             [4, 7, 1, 1, 0]

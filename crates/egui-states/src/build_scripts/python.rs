@@ -266,6 +266,14 @@ fn collect_object_types(values: &[StateType]) -> Vec<ObjectType> {
                 push_type(key);
                 push_type(value);
             }
+            // The unit type is passed as `None`.
+            StateType::Request(_, request, answer) => {
+                for object_type in [request, answer] {
+                    if *object_type != ObjectType::Empty {
+                        push_type(object_type);
+                    }
+                }
+            }
             StateType::Data(_, _, Some(header), _)
             | StateType::DataTake(_, _, Some(header), _)
             | StateType::DataMulti(_, _, Some(header), _)
@@ -585,6 +593,28 @@ fn state_to_line(state: &StateType, object_types: &[ObjectType], inherits: bool)
             let py_type = type_info_to_python_type(state_type, PythonTypeContext::States);
             let index = object_type_index(object_types, state_type);
             format!("        self.{attr}: s.Vec[{py_type}] = s.Vec[{py_type}]({index})\n")
+        }
+        StateType::Request(_, request, answer) => {
+            // The unit type is `None` in Python, and its index is `None`.
+            let python = |object_type: &ObjectType| match object_type {
+                ObjectType::Empty => ("None".to_string(), "None".to_string()),
+                object_type => (
+                    type_info_to_python_type(object_type, PythonTypeContext::States),
+                    object_type_index(object_types, object_type).to_string(),
+                ),
+            };
+            let (answer_type, answer_index) = python(answer);
+            match request {
+                ObjectType::Empty => format!(
+                    "        self.{attr}: s.RequestEmpty[{answer_type}] = s.RequestEmpty[{answer_type}]({answer_index})\n"
+                ),
+                request => {
+                    let (request_type, request_index) = python(request);
+                    format!(
+                        "        self.{attr}: s.Request[{request_type}, {answer_type}] = s.Request[{request_type}, {answer_type}]({request_index}, {answer_index})\n"
+                    )
+                }
+            }
         }
         StateType::ValueMap(_, key_type, value_type) => {
             let key = object_type_index(object_types, key_type);

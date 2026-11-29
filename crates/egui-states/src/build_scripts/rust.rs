@@ -250,6 +250,11 @@ fn state_field_type(state: &StateType) -> String {
             "s::Signal<{}>",
             type_to_rust_type(typ, RustTypeContext::States)
         ),
+        StateType::Request(_, request, answer) => format!(
+            "s::Request<{}, {}>",
+            type_to_rust_type(request, RustTypeContext::States),
+            type_to_rust_type(answer, RustTypeContext::States)
+        ),
         StateType::ValueVec(_, typ) => format!(
             "s::VecState<{}>",
             type_to_rust_type(typ, RustTypeContext::States)
@@ -331,6 +336,7 @@ fn state_field_doc(state: &StateType) -> &'static str {
         StateType::ValueMap(..) => "Server-controlled map mirrored to the client.",
         StateType::ValueVec(..) => "Server-controlled vector mirrored to the client.",
         StateType::Signal(..) => "Client-to-server event.",
+        StateType::Request(..) => "Client-to-server request answered by one handler.",
         StateType::Data(..) => "Server-controlled numeric buffer.",
         StateType::DataTake(..) => "One-shot numeric buffer consumed by the client.",
         StateType::DataMulti(..) => "Server-controlled keyed numeric buffers.",
@@ -377,6 +383,12 @@ fn state_initializer(state: &StateType, inherits: bool) -> String {
             type_to_rust_type(typ, RustTypeContext::States),
             name,
             queue
+        ),
+        StateType::Request(name, request, answer) => format!(
+            "s::Request::<{}, {}>::new(server, format!(\"{{parent}}.{}\"))?",
+            type_to_rust_type(request, RustTypeContext::States),
+            type_to_rust_type(answer, RustTypeContext::States),
+            name
         ),
         StateType::ValueVec(name, typ) => format!(
             "s::VecState::<{}>::new(server, format!(\"{{parent}}.{}\"))?",
