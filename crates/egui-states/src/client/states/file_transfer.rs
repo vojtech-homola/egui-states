@@ -1013,12 +1013,16 @@ impl<M: TransferMeta> Upload<M> {
     /// Offers the file the user picks like [`Self::send_file_with_dialog`],
     /// in a dialog that `config` adjusts, for example with a title, a
     /// filter, a starting folder, or the parent window. `config` runs at
-    /// once on the calling thread.
+    /// once on the calling thread, and only when the endpoint is not busy:
+    /// a send while busy returns `false` before `config` runs.
     pub fn send_file_with_dialog_config(
         &self,
         config: impl FnOnce(rfd::AsyncFileDialog) -> rfd::AsyncFileDialog,
         meta: M,
     ) -> bool {
+        if self.is_busy() {
+            return false;
+        }
         let dialog = config(rfd::AsyncFileDialog::new());
         let pick = async move { dialog.pick_file().await.map(picked_file) };
         self.send_file_with_async(pick, meta)
@@ -1033,13 +1037,17 @@ impl<M: TransferMeta> Upload<M> {
 
     /// Offers the files the user picks like [`Self::send_files_with_dialog`],
     /// in a dialog that `config` adjusts; see
-    /// [`Self::send_file_with_dialog_config`].
+    /// [`Self::send_file_with_dialog_config`]. A send while busy returns
+    /// `false` before `config` runs.
     pub fn send_files_with_dialog_config(
         &self,
         config: impl FnOnce(rfd::AsyncFileDialog) -> rfd::AsyncFileDialog,
         name: impl Into<String>,
         meta: M,
     ) -> bool {
+        if self.is_busy() {
+            return false;
+        }
         let dialog = config(rfd::AsyncFileDialog::new());
         let pick = async move {
             let picked = dialog.pick_files().await?;
