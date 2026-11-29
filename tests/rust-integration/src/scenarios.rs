@@ -353,7 +353,6 @@ fn requests(port: u16, state: &State, connection: Connection) {
 
     // An answer, taken once.
     assert!(s.echo.send("hi"));
-    assert!(s.echo.is_busy());
     once("echo answer", String::from("echo hi"), || s.echo.take());
     assert_eq!(s.echo.status(), RequestStatus::Idle);
     assert!(s.ping.send(()));
@@ -406,6 +405,9 @@ fn requests(port: u16, state: &State, connection: Connection) {
     wait("first slow request started", || {
         (s.request_started.get() == 1).then_some(())
     });
+    // The closed gate holds the answer, so the request is still pending.
+    assert!(s.slow.is_busy());
+    assert!(!s.slow.is_free());
     s.slow.cancel();
     assert_eq!(s.slow.status(), RequestStatus::Idle);
     assert!(s.slow.send(2u32));
