@@ -1579,18 +1579,30 @@ mod tests {
     fn a_closed_picker_returns_to_idle_and_sends_nothing() {
         let f = Fixture::connected();
         let upload = f.upload::<()>();
+        // A previous result is shown.
         upload.send_bytes(vec![1], "a.bin", ());
-        f.offer();
-        upload.cancel();
-        f.frame();
-        upload.send_bytes(vec![1], "b.bin", ());
-        f.offer();
-        // Pending a result, the picker returns nothing.
-        upload.cancel();
-        f.frame();
-        assert!(upload.send_file_with(|| None, ()));
+        let serial = f.offer();
+        f.server(TransferFrame::Reject {
+            serial,
+            kind: RejectKind::Rejected,
+        });
+        assert!(matches!(upload.status(), TransferStatus::Failed(_)));
+
+        // The picker stays open until the test closes it.
+        let (close, closed) = std::sync::mpsc::channel::<()>();
+        assert!(upload.send_file_with(
+            move || {
+                let _ = closed.recv();
+                None
+            },
+            (),
+        ));
+        assert_eq!(upload.status(), TransferStatus::Pending);
+        assert!(upload.is_busy());
+        close.send(()).unwrap();
         until("the picker returns", || !upload.is_busy());
         assert_eq!(upload.status(), TransferStatus::Idle);
+        assert_eq!(upload.name(), "");
         f.no_frame();
     }
 
@@ -2085,5 +2097,304 @@ mod tests {
         let before = f.repaints();
         download.reject("no");
         changed(before);
+    }
+
+    #[test]
+    fn cancel_does_nothing_in_done_and_failed() {
+        let f = Fixture::connected();
+        let upload = f.upload::<()>();
+        upload.send_bytes(vec![1; 2], "a.bin", ());
+        let serial = f.offer();
+        f.server(TransferFrame::Accept {
+            serial,
+            mode: AcceptMode::Lane,
+        });
+        f.chunk();
+        f.server(TransferFrame::Finished {
+            serial,
+            error: None,
+        });
+        assert_eq!(upload.status(), TransferStatus::Done);
+        upload.cancel();
+        assert_eq!(upload.status(), TransferStatus::Done);
+        assert_eq!(upload.name(), "a.bin");
+        f.no_frame();
+
+        upload.send_bytes(vec![1], "b.bin", ());
+        let serial = f.offer();
+        f.server(TransferFrame::Reject {
+            serial,
+            kind: RejectKind::Rejected,
+        });
+        let failed = TransferStatus::Failed(TransferError::Rejected(String::new()));
+        assert_eq!(upload.status(), failed);
+        upload.cancel();
+        assert_eq!(upload.status(), failed);
+        f.no_frame();
+
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 2, &[]);
+        download.read_offer(|_| ());
+        download.accept_memory(10);
+        deliver(&f, 1, b"ok");
+        download.cancel();
+        assert_eq!(download.status(), TransferStatus::Done);
+        assert_eq!(download.take_data().unwrap(), b"ok");
+
+        f.offer_down(2, "b.bin", 40, &[]);
+        download.read_offer(|_| ());
+        download.accept_memory(10);
+        assert!(matches!(f.frame().0, TransferFrame::Reject { .. }));
+        let failed = TransferStatus::Failed(TransferError::TooLarge);
+        assert_eq!(download.status(), failed);
+        download.cancel();
+        assert_eq!(download.status(), failed);
+        f.no_frame();
+    }
+
+    #[test]
+    fn clear_does_nothing_while_offered() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        download.clear();
+        assert_eq!(download.status(), TransferStatus::Offered);
+        assert_eq!(download.name(), "a.bin");
+        // The offer read is still the one to answer.
+        assert!(download.accept_memory(10));
+        assert!(matches!(f.frame().0, TransferFrame::Accept { .. }));
+    }
+
+    /// A picker that stays open until the returned sender sends its answer.
+    fn held_picker() -> (
+        std::sync::mpsc::Sender<Option<std::path::PathBuf>>,
+        impl FnOnce(&DownloadOffer<()>) -> Option<std::path::PathBuf> + Send + 'static,
+    ) {
+        let (answer, answered) = std::sync::mpsc::channel();
+        (answer, move |_: &DownloadOffer<()>| {
+            answered.recv().ok().flatten()
+        })
+    }
+
+    /// Whether the picker thread of the offer that `download` read last has
+    /// ended: it holds the last reference to that offer once a newer one is
+    /// read, and drops it when it ends.
+    fn picker_ended(download: &Download<()>) -> impl Fn() -> bool + use<> {
+        let offer = download.offer.lock().clone().expect("an offer was read");
+        let offer = Arc::downgrade(&offer);
+        move || offer.upgrade().is_none()
+    }
+
+    fn picked_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("egui_states_{name}_{}.bin", std::process::id()))
+    }
+
+    #[test]
+    fn cancel_while_a_destination_is_picked_returns_to_idle_and_ignores_the_pick() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        let (answer, pick) = held_picker();
+        assert!(download.accept_file_with(pick));
+        assert_eq!(download.status(), TransferStatus::Pending);
+        let ended = picker_ended(&download);
+        download.cancel();
+        assert_eq!(download.status(), TransferStatus::Idle);
+        assert!(!download.is_busy());
+        assert_eq!(f.frame().0, TransferFrame::Cancel { serial: 1 });
+        // A new offer arrives and is read before the picker returns.
+        f.offer_down(2, "b.bin", 4, &[]);
+        download.read_offer(|_| ());
+        let path = picked_path("cancelled_pick");
+        answer.send(Some(path.clone())).unwrap();
+        until("the picker ends", &ended);
+        f.no_frame();
+        assert_eq!(download.status(), TransferStatus::Offered);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_disconnect_while_a_destination_is_picked_returns_to_idle_and_ignores_the_pick() {
+        let f = Fixture::new();
+        let generation = f.connect();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        let (answer, pick) = held_picker();
+        assert!(download.accept_file_with(pick));
+        assert_eq!(download.status(), TransferStatus::Pending);
+        f.engine.detach(generation);
+        assert_eq!(download.status(), TransferStatus::Idle);
+        // The next connection brings a new offer before the picker returns.
+        f.connect();
+        f.offer_down(1, "b.bin", 4, &[]);
+        let ended = picker_ended(&download);
+        download.read_offer(|_| ());
+        let path = picked_path("disconnected_pick");
+        answer.send(Some(path.clone())).unwrap();
+        until("the picker ends", &ended);
+        f.no_frame();
+        assert_eq!(download.status(), TransferStatus::Offered);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_panicking_destination_picker_fails_the_offer() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        assert!(download.accept_file_with(|_| panic!("the picker fails, as the test expects")));
+        let (frame, reason) = f.frame();
+        assert!(matches!(frame, TransferFrame::Reject { serial: 1, .. }));
+        assert_eq!(&reason[..], b"I/O error: picking the destination panicked");
+        let failed = TransferError::Io("picking the destination panicked".to_string());
+        assert_eq!(download.status(), TransferStatus::Failed(failed));
+        assert!(!download.is_busy());
+    }
+
+    /// Receives `data` into memory on `download` as the offer `serial`.
+    fn receive(f: &Fixture, download: &Download<()>, serial: u32, data: &[u8]) {
+        f.offer_down(serial, "a.bin", data.len() as u64, &[]);
+        download.read_offer(|_| ());
+        assert!(download.accept_memory(100));
+        deliver(f, serial, data);
+        assert_eq!(download.status(), TransferStatus::Done);
+    }
+
+    #[test]
+    fn a_stale_picker_keeps_the_data_of_a_newer_download() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        let (answer, pick) = held_picker();
+        assert!(download.accept_file_with(pick));
+        let ended = picker_ended(&download);
+        download.cancel();
+        assert_eq!(f.frame().0, TransferFrame::Cancel { serial: 1 });
+
+        receive(&f, &download, 2, b"newer");
+        let path = picked_path("stale_pick");
+        answer.send(Some(path.clone())).unwrap();
+        until("the picker ends", &ended);
+        f.no_frame();
+        assert_eq!(download.status(), TransferStatus::Done);
+        assert_eq!(download.take_data().unwrap(), b"newer");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn memory_data_stays_across_an_accept_that_starts_no_transfer() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        receive(&f, &download, 1, b"one");
+
+        // A closed picker.
+        f.offer_down(2, "b.bin", 4, &[]);
+        download.read_offer(|_| ());
+        assert!(download.accept_file_with(|_| None));
+        assert!(matches!(
+            f.frame().0,
+            TransferFrame::Reject { serial: 2, .. }
+        ));
+        assert_eq!(download.status(), TransferStatus::Idle);
+
+        // More than the memory limit.
+        f.offer_down(3, "c.bin", 40, &[]);
+        download.read_offer(|_| ());
+        assert!(download.accept_memory(10));
+        assert!(matches!(
+            f.frame().0,
+            TransferFrame::Reject { serial: 3, .. }
+        ));
+        assert_eq!(
+            download.status(),
+            TransferStatus::Failed(TransferError::TooLarge)
+        );
+
+        // Several files into one file, at once and through a picker.
+        let several = OfferBody {
+            name: "set".to_string(),
+            files: ["set/a.bin", "set/b.bin"]
+                .into_iter()
+                .map(|name| FileEntry {
+                    name: name.to_string(),
+                    size: 1,
+                    modified: None,
+                })
+                .collect(),
+        };
+        let payload = crate::protocol::file_transfer::encode_offer(&several, &[]).unwrap();
+        for serial in [4, 5] {
+            f.engine.handle_frame(
+                DOWN,
+                TransferFrame::Offer {
+                    serial,
+                    meta_type: 0,
+                },
+                Bytes::from(payload.clone()),
+            );
+            download.read_offer(|_| ());
+            if serial == 4 {
+                assert!(download.accept_file(picked_path("several")));
+            } else {
+                assert!(download.accept_file_with(|_| panic!("not run for several files")));
+            }
+            assert!(matches!(f.frame().0, TransferFrame::Reject { .. }));
+            assert!(matches!(
+                download.status(),
+                TransferStatus::Failed(TransferError::Unsupported(_))
+            ));
+        }
+
+        // A withdrawn offer.
+        f.offer_down(6, "d.bin", 4, &[]);
+        download.read_offer(|_| ());
+        f.server_down(TransferFrame::Cancel { serial: 6 }, &[]);
+        assert!(!download.accept_memory(100));
+
+        assert_eq!(download.take_data().unwrap(), b"one");
+        f.no_frame();
+    }
+
+    #[test]
+    fn memory_data_goes_with_an_accept_into_a_file() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        receive(&f, &download, 1, b"one");
+        f.offer_down(2, "b.bin", 4, &[]);
+        download.read_offer(|_| ());
+        let path = picked_path("accepted_file");
+        assert!(download.accept_file(&path));
+        assert!(matches!(
+            f.frame().0,
+            TransferFrame::Accept { serial: 2, .. }
+        ));
+        assert!(download.take_data().is_none());
+        download.cancel();
+        assert_eq!(f.frame().0, TransferFrame::Cancel { serial: 2 });
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(feature = "rfd")]
+    #[test]
+    fn a_dialog_send_while_busy_does_not_run_config() {
+        let f = Fixture::connected();
+        let upload = f.upload::<()>();
+        assert!(upload.send_bytes(vec![1], "a.bin", ()));
+        f.offer();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let config = |dialog| {
+            ran.store(true, std::sync::atomic::Ordering::Relaxed);
+            dialog
+        };
+        assert!(!upload.send_file_with_dialog_config(config, ()));
+        assert!(!upload.send_files_with_dialog_config(config, "set", ()));
+        assert!(!ran.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(upload.status(), TransferStatus::Pending);
+        f.no_frame();
     }
 }

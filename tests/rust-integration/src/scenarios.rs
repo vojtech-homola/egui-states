@@ -687,8 +687,8 @@ fn file_transfers(state: &State) {
 }
 
 /// Uploads: the servers accept the typed endpoint's offers into memory, fail
-/// for the label "fail", and have no receiver on the other endpoint; they
-/// check the upload on command 44.
+/// or answer otherwise for the labels below, and have no receiver on the
+/// other endpoint; they check the uploads on command 44.
 fn uploads(state: &State) {
     use egui_states::{TransferError, TransferStatus};
     use egui_states_test_schema::transfers::TransferInfo;
@@ -712,6 +712,44 @@ fn uploads(state: &State) {
             &status,
             TransferStatus::Failed(TransferError::Receiver(message))
                 if message.contains("the test receiver refuses run 13")
+        ),
+        "{status:?}"
+    );
+    let send = |label: &str| {
+        let info = TransferInfo {
+            run: 14,
+            label: label.into(),
+        };
+        assert!(t.inputs.send_bytes(b"late".to_vec(), "late.bin", info));
+        uploaded(&t.inputs)
+    };
+    // A receiver that answers and then fails keeps its answer.
+    assert_eq!(send("accept-then-fail"), TransferStatus::Done);
+    assert_eq!(
+        send("reject-then-fail"),
+        TransferStatus::Failed(TransferError::Rejected("refused first".into()))
+    );
+    assert_eq!(
+        send("unanswered"),
+        TransferStatus::Failed(TransferError::Rejected("the offer was not answered".into()))
+    );
+    // A message that is not valid Unicode on a Python server still arrives,
+    // with a replacement character.
+    let status = send("surrogate");
+    assert!(
+        matches!(
+            &status,
+            TransferStatus::Failed(TransferError::Receiver(message)) if message.contains('\u{fffd}')
+        ),
+        "{status:?}"
+    );
+    // A long message arrives cut.
+    let status = send("long");
+    assert!(
+        matches!(
+            &status,
+            TransferStatus::Failed(TransferError::Receiver(message))
+                if message.len() <= 4096 && message.contains("xxxx") && message.ends_with('…')
         ),
         "{status:?}"
     );

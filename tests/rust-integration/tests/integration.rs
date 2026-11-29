@@ -33,12 +33,17 @@ fn scenario(scenario: &str) {
             "{unsendable:?}"
         );
     } else if scenario == "uploads" {
-        // The receiver that panics is logged once.
+        // Each receiver that panics is logged once, also after it answered.
         let refused = fixture.assert_no_errors_but("Upload root.transfers.inputs:");
-        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused.len(), 5, "{refused:?}");
         assert!(
-            refused[0].contains("panicked")
-                && refused[0].contains("the test receiver refuses run 13"),
+            refused.iter().all(|error| error.contains("panicked")),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .iter()
+                .any(|error| error.contains("the test receiver refuses run 13")),
             "{refused:?}"
         );
     } else {

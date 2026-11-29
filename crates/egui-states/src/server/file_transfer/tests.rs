@@ -781,6 +781,61 @@ fn a_receiver_that_returns_err_fails_the_upload_with_receiver() {
 }
 
 #[test]
+fn a_receiver_that_answers_and_then_fails_keeps_its_answer() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    let _receiver = peers.inputs.on_offer(|offer| -> crate::server::Result<()> {
+        match *offer.meta() {
+            1 => {
+                offer.accept_memory(16).unwrap();
+                Err("failed after the accept".into())
+            }
+            2 => {
+                offer.accept_memory(16).unwrap();
+                panic!("panicked after the accept, as the test expects");
+            }
+            3 => {
+                offer.reject("refused first");
+                Err("failed after the rejection".into())
+            }
+            _ => {
+                offer.reject("refused first");
+                panic!("panicked after the rejection, as the test expects");
+            }
+        }
+    });
+    assert_eq!(upload(&peers, 1), TransferStatus::Done);
+    assert_eq!(upload(&peers, 2), TransferStatus::Done);
+    let refused = TransferStatus::Failed(TransferError::Rejected("refused first".to_string()));
+    assert_eq!(upload(&peers, 3), refused);
+    assert_eq!(upload(&peers, 4), refused);
+}
+
+#[test]
+fn a_long_receiver_failure_reaches_the_client_cut() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    let _receiver = peers
+        .inputs
+        .on_offer(|_| -> crate::server::Result<()> { Err("é".repeat(10_000).into()) });
+    let status = upload(&peers, 0);
+    let TransferStatus::Failed(TransferError::Receiver(message)) = status else {
+        panic!("{status:?}");
+    };
+    assert!(
+        message.len() <= crate::protocol::MAX_FAILURE_MESSAGE,
+        "{}",
+        message.len()
+    );
+    assert!(message.starts_with("éé"), "{message}");
+    assert!(message.ends_with('…'), "{message}");
+}
+
+#[test]
 fn an_unanswered_offer_is_rejected_as_not_answered() {
     if crate::test_support::isolated() {
         return;

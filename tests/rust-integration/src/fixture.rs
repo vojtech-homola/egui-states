@@ -545,11 +545,24 @@ impl Fixture {
         }));
         callbacks.push(server.states.transfers.inputs.on_offer(|offer| {
             // The uploads scenario checks how the client sees a receiver
-            // that fails.
-            if offer.meta().label == "fail" {
-                panic!("the test receiver refuses run {}", offer.meta().run);
+            // that fails, or that answers and then fails.
+            match offer.meta().label.as_str() {
+                "fail" => panic!("the test receiver refuses run {}", offer.meta().run),
+                "accept-then-fail" => {
+                    offer.accept_memory(1024).unwrap();
+                    panic!("the test receiver fails after the accept");
+                }
+                "reject-then-fail" => {
+                    offer.reject("refused first");
+                    panic!("the test receiver fails after the rejection");
+                }
+                "unanswered" => {}
+                "surrogate" => panic!("the test receiver refuses \u{fffd}"),
+                "long" => panic!("{}", "x".repeat(10_000)),
+                _ => {
+                    offer.accept_memory(1024).unwrap();
+                }
             }
-            offer.accept_memory(1024).unwrap();
         }));
         let uploaded = Arc::new(Mutex::new(Vec::new()));
         let seen = uploaded.clone();
@@ -899,13 +912,25 @@ fn transfers(
 
 /// Command 44: the upload the client sent arrived with its metadata.
 fn check_uploads(uploaded: &Mutex<Vec<s::TransferHandle>>) {
+    // The first upload, and the one the receiver accepted before it failed.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while uploaded.lock().unwrap().is_empty() {
+    while uploaded.lock().unwrap().len() < 2 {
         assert!(Instant::now() < deadline, "upload callback missing");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let handle = uploaded.lock().unwrap()[0].clone();
+    let handles = uploaded.lock().unwrap().clone();
+    assert_eq!(handles.len(), 2);
+    let named = |name: &str| {
+        handles
+            .iter()
+            .find(|handle| handle.name() == name)
+            .unwrap_or_else(|| panic!("no upload {name}"))
+            .clone()
+    };
+    let handle = named("u.bin");
     assert_eq!(handle.status(), s::TransferStatus::Done);
-    assert_eq!(handle.name(), "u.bin");
     assert_eq!(handle.take_data().unwrap(), b"upload");
+    let handle = named("late.bin");
+    assert_eq!(handle.status(), s::TransferStatus::Done);
+    assert_eq!(handle.take_data().unwrap(), b"late");
 }
