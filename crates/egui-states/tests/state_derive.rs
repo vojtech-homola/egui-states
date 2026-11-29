@@ -1,7 +1,8 @@
 #![cfg(feature = "client")]
 
 use egui_states::{
-    ClientBuilder, Signal, State, Static, StaticAtomic, Value, ValueAtomic, ValueTake,
+    ClientBuilder, Request, RequestError, RequestStatus, Signal, State, Static, StaticAtomic,
+    Value, ValueAtomic, ValueTake,
 };
 
 #[egui_states::typed]
@@ -71,6 +72,8 @@ struct Initials {
     few_events: ValueTake<u8>,
     plain: Value<i32>,
     reset: Signal<()>,
+    save: Request<String>,
+    validate: Request<(u8, String), Mode>,
     forwarded: Forwarded,
     forwarded_queue: ForwardedQueue,
 }
@@ -92,4 +95,12 @@ fn init_options_set_the_client_values() {
     assert_eq!(state.queued.get(), 3);
     assert_eq!(state.plain.get(), 0);
     assert_eq!(state.forwarded.text.get(), "forwarded");
+
+    // Both request forms are derived; without a connection a send fails at once.
+    assert_eq!(state.save.status(), RequestStatus::Idle);
+    assert!(state.validate.send((1, "x".to_owned())));
+    assert_eq!(
+        state.validate.status(),
+        RequestStatus::Failed(RequestError::NotConnected)
+    );
 }

@@ -99,12 +99,13 @@ const QUEUE_HANDLES: [&str; 4] = ["Value", "ValueAtomic", "Signal", "ValueTake"]
 const INIT_HANDLES: [&str; 4] = ["Value", "ValueAtomic", "Static", "StaticAtomic"];
 
 /// The other state handles.
-const HANDLES: [&str; 10] = [
+const HANDLES: [&str; 11] = [
     "Value",
     "ValueAtomic",
     "Static",
     "StaticAtomic",
     "Signal",
+    "Request",
     "ValueTake",
     "MapState",
     "VecState",
@@ -265,6 +266,7 @@ fn field_initializer(field: &syn::Field, c: &syn::Ident) -> syn::Result<proc_mac
         "Static" => quote!(#c.add_static(#field_name, #initial)),
         "StaticAtomic" => quote!(#c.static_atomic(#field_name, #initial)),
         "Signal" => quote!(#c.signal(#field_name)),
+        "Request" => quote!(#c.request(#field_name)),
         "ValueTake" => quote!(#c.value_take(#field_name)),
         "Image" => quote!(#c.image(#field_name)),
         "ImageMulti" => quote!(#c.image_multi(#field_name)),

@@ -167,7 +167,8 @@ pub fn atomic(input: TokenStream) -> TokenStream {
 ///   time: a value that depends on the environment, the clock, or the target
 ///   platform would differ between the server and the client.
 ///
-/// Options can be combined in one attribute, `#[state(a, b)]`.
+/// Options can be combined in one attribute, `#[state(a, b)]`. A `Request`
+/// takes none of them: it carries one request at a time.
 ///
 /// ```ignore
 /// #[derive(egui_states::State)]
@@ -179,6 +180,7 @@ pub fn atomic(input: TokenStream) -> TokenStream {
 ///     clicks: Signal<u32>,
 ///     #[state(queue = 20)]
 ///     events: ValueTake<String>,
+///     validate: Request<String, bool>,
 ///     #[state(init = 0.5)]
 ///     gain: Value<f32>,
 ///     #[state(init = "ready")]

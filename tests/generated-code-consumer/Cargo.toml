@@ -99,6 +99,11 @@ path = "src/bin/state-queue-image.rs"
 required-features = ["invalid"]
 
 [[bin]]
+name = "state-queue-request"
+path = "src/bin/state-queue-request.rs"
+required-features = ["invalid"]
+
+[[bin]]
 name = "state-init-wrong-kind"
 path = "src/bin/state-init-wrong-kind.rs"
 required-features = ["invalid"]
