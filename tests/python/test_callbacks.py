@@ -918,3 +918,54 @@ def test_a_request_failure_that_cannot_be_sent_is_reported_and_replaced(
     assert server.failures == [(2, "the failure could not be sent")]
     assert [type(error.__cause__) for error in errors] == [TypeError]
     errors.clear()
+
+
+def test_concurrent_request_handler_changes_leave_the_native_flag_in_step(
+    local_bundle: tuple[StatesServer, State, list[Exception]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _server, states, _errors = local_bundle
+    echo = states.integration.echo
+    native = echo._server
+    entered = threading.Event()
+    resume = threading.Event()
+    flags: list[bool] = []
+
+    class Pausing:
+        """Holds the first flag change until ``resume`` is set."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(native, name)
+
+        @staticmethod
+        def request_set_handler(value_id: int, has_handler: bool) -> None:
+            if not entered.is_set():
+                entered.set()
+                assert resume.wait(5)
+            flags.append(has_handler)
+            native.request_set_handler(value_id, has_handler)
+
+    monkeypatch.setattr(echo, "_server", Pausing())
+
+    def handler(text: str) -> str:
+        return text
+
+    remover = threading.Thread(target=echo.on_request, args=(None,))
+    remover.start()
+    assert entered.wait(5)
+    setter_started = threading.Event()
+
+    def install() -> None:
+        setter_started.set()
+        echo.on_request(handler)
+
+    setter = threading.Thread(target=install)
+    setter.start()
+    assert setter_started.wait(5)
+    # The setter waits for the removal to finish instead of overtaking it.
+    time.sleep(0.05)
+    resume.set()
+    remover.join(5)
+    setter.join(5)
+    assert echo._handler is handler
+    assert flags == [False, True]

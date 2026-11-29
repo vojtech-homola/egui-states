@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import operator
 import os
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Buffer, Callable, Iterator, Sequence
 from typing import Any, Final, SupportsIndex, overload
@@ -423,6 +424,8 @@ class _RequestBase[R](_CallbackBase):
         self._request_id = request_id
         self._answer_id = answer_id
         self._handler: Callable[..., R] | None = None
+        # Keeps the handler and the native "has handler" flag in step.
+        self._handler_lock = threading.Lock()
 
     def _initialize(self, name: str, types: list[PyObjectType]) -> None:
         request = emp if self._request_id is None else types[self._request_id]
@@ -433,8 +436,9 @@ class _RequestBase[R](_CallbackBase):
         del self._answer_id
 
     def _set_handler(self, handler: Callable[..., R] | None) -> None:
-        self._handler = handler
-        self._server.request_set_handler(self._value_id, handler is not None)
+        with self._handler_lock:
+            self._handler = handler
+            self._server.request_set_handler(self._value_id, handler is not None)
 
     def _serve(self, args: tuple[Any, ...]) -> None:
         """Run the handler for the request a worker delivers and send its result.
