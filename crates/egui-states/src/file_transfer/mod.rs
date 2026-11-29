@@ -30,7 +30,7 @@ use serde::{Serialize, de::DeserializeOwned};
 #[cfg(any(feature = "client", feature = "server"))]
 use crate::typed::Typed;
 
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 pub use shared::TransferHandle;
 
 /// The window of the default profile, `TransferProfile::Balanced`.
@@ -150,9 +150,12 @@ pub(crate) fn meta_type_id<M: Typed>() -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransferStatus {
-    /// Nothing to show: nothing sent yet, or the result was cleared or
-    /// cancelled. Client endpoints only.
+    /// Nothing to show: nothing sent or offered yet, or the result was
+    /// cleared, cancelled, rejected or withdrawn. Client endpoints only.
     Idle,
+    /// The server offers a transfer that is not answered yet; read it with
+    /// `Download::read_offer`. Client `Download` only.
+    Offered,
     /// Waiting for a file to be picked, for the other side's answer or first
     /// data, or behind a transfer of another endpoint.
     Pending,

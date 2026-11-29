@@ -10,7 +10,7 @@
 #![cfg_attr(not(feature = "client"), allow(dead_code))]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -19,6 +19,7 @@ use crate::file_transfer::shared::TransferShared;
 use crate::file_transfer::{TransferError, TransferProgress, TransferStatus};
 
 pub(crate) const IDLE: u8 = 0;
+pub(crate) const OFFERED: u8 = 1;
 pub(crate) const PENDING: u8 = 2;
 pub(crate) const RUNNING: u8 = 3;
 pub(crate) const DONE: u8 = 4;
@@ -28,6 +29,10 @@ pub(crate) struct EndpointView {
     /// The status kind, read without a lock. Every change is made while the
     /// slot is locked, and stored after the error it reports.
     kind: AtomicU8,
+    /// The key of the transfer shown while `Offered`.
+    offer_key: AtomicU64,
+    /// The key of the offer last handed to `read_offer`, or [`NO_KEY`].
+    read_key: AtomicU64,
     slot: Mutex<ViewSlot>,
     repaint: Option<Repaint>,
 }
@@ -38,7 +43,13 @@ struct ViewSlot {
     shown: Option<Arc<TransferShared>>,
     /// The error of `Failed`, set before the kind is stored.
     error: Option<TransferError>,
+    /// The data of a download accepted into memory, until it is taken,
+    /// cleared or replaced by the next accept; a new offer leaves it.
+    data: Option<Vec<u8>>,
 }
+
+/// No offer was read.
+pub(crate) const NO_KEY: u64 = u64::MAX;
 
 impl ViewSlot {
     fn shows(&self, shared: &TransferShared) -> bool {
@@ -52,6 +63,8 @@ impl EndpointView {
     pub(crate) fn new(repaint: Option<Repaint>) -> Arc<Self> {
         Arc::new(Self {
             kind: AtomicU8::new(IDLE),
+            offer_key: AtomicU64::new(NO_KEY),
+            read_key: AtomicU64::new(NO_KEY),
             slot: Mutex::new(ViewSlot::default()),
             repaint,
         })
@@ -84,6 +97,56 @@ impl EndpointView {
             self.store(&mut slot, kind);
         }
         self.repaint();
+    }
+
+    /// Shows the offer `shared`, replacing what was shown; memory data
+    /// stays.
+    pub(crate) fn show_offer(&self, shared: &Arc<TransferShared>) {
+        {
+            let mut slot = self.slot.lock();
+            slot.shown = Some(shared.clone());
+            self.offer_key.store(shared.key, Ordering::Release);
+            self.store(&mut slot, OFFERED);
+        }
+        self.repaint();
+    }
+
+    /// Moves to `kind` if `shared` is shown: a download is accepted, or its
+    /// destination is being picked.
+    pub(crate) fn set_kind_for(&self, shared: &TransferShared, kind: u8) {
+        let changed = {
+            let mut slot = self.slot.lock();
+            slot.shows(shared) && self.store(&mut slot, kind)
+        };
+        if changed {
+            self.repaint();
+        }
+    }
+
+    pub(crate) fn offer_key(&self) -> u64 {
+        self.offer_key.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn read_key(&self) -> u64 {
+        self.read_key.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_read_key(&self, key: u64) {
+        self.read_key.store(key, Ordering::Release);
+    }
+
+    /// Keeps the data of a download accepted into memory.
+    pub(crate) fn store_data(&self, data: Vec<u8>) {
+        self.slot.lock().data = Some(data);
+    }
+
+    pub(crate) fn take_data(&self) -> Option<Vec<u8>> {
+        self.slot.lock().data.take()
+    }
+
+    pub(crate) fn drop_data(&self) {
+        let data = self.slot.lock().data.take();
+        drop(data);
     }
 
     /// Goes to `Idle` if `shared` is shown.
@@ -131,8 +194,8 @@ impl EndpointView {
         self.store(&mut slot, kind);
     }
 
-    /// Forgets a finished result and returns to `Idle`. Does nothing
-    /// otherwise; returns whether it cleared.
+    /// Forgets a finished result, and data not taken yet, and returns to
+    /// `Idle`. Does nothing otherwise; returns whether it cleared.
     pub(crate) fn clear(&self) -> bool {
         if !matches!(self.kind(), DONE | FAILED) {
             return false;
@@ -143,6 +206,7 @@ impl EndpointView {
                 return false;
             }
             slot.shown = None;
+            slot.data = None;
             self.store(&mut slot, IDLE);
         }
         self.repaint();
@@ -153,6 +217,7 @@ impl EndpointView {
         loop {
             match self.kind() {
                 IDLE => return TransferStatus::Idle,
+                OFFERED => return TransferStatus::Offered,
                 PENDING => return TransferStatus::Pending,
                 RUNNING => return TransferStatus::Running,
                 DONE => return TransferStatus::Done,

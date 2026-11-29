@@ -759,10 +759,12 @@ impl StatesCreator for StatesCreatorClient {
             meta_type_id::<M>(),
             DOWNLOAD_HASH_ID,
         );
-        self.val
+        let view = self
+            .val
             .transfers
-            .register(id, Role::Receive, meta_type_id::<M>());
-        Download::new(id, self.val.transfers.clone())
+            .register(id, Role::Receive, meta_type_id::<M>())
+            .expect("a client endpoint has a view");
+        Download::new(id, self.val.transfers.clone(), view)
     }
 
     fn queue<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {

@@ -51,7 +51,26 @@ fn uploaded(upload: &crate::Upload<u32>) -> TransferStatus {
     })
 }
 
-fn finished(handle: &crate::TransferHandle) -> TransferStatus {
+/// Waits for an offer on the client's download endpoint and reads it.
+fn offered<M: crate::TransferMeta, R>(
+    download: &crate::Download<M>,
+    f: impl FnOnce(&crate::DownloadOffer<M>) -> R,
+) -> R {
+    wait("offer", || {
+        (download.status() == TransferStatus::Offered).then_some(())
+    });
+    download.read_offer(f).expect("the offer waits")
+}
+
+/// Waits until the client's download endpoint is no longer busy and returns
+/// how its transfer ended.
+fn downloaded<M: crate::TransferMeta>(download: &crate::Download<M>) -> TransferStatus {
+    wait("download end", || {
+        (!download.is_busy()).then(|| download.status())
+    })
+}
+
+fn finished(handle: &super::TransferHandle) -> TransferStatus {
     wait("transfer end", || {
         handle.is_finished().then(|| handle.status())
     })
@@ -134,14 +153,22 @@ fn bytes_travel_both_ways() {
         .files
         .send_bytes(payload.clone(), "a.bin", &(), false, None)
         .unwrap();
-    let offer = wait("offer", || peers.states.files.take_offer());
-    assert_eq!(offer.name(), "a.bin");
-    assert_eq!(offer.total_size(), Some(payload.len() as u64));
-    let received = offer.accept_memory(u64::MAX);
+    let files = &peers.states.files;
+    let (name, total) = offered(files, |offer| {
+        (offer.name().to_string(), offer.total_size())
+    });
+    assert_eq!(name, "a.bin");
+    assert_eq!(total, Some(payload.len() as u64));
+    assert!(files.accept_memory(u64::MAX));
     sent.wait(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(finished(&received), TransferStatus::Done);
-    assert_eq!(received.take_data().unwrap(), payload);
-    assert_eq!(received.progress().files_done, 1);
+    assert_eq!(downloaded(files), TransferStatus::Done);
+    assert_eq!(files.take_data().unwrap(), payload);
+    assert_eq!(files.progress().files_done, 1);
+    // The data goes once; the status stays until it is cleared.
+    assert!(files.take_data().is_none());
+    assert_eq!(files.status(), TransferStatus::Done);
+    files.clear();
+    assert_eq!(files.status(), TransferStatus::Idle);
 
     // Upload: the server has no receiver yet, so the offer is rejected.
     let inputs = &peers.states.inputs;
@@ -185,13 +212,16 @@ fn a_busy_endpoint_refuses_or_waits() {
     let waiter = thread::spawn(move || {
         files.send_bytes(vec![2], "c", &(), true, Some(Duration::from_secs(10)))
     });
-    wait("offer", || peers.states.files.take_offer()).accept_memory(10);
+    let files = &peers.states.files;
+    offered(files, |_| ());
+    assert!(files.accept_memory(10));
     assert_eq!(finished(&first), TransferStatus::Done);
     let second = waiter.join().unwrap().unwrap();
-    let data = wait("second offer", || peers.states.files.take_offer()).accept_memory(1);
+    offered(files, |_| ());
+    assert!(files.accept_memory(1));
     second.wait(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(finished(&data), TransferStatus::Done);
-    assert_eq!(data.take_data().unwrap(), vec![2]);
+    assert_eq!(downloaded(files), TransferStatus::Done);
+    assert_eq!(files.take_data().unwrap(), vec![2]);
 
     // A client upload while busy is refused and leaves the status alone.
     crate::bench_support_test::discard(&peers.inputs);
@@ -214,9 +244,12 @@ fn cancel_and_disconnect_fail_transfers_on_both_sides() {
         .files
         .send_bytes(vec![0; size], "big", &(), false, None)
         .unwrap();
-    let received = wait("offer", || peers.states.files.take_offer()).accept_memory(u64::MAX);
-    wait("progress", || (received.progress().done > 0).then_some(()));
-    received.cancel();
+    let files = &peers.states.files;
+    offered(files, |_| ());
+    assert!(files.accept_memory(u64::MAX));
+    wait("progress", || (files.progress().done > 0).then_some(()));
+    files.cancel();
+    assert_eq!(files.status(), TransferStatus::Idle);
     assert!(matches!(
         finished(&sent),
         TransferStatus::Failed(TransferError::Cancelled { by_peer: true, .. })
@@ -226,19 +259,16 @@ fn cancel_and_disconnect_fail_transfers_on_both_sides() {
         .files
         .send_bytes(vec![0; size], "big", &(), false, None)
         .unwrap();
-    let received = wait("offer", || peers.states.files.take_offer()).accept_memory(u64::MAX);
-    wait("progress", || (received.progress().done > 0).then_some(()));
+    offered(files, |_| ());
+    assert!(files.accept_memory(u64::MAX));
+    wait("progress", || (files.progress().done > 0).then_some(()));
     peers.reconnect();
     assert_eq!(
         finished(&sent),
         TransferStatus::Failed(TransferError::Disconnected)
     );
     assert_eq!(
-        finished(&received),
-        TransferStatus::Failed(TransferError::Disconnected)
-    );
-    assert_eq!(
-        peers.states.files.last().unwrap().status(),
+        downloaded(files),
         TransferStatus::Failed(TransferError::Disconnected)
     );
 
@@ -247,10 +277,11 @@ fn cancel_and_disconnect_fail_transfers_on_both_sides() {
         .files
         .send_bytes(vec![5; 100], "again", &(), false, None)
         .unwrap();
-    let received = wait("offer", || peers.states.files.take_offer()).accept_memory(100);
+    offered(files, |_| ());
+    assert!(files.accept_memory(100));
     again.wait(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(finished(&received), TransferStatus::Done);
-    assert_eq!(received.take_data().unwrap(), vec![5; 100]);
+    assert_eq!(downloaded(files), TransferStatus::Done);
+    assert_eq!(files.take_data().unwrap(), vec![5; 100]);
 }
 
 #[test]
@@ -340,16 +371,15 @@ fn files_are_saved_with_their_names_and_times() {
         .files
         .send_file(source.join("run/a.bin"), None, &(), false, None)
         .unwrap();
-    let offer = wait("offer", || peers.states.files.take_offer());
-    assert_eq!(offer.name(), "a.bin");
-    assert_eq!(
-        offer.files()[0].modified(),
-        Some(time),
-        "the offer carries the time"
-    );
-    let received = offer.accept_file(target.join("saved.bin"));
+    let files = &peers.states.files;
+    let (name, modified) = offered(files, |offer| {
+        (offer.name().to_string(), offer.files()[0].modified())
+    });
+    assert_eq!(name, "a.bin");
+    assert_eq!(modified, Some(time), "the offer carries the time");
+    assert!(files.accept_file(target.join("saved.bin")));
     sent.wait(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(finished(&received), TransferStatus::Done);
+    assert_eq!(downloaded(files), TransferStatus::Done);
     assert_eq!(
         std::fs::read(target.join("saved.bin")).unwrap(),
         data(700_000)
@@ -371,16 +401,15 @@ fn files_are_saved_with_their_names_and_times() {
         .files
         .send_files(&paths, "run", Some(&source), &(), false, None)
         .unwrap();
-    let offer = wait("offer", || peers.states.files.take_offer());
-    assert_eq!(offer.files().len(), 3);
-    let received = offer.accept_dir(target.join("copy"));
+    assert_eq!(offered(files, |offer| offer.files().len()), 3);
+    assert!(files.accept_dir(target.join("copy")));
     sent.wait(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(finished(&received), TransferStatus::Done);
+    assert_eq!(downloaded(files), TransferStatus::Done);
     assert_eq!(
         listing(&target.join("copy")),
         ["run/a.bin", "run/empty", "run/frames/0001.raw"]
     );
-    assert_eq!(received.progress().files_done, 3);
+    assert_eq!(files.progress().files_done, 3);
     assert_eq!(
         std::fs::read(target.join("copy/run/frames/0001.raw")).unwrap(),
         data(5)
@@ -391,9 +420,10 @@ fn files_are_saved_with_their_names_and_times() {
         .files
         .send_files(&paths, "run", Some(&source), &(), false, None)
         .unwrap();
-    let refused = wait("offer", || peers.states.files.take_offer()).accept_file(target.join("x"));
+    offered(files, |_| ());
+    assert!(files.accept_file(target.join("x")));
     assert!(matches!(
-        refused.status(),
+        files.status(),
         TransferStatus::Failed(TransferError::Unsupported(_))
     ));
     assert!(matches!(
@@ -427,21 +457,22 @@ fn pickers_run_off_the_calling_thread() {
         .files
         .send_bytes(data(1000), "a.bin", &(), false, None)
         .unwrap();
-    let offer = wait("offer", || peers.states.files.take_offer());
+    let files = &peers.states.files;
+    offered(files, |_| ());
     let (release, released) = std::sync::mpsc::channel::<()>();
     let path = target.join("picked.bin");
-    let handle = offer.accept_file_with(move |offer| {
+    assert!(files.accept_file_with(move |offer| {
         assert_eq!(offer.name(), "a.bin");
         released.recv().unwrap();
         Some(path)
-    });
-    assert_eq!(handle.status(), TransferStatus::Pending);
-    assert!(
-        peers.states.files.last().is_some(),
-        "last() shows the picking transfer"
-    );
+    }));
+    assert_eq!(files.status(), TransferStatus::Pending);
+    assert_eq!(files.name(), "a.bin");
+    // The offer is being answered: it cannot be read or answered again.
+    assert!(files.read_offer(|_| ()).is_none());
+    assert!(!files.accept_memory(10));
     release.send(()).unwrap();
-    assert_eq!(finished(&handle), TransferStatus::Done);
+    assert_eq!(downloaded(files), TransferStatus::Done);
     sent.wait(Some(Duration::from_secs(10))).unwrap();
     assert_eq!(
         std::fs::read(target.join("picked.bin")).unwrap(),
@@ -453,14 +484,9 @@ fn pickers_run_off_the_calling_thread() {
         .files
         .send_bytes(data(10), "b.bin", &(), false, None)
         .unwrap();
-    let handle = wait("offer", || peers.states.files.take_offer()).accept_dir_with(|_| None);
-    assert_eq!(
-        finished(&handle),
-        TransferStatus::Failed(TransferError::Cancelled {
-            by_peer: false,
-            reason: None
-        })
-    );
+    offered(files, |_| ());
+    assert!(files.accept_dir_with(|_| None));
+    assert_eq!(downloaded(files), TransferStatus::Idle);
     assert_eq!(
         sent.wait(Some(Duration::from_secs(10))).unwrap_err(),
         TransferError::Rejected("cancelled by user".to_string())
@@ -484,12 +510,13 @@ fn a_cancelled_download_leaves_no_partial_file() {
         .files
         .send_file(source.join("big.bin"), None, &(), false, None)
         .unwrap();
-    let received =
-        wait("offer", || peers.states.files.take_offer()).accept_file(target.join("big.bin"));
-    wait("progress", || (received.progress().done > 0).then_some(()));
+    let files = &peers.states.files;
+    offered(files, |_| ());
+    assert!(files.accept_file(target.join("big.bin")));
+    wait("progress", || (files.progress().done > 0).then_some(()));
     sent.cancel_with("enough");
     assert_eq!(
-        finished(&received),
+        downloaded(files),
         TransferStatus::Failed(TransferError::Cancelled {
             by_peer: true,
             reason: Some("enough".to_string())
@@ -504,14 +531,14 @@ fn a_cancelled_download_leaves_no_partial_file() {
         .send_file(source.join("small.bin"), None, &(), false, None)
         .unwrap();
     std::fs::write(source.join("small.bin"), data(50)).unwrap();
-    let received =
-        wait("offer", || peers.states.files.take_offer()).accept_file(target.join("small.bin"));
+    offered(files, |_| ());
+    assert!(files.accept_file(target.join("small.bin")));
     assert!(matches!(
         sent.wait(Some(Duration::from_secs(10))).unwrap_err(),
         TransferError::Io(_)
     ));
     assert!(matches!(
-        finished(&received),
+        downloaded(files),
         TransferStatus::Failed(TransferError::Io(_))
     ));
     wait("cleanup", || listing(&target).is_empty().then_some(()));
@@ -961,7 +988,8 @@ fn browser_downloads_stream_over_tls() {
         .files
         .send_bytes(payload.clone(), "a.bin", &(), false, None)
         .unwrap();
-    let received = wait("offer", || peers.states.files.take_offer()).accept_browser(false);
+    offered(&peers.states.files, |_| ());
+    assert!(peers.states.files.accept_browser(false));
     let download = downloads.recv_timeout(Duration::from_secs(10)).unwrap();
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
@@ -976,7 +1004,7 @@ fn browser_downloads_stream_over_tls() {
     );
     assert!(body == payload, "the body differs from the payload");
     sent.wait(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(finished(&received), TransferStatus::Done);
+    assert_eq!(downloaded(&peers.states.files), TransferStatus::Done);
 }
 
 #[test]
@@ -994,7 +1022,8 @@ fn browser_downloads_stream_over_http() {
         .files
         .send_bytes(payload.clone(), "ünï a.bin", &(), false, None)
         .unwrap();
-    let received = wait("offer", || peers.states.files.take_offer()).accept_browser(false);
+    offered(&peers.states.files, |_| ());
+    assert!(peers.states.files.accept_browser(false));
     let download = next();
     assert_eq!(download.name, "ünï a.bin");
     // A HEAD does not use the ticket up.
@@ -1010,8 +1039,8 @@ fn browser_downloads_stream_over_http() {
         header(&headers, "content-disposition").contains("filename*=UTF-8''%C3%BCn%C3%AF%20a.bin")
     );
     sent.wait(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(finished(&received), TransferStatus::Done);
-    assert_eq!(received.progress().done, payload.len() as u64);
+    assert_eq!(downloaded(&peers.states.files), TransferStatus::Done);
+    assert_eq!(peers.states.files.progress().done, payload.len() as u64);
     // A ticket works once, and unknown paths are not found.
     assert_eq!(http(peers.port, "GET", &path(&download)).0, 404);
     assert_eq!(http(peers.port, "GET", "/other").0, 404);
@@ -1026,7 +1055,8 @@ fn browser_downloads_stream_over_http() {
         .files
         .send_files(&paths, "run", Some(&source), &(), false, None)
         .unwrap();
-    let received = wait("offer", || peers.states.files.take_offer()).accept_browser(false);
+    offered(&peers.states.files, |_| ());
+    assert!(peers.states.files.accept_browser(false));
     let first = next();
     assert_eq!(first.name, "run_a.txt");
     assert_eq!(http(peers.port, "GET", &path(&first)).2, b"alpha");
@@ -1034,15 +1064,16 @@ fn browser_downloads_stream_over_http() {
     assert_eq!(second.name, "run_b.txt");
     assert_eq!(http(peers.port, "GET", &path(&second)).2, b"beta");
     sent.wait(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(finished(&received), TransferStatus::Done);
-    assert_eq!(received.progress().files_done, 2);
+    assert_eq!(downloaded(&peers.states.files), TransferStatus::Done);
+    assert_eq!(peers.states.files.progress().files_done, 2);
 
     // Several files as one zip.
     let sent = peers
         .files
         .send_files(&paths, "run", Some(&source), &(), false, None)
         .unwrap();
-    let received = wait("offer", || peers.states.files.take_offer()).accept_browser(true);
+    offered(&peers.states.files, |_| ());
+    assert!(peers.states.files.accept_browser(true));
     let bundle = next();
     assert_eq!(bundle.name, "run.zip");
     let (status, headers, body) = http(peers.port, "GET", &path(&bundle));
@@ -1051,7 +1082,7 @@ fn browser_downloads_stream_over_http() {
     assert_eq!(header(&headers, "content-length"), body.len().to_string());
     assert_eq!(&body[..2], b"PK");
     sent.wait(Some(Duration::from_secs(10))).unwrap();
-    assert_eq!(finished(&received), TransferStatus::Done);
+    assert_eq!(downloaded(&peers.states.files), TransferStatus::Done);
     let zip = source.join("bundle.zip");
     std::fs::write(&zip, &body).unwrap();
     let script = "import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nprint(sorted((i.filename, z.read(i).decode()) for i in z.infolist()))\n";
@@ -1109,7 +1140,8 @@ fn stopped_browser_cancels_the_download<S: std::io::Read + std::io::Write>(
         .files
         .send_bytes(vec![0; 64 * 1024 * 1024], "big.bin", &(), false, None)
         .unwrap();
-    let received = wait("offer", || peers.states.files.take_offer()).accept_browser(false);
+    offered(&peers.states.files, |_| ());
+    assert!(peers.states.files.accept_browser(false));
     let download = downloads.recv_timeout(Duration::from_secs(10)).unwrap();
     {
         let mut stream = connect(peers.port);
@@ -1132,7 +1164,7 @@ fn stopped_browser_cancels_the_download<S: std::io::Read + std::io::Write>(
         })
     );
     assert_eq!(
-        finished(&received),
+        downloaded(&peers.states.files),
         TransferStatus::Failed(TransferError::Cancelled {
             by_peer: true,
             reason
@@ -1155,7 +1187,8 @@ fn a_streaming_download_leaves_room_for_new_connections() {
         .files
         .send_bytes(vec![0; 64 * 1024 * 1024], "big.bin", &(), false, None)
         .unwrap();
-    let _received = wait("offer", || peers.states.files.take_offer()).accept_browser(false);
+    offered(&peers.states.files, |_| ());
+    assert!(peers.states.files.accept_browser(false));
     let download = downloads.recv_timeout(Duration::from_secs(10)).unwrap();
     let connect = || std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, peers.port)).unwrap();
 
@@ -1187,7 +1220,7 @@ fn a_streaming_download_leaves_room_for_new_connections() {
 
 /// Waits until only `holders` still hold the transfer: the callback workers
 /// let go of a finished transfer once its event is delivered.
-fn released(handle: &crate::TransferHandle, holders: usize) {
+fn released(handle: &super::TransferHandle, holders: usize) {
     wait("release", || {
         (std::sync::Arc::strong_count(&handle.shared) == holders).then_some(())
     });
@@ -1211,7 +1244,8 @@ fn connect_callbacks_all_run_and_release_the_transfer() {
         .files
         .send_bytes(vec![1; 10], "a", &(), false, None)
         .unwrap();
-    wait("offer", || peers.states.files.take_offer()).accept_memory(10);
+    offered(&peers.states.files, |_| ());
+    assert!(peers.states.files.accept_memory(10));
     sent.wait(Some(Duration::from_secs(10))).unwrap();
     wait("callbacks", || {
         (names.lock().unwrap().len() == 2).then_some(())
@@ -1226,7 +1260,8 @@ fn connect_callbacks_all_run_and_release_the_transfer() {
         .files
         .send_bytes(vec![1; 10], "b", &(), false, None)
         .unwrap();
-    wait("offer", || peers.states.files.take_offer()).accept_memory(10);
+    offered(&peers.states.files, |_| ());
+    assert!(peers.states.files.accept_memory(10));
     sent.wait(Some(Duration::from_secs(10))).unwrap();
     released(&sent, 2);
     assert_eq!(names.lock().unwrap().len(), 2);

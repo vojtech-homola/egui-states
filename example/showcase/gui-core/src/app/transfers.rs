@@ -1,17 +1,19 @@
-use egui_states::{TransferHandle, TransferProgress, TransferStatus};
+use egui_states::{TransferProgress, TransferStatus};
 
 use super::ViewState;
 
-/// Takes the server's offers; called every frame, so an offer is answered
-/// while this section is collapsed, too.
+/// Reads the note of the server's offer; called every frame, so the note is
+/// kept while this section is collapsed, too. The offer itself waits on the
+/// endpoint until the user answers it.
 pub(super) fn poll_offers(state: &mut ViewState) {
-    let Some(offer) = state.schema.transfers.download.take_offer() else {
-        return;
-    };
-    state.last_offer_note = offer.meta().note.clone();
-    // A native client asks where to save the file; a browser hands it to its
-    // download manager.
-    offer.accept_with_dialog();
+    if let Some(note) = state
+        .schema
+        .transfers
+        .download
+        .read_offer(|offer| offer.meta().note.clone())
+    {
+        state.last_offer_note = note;
+    }
 }
 
 pub(super) fn show_transfers(ui: &mut egui::Ui, state: &mut ViewState) {
@@ -28,7 +30,29 @@ pub(super) fn show_transfers(ui: &mut egui::Ui, state: &mut ViewState) {
         if !state.last_offer_note.is_empty() {
             ui.label(format!("offer note: {}", state.last_offer_note));
         }
-        show_handle(ui, t.download.last());
+        let download = &t.download;
+        download.read_offer(|offer| {
+            ui.horizontal(|ui| {
+                let mebibytes = offer.total_size().unwrap_or(0) / (1024 * 1024);
+                ui.label(format!("offered: {} ({mebibytes} MiB)", offer.name()));
+                // A native client asks where to save the file; a browser
+                // hands it to its download manager.
+                if ui.button("save…").clicked() {
+                    download.accept_with_dialog();
+                }
+                if ui.button("reject").clicked() {
+                    download.reject("rejected in the GUI");
+                }
+            });
+        });
+        show_status(
+            ui,
+            &download.name(),
+            download.status(),
+            || download.progress(),
+            || download.cancel(),
+            || download.clear(),
+        );
 
         ui.separator();
 
@@ -61,37 +85,6 @@ pub(super) fn show_transfers(ui: &mut egui::Ui, state: &mut ViewState) {
     });
 }
 
-fn show_handle(ui: &mut egui::Ui, handle: Option<TransferHandle>) {
-    let Some(handle) = handle else {
-        ui.label("no transfer yet");
-        return;
-    };
-    ui.horizontal(|ui| {
-        ui.label(handle.name());
-        match handle.status() {
-            TransferStatus::Pending => {
-                ui.label("waiting");
-            }
-            TransferStatus::Running => {
-                let progress = handle.progress();
-                ui.add(
-                    egui::ProgressBar::new(progress.fraction().unwrap_or(0.0)).show_percentage(),
-                );
-                if ui.button("cancel").clicked() {
-                    handle.cancel();
-                }
-            }
-            TransferStatus::Done => {
-                ui.label("done");
-            }
-            TransferStatus::Failed(error) => {
-                ui.label(format!("failed: {error}"));
-            }
-            _ => {}
-        }
-    });
-}
-
 /// Shows where an endpoint stands, with a button to stop a transfer or to
 /// dismiss its result.
 fn show_status(
@@ -107,6 +100,9 @@ fn show_status(
             TransferStatus::Idle => {
                 ui.label("idle");
                 return;
+            }
+            TransferStatus::Offered => {
+                ui.label(format!("{name}: offered"));
             }
             TransferStatus::Pending => {
                 ui.label(format!("{name}: waiting"));
@@ -126,7 +122,7 @@ fn show_status(
             _ => {}
         }
         match status {
-            TransferStatus::Pending | TransferStatus::Running => {
+            TransferStatus::Offered | TransferStatus::Pending | TransferStatus::Running => {
                 if ui.button("cancel").clicked() {
                     cancel();
                 }

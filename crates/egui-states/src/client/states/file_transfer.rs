@@ -11,22 +11,55 @@ use crate::file_transfer::shared::TransferShared;
 use crate::file_transfer::sink::Sink;
 use crate::file_transfer::source::Source;
 use crate::file_transfer::view::{self, EndpointView};
-use crate::file_transfer::{
-    TransferError, TransferHandle, TransferMeta, TransferProgress, TransferStatus,
-};
+use crate::file_transfer::{TransferError, TransferMeta, TransferProgress, TransferStatus};
 use crate::protocol::file_transfer::{AcceptMode, FileEntry, OfferBody, RejectKind};
 
 /// An endpoint that receives files from the server.
 ///
-/// The server sends a file, a set of files or a buffer as an offer. Take the
-/// offer with [`Self::take_offer`] in `update` and decide where the data goes;
-/// nothing is sent until the offer is accepted. `M` is the type of the
-/// metadata that comes with each offer, `()` for none. The endpoint carries at
-/// most one unfinished transfer at a time.
+/// The endpoint itself is the transfer. The server sends a file, a set of
+/// files or a buffer as an offer, and the status becomes
+/// [`TransferStatus::Offered`]. Look at it with [`Self::read_offer`] and
+/// decide where the data goes; nothing is sent until the offer is accepted.
+/// The offer stays with the endpoint: nothing has to be kept across frames,
+/// and an offer is never answered by dropping something.
+///
+/// ```no_run
+/// # fn ui(ui: &mut egui::Ui, download: &egui_states::Download) {
+/// download.read_offer(|offer| {
+///     ui.label(offer.name());
+///     if ui.button("save").clicked() {
+///         download.accept_memory(1 << 20);
+///     }
+///     if ui.button("no").clicked() {
+///         download.reject("not now");
+///     }
+/// });
+/// if let egui_states::TransferStatus::Running = download.status() {
+///     ui.add(egui::ProgressBar::new(download.progress().fraction().unwrap_or(0.0)));
+/// }
+/// if let Some(data) = download.take_data() {
+///     ui.label(format!("{} bytes", data.len()));
+/// }
+/// # }
+/// ```
+///
+/// Every accept and [`Self::reject`] answers the offer last read with
+/// `read_offer`, and returns `false` without effect when there is none, when
+/// that offer is gone (withdrawn, replaced, or answered already), or while a
+/// destination is being picked. A rejected or withdrawn offer returns to
+/// [`TransferStatus::Idle`]; [`Self::cancel`] stops a transfer in any busy
+/// state and [`Self::clear`] forgets a finished one. Reading the status is
+/// one atomic load, and any change of it requests a repaint.
+///
+/// `M` is the type of the metadata that comes with each offer, `()` for
+/// none. The endpoint carries at most one unfinished transfer at a time.
+/// Clones show the same endpoint.
 pub struct Download<M = ()> {
     pub(crate) endpoint: u64,
     pub(crate) engine: Engine,
-    _meta: PhantomData<fn() -> M>,
+    pub(crate) view: Arc<EndpointView>,
+    /// The offer last decoded for `read_offer`.
+    offer: Arc<parking_lot::Mutex<Option<Arc<DownloadOffer<M>>>>>,
 }
 
 /// An endpoint that sends files to the server.
@@ -212,52 +245,20 @@ impl OfferedFile {
     }
 }
 
-/// A transfer the server offers, not answered yet.
+/// A transfer the server offers, as [`Download::read_offer`] shows it.
 ///
-/// Accept it to start the transfer, or reject it. The offer may be kept
-/// across frames, for example while a dialog is open. Dropping it rejects the
-/// offer.
-pub struct TransferOffer<M> {
-    pub(crate) token: OfferToken,
+/// It is only looked at: the offer is answered through the [`Download`]
+/// endpoint.
+pub struct DownloadOffer<M> {
+    key: u64,
     name: String,
     files: Vec<OfferedFile>,
     total: u64,
     meta: M,
 }
 
-impl<M: TransferMeta> Download<M> {
-    pub(crate) fn new(endpoint: u64, engine: Engine) -> Self {
-        Self {
-            endpoint,
-            engine,
-            _meta: PhantomData,
-        }
-    }
-
-    /// Takes the offer the server sent, once; `None` while there is none.
-    ///
-    /// Call it in `update`: a new offer requests a repaint.
-    pub fn take_offer(&self) -> Option<TransferOffer<M>> {
-        let raw = self.engine.take_offer(self.endpoint)?;
-        let meta = match postcard::from_bytes::<M>(&raw.meta) {
-            Ok(meta) => meta,
-            Err(error) => {
-                raw.token.fail(TransferError::Meta(error.to_string()));
-                return None;
-            }
-        };
-        Some(TransferOffer::new(raw.token, &raw.body, meta))
-    }
-
-    /// Returns the most recent transfer accepted on this endpoint, finished
-    /// or not; it stays available after the connection ends.
-    pub fn last(&self) -> Option<TransferHandle> {
-        self.engine.last(self.endpoint).map(TransferHandle::new)
-    }
-}
-
-impl<M> TransferOffer<M> {
-    fn new(token: OfferToken, body: &OfferBody, meta: M) -> Self {
+impl<M> DownloadOffer<M> {
+    fn new(key: u64, body: &OfferBody, meta: M) -> Self {
         let files: Vec<OfferedFile> = body
             .files
             .iter()
@@ -269,7 +270,7 @@ impl<M> TransferOffer<M> {
             .collect();
         let total = files.iter().map(|file| file.size).sum();
         Self {
-            token,
+            key,
             name: body.name.clone(),
             files,
             total,
@@ -300,42 +301,6 @@ impl<M> TransferOffer<M> {
         &self.meta
     }
 
-    /// Returns whether the server withdrew the offer or the connection ended.
-    /// Accepting a cancelled offer returns a handle that has already failed.
-    pub fn is_cancelled(&self) -> bool {
-        self.token.is_cancelled()
-    }
-
-    /// Accepts a single-file offer into the file at `path`.
-    ///
-    /// The data goes to a temporary file next to `path`, which replaces any
-    /// existing file only once the transfer is complete; a failed transfer
-    /// removes it. Missing folders are created, and the modification time
-    /// the server sent is kept. An offer of several files is rejected, and
-    /// the handle fails. No disk access happens in this call.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn accept_file(self, path: impl Into<std::path::PathBuf>) -> TransferHandle {
-        let path = path.into();
-        self.accept_files(crate::file_transfer::fs::Target::File(path))
-    }
-
-    /// Accepts the offer into the folder `dir`, every file under its own
-    /// name; names like `run42/0001.tiff` create subfolders.
-    ///
-    /// Each file is written as with [`Self::accept_file`]. No file is saved
-    /// outside of `dir`, whatever happens to the folders inside it while the
-    /// transfer runs. A symbolic link or junction among those folders fails
-    /// the transfer: one that is there when the first data arrives, before
-    /// any file is written; one put there later, at the file it is in the
-    /// way of. If the transfer fails later, files already complete stay. On
-    /// Windows `dir` cannot be renamed or removed while the transfer runs.
-    /// No disk access happens in this call.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn accept_dir(self, dir: impl Into<std::path::PathBuf>) -> TransferHandle {
-        let dir = dir.into();
-        self.accept_files(crate::file_transfer::fs::Target::Dir(dir))
-    }
-
     /// The offer as it came from the server.
     fn body(&self) -> OfferBody {
         OfferBody {
@@ -351,6 +316,219 @@ impl<M> TransferOffer<M> {
                 .collect(),
         }
     }
+}
+
+impl<M: TransferMeta> Download<M> {
+    pub(crate) fn new(endpoint: u64, engine: Engine, view: Arc<EndpointView>) -> Self {
+        Self {
+            endpoint,
+            engine,
+            view,
+            offer: Arc::default(),
+        }
+    }
+
+    /// Returns where the endpoint stands.
+    ///
+    /// For every status but `Failed` this is one atomic load; `Failed`
+    /// copies its error.
+    pub fn status(&self) -> TransferStatus {
+        self.view.status()
+    }
+
+    /// Returns how far the offer or transfer the status belongs to has come;
+    /// nothing in `Idle`.
+    ///
+    /// While the transfer runs, each call asks the egui client to repaint
+    /// again in 100 ms, so a progress bar keeps moving without other repaint
+    /// requests.
+    pub fn progress(&self) -> TransferProgress {
+        self.view.progress()
+    }
+
+    /// Returns the file name, or the name of the set; empty in `Idle`.
+    pub fn name(&self) -> String {
+        self.view.name()
+    }
+
+    /// Returns whether an offer waits or a transfer is pending or running.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.view.kind(),
+            view::OFFERED | view::PENDING | view::RUNNING
+        )
+    }
+
+    /// Stops what the endpoint does and returns to `Idle` at once. Does
+    /// nothing in `Idle`, `Done` and `Failed`.
+    ///
+    /// The server sees its transfer cancelled by the client. An offer not
+    /// answered yet is withdrawn the same way, also while its destination is
+    /// being picked; a destination picked later is not used.
+    pub fn cancel(&self) {
+        if self.is_busy() {
+            self.engine.cancel_endpoint(self.endpoint);
+        }
+    }
+
+    /// Forgets a finished result, `Done` or `Failed`, and data not taken
+    /// yet, and returns to `Idle`. Does nothing otherwise.
+    pub fn clear(&self) {
+        self.view.clear();
+    }
+
+    /// Looks at the offer that waits, without taking it; `None` unless the
+    /// status is `Offered`.
+    ///
+    /// The offer read is the one the next accept or [`Self::reject`]
+    /// answers. `f` runs without a lock held, so it may call them, which is
+    /// the intended use:
+    ///
+    /// ```no_run
+    /// # fn ui(ui: &mut egui::Ui, download: &egui_states::Download) {
+    /// download.read_offer(|offer| {
+    ///     ui.label(offer.name());
+    ///     if ui.button("save").clicked() {
+    ///         download.accept_memory(1 << 20);
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    ///
+    /// The metadata is decoded once per offer. An offer whose metadata
+    /// cannot be decoded is rejected, and the status shows
+    /// [`TransferError::Meta`].
+    pub fn read_offer<R>(&self, f: impl FnOnce(&DownloadOffer<M>) -> R) -> Option<R> {
+        if self.view.kind() != view::OFFERED {
+            return None;
+        }
+        let key = self.view.offer_key();
+        let offer = {
+            let mut cached = self.offer.lock();
+            match cached.as_ref().filter(|offer| offer.key == key) {
+                Some(offer) => offer.clone(),
+                None => {
+                    let (body, meta) = self.engine.offer_for(self.endpoint, key)?;
+                    let meta = match postcard::from_bytes::<M>(&meta) {
+                        Ok(meta) => meta,
+                        Err(error) => {
+                            drop(cached);
+                            if let Some(token) = self.engine.answer_token(self.endpoint, key) {
+                                token.fail(TransferError::Meta(error.to_string()));
+                            }
+                            return None;
+                        }
+                    };
+                    let offer = Arc::new(DownloadOffer::new(key, &body, meta));
+                    *cached = Some(offer.clone());
+                    offer
+                }
+            }
+        };
+        self.view.set_read_key(key);
+        Some(f(&offer))
+    }
+
+    /// Takes the data of a download accepted into memory, once; `None`
+    /// otherwise.
+    ///
+    /// The data stays until this call, [`Self::clear`] or the next accept,
+    /// also when a new offer arrives. The status stays as it is: `Done`
+    /// stays until `clear`.
+    pub fn take_data(&self) -> Option<Vec<u8>> {
+        self.view.take_data()
+    }
+
+    /// The right to answer the offer last read, with the offer.
+    fn answer(&self) -> Option<(OfferToken, Arc<DownloadOffer<M>>)> {
+        let key = self.view.read_key();
+        if key == view::NO_KEY {
+            return None;
+        }
+        let offer = self
+            .offer
+            .lock()
+            .as_ref()
+            .filter(|offer| offer.key == key)?
+            .clone();
+        let token = self.engine.answer_token(self.endpoint, key)?;
+        Some((token, offer))
+    }
+
+    /// Rejects the offer last read and returns to `Idle`; the server's
+    /// transfer fails with `reason`.
+    ///
+    /// Returns `false` without effect when there is no offer to answer; see
+    /// [`Download`].
+    pub fn reject(&self, reason: impl Into<String>) -> bool {
+        let Some((token, _)) = self.answer() else {
+            return false;
+        };
+        token.reject(RejectKind::Rejected, &reason.into(), None);
+        true
+    }
+
+    /// Accepts a single-file offer into memory, up to `limit` bytes; take the
+    /// data with [`Self::take_data`] once it is done.
+    ///
+    /// Returns `false` without effect when there is no offer to answer; see
+    /// [`Download`]. An offer of several files, or larger than `limit`, is
+    /// rejected, and the status shows the error.
+    pub fn accept_memory(&self, limit: u64) -> bool {
+        let Some((token, _)) = self.answer() else {
+            return false;
+        };
+        self.view.drop_data();
+        token.accept(Sink::memory(limit), AcceptMode::Lane, None);
+        true
+    }
+
+    /// Accepts a single-file offer into the file at `path`.
+    ///
+    /// The data goes to a temporary file next to `path`, which replaces any
+    /// existing file only once the transfer is complete; a failed transfer
+    /// removes it. Missing folders are created, and the modification time
+    /// the server sent is kept. An offer of several files is rejected, and
+    /// the status shows the error. No disk access happens in this call.
+    /// Returns `false` without effect when there is no offer to answer; see
+    /// [`Download`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn accept_file(&self, path: impl Into<std::path::PathBuf>) -> bool {
+        let Some((token, offer)) = self.answer() else {
+            return false;
+        };
+        self.accept_files(
+            token,
+            &offer,
+            crate::file_transfer::fs::Target::File(path.into()),
+        );
+        true
+    }
+
+    /// Accepts the offer into the folder `dir`, every file under its own
+    /// name; names like `run42/0001.tiff` create subfolders.
+    ///
+    /// Each file is written as with [`Self::accept_file`]. No file is saved
+    /// outside of `dir`, whatever happens to the folders inside it while the
+    /// transfer runs. A symbolic link or junction among those folders fails
+    /// the transfer: one that is there when the first data arrives, before
+    /// any file is written; one put there later, at the file it is in the
+    /// way of. If the transfer fails later, files already complete stay. On
+    /// Windows `dir` cannot be renamed or removed while the transfer runs.
+    /// No disk access happens in this call. Returns `false` without effect
+    /// when there is no offer to answer; see [`Download`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn accept_dir(&self, dir: impl Into<std::path::PathBuf>) -> bool {
+        let Some((token, offer)) = self.answer() else {
+            return false;
+        };
+        self.accept_files(
+            token,
+            &offer,
+            crate::file_transfer::fs::Target::Dir(dir.into()),
+        );
+        true
+    }
 
     /// Accepts the offer as browser downloads: the browser's download
     /// manager saves every file on its own, under its name with folders
@@ -360,9 +538,10 @@ impl<M> TransferOffer<M> {
     /// not limited by memory. The browser decides where files go and may ask
     /// once to allow several downloads. Progress is the server's view of the
     /// bytes it has sent. Names that collide once folders are removed fail
-    /// the handle.
+    /// the transfer. Returns `false` without effect when there is no offer
+    /// to answer; see [`Download`].
     #[cfg(target_arch = "wasm32")]
-    pub fn accept_download(self) -> TransferHandle {
+    pub fn accept_download(&self) -> bool {
         self.accept_browser(false)
     }
 
@@ -373,61 +552,58 @@ impl<M> TransferOffer<M> {
     /// time fields hold UTC, which other tools show as local time. See
     /// [`Self::accept_download`].
     #[cfg(target_arch = "wasm32")]
-    pub fn accept_download_bundled(self) -> TransferHandle {
+    pub fn accept_download_bundled(&self) -> bool {
         self.accept_browser(true)
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn accept_browser(self, bundled: bool) -> TransferHandle {
-        let bundled = bundled && self.files.len() > 1;
-        if !bundled && let Err(error) = crate::file_transfer::names::check_flattened(&self.body()) {
-            return TransferHandle::new(self.token.fail(TransferError::Unsupported(error)));
+    pub(crate) fn accept_browser(&self, bundled: bool) -> bool {
+        let Some((token, offer)) = self.answer() else {
+            return false;
+        };
+        let bundled = bundled && offer.files.len() > 1;
+        if !bundled && let Err(error) = crate::file_transfer::names::check_flattened(&offer.body())
+        {
+            token.fail(TransferError::Unsupported(error));
+            return true;
         }
         let mode = if bundled {
             AcceptMode::HttpBundled
         } else {
             AcceptMode::Http
         };
-        TransferHandle::new(self.token.accept(Sink::Browser, mode, None))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn accept_files(self, target: crate::file_transfer::fs::Target) -> TransferHandle {
-        use crate::file_transfer::fs::{FileSink, Target};
-        let single = matches!(target, Target::File(_));
-        let path = FileSink::display_path(&target);
-        let body = self.body();
-        let sink = FileSink::new(target, &body.files);
-        let sink = Sink::Files {
-            sink: Box::new(sink),
-            single,
-        };
-        TransferHandle::new(self.token.accept(sink, AcceptMode::Lane, Some(path)))
+        self.view.drop_data();
+        token.accept(Sink::Browser, mode, None);
+        true
     }
 
     /// Accepts the offer into a single-file path that `pick` returns, for
     /// example from a file dialog.
     ///
-    /// Returns a pending handle at once and runs `pick` on its own thread, so
-    /// a blocking dialog does not stop the UI. `None` rejects the offer as
-    /// cancelled by the user. An offer of several files fails at once, and
-    /// `pick` is not run.
+    /// `pick` runs on a thread of its own, so a blocking dialog does not stop
+    /// the UI; the status is `Pending` meanwhile, and the offer can no longer
+    /// be read. `None` rejects the offer as cancelled by the user and returns
+    /// to `Idle`. An offer of several files fails at once, and `pick` is not
+    /// run. Returns `false` without effect when there is no offer to answer;
+    /// see [`Download`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn accept_file_with(
-        self,
-        pick: impl FnOnce(&TransferOffer<M>) -> Option<std::path::PathBuf> + Send + 'static,
-    ) -> TransferHandle
-    where
-        M: Send + 'static,
-    {
-        if self.files.len() != 1 {
+        &self,
+        pick: impl FnOnce(&DownloadOffer<M>) -> Option<std::path::PathBuf> + Send + 'static,
+    ) -> bool {
+        let Some((token, offer)) = self.answer() else {
+            return false;
+        };
+        if offer.files.len() != 1 {
             let error = TransferError::Unsupported(format!(
                 "the offer has {} files; accept it into a folder",
-                self.files.len()
+                offer.files.len()
             ));
-            return TransferHandle::new(self.token.fail(error));
+            token.fail(error);
+            return true;
         }
-        self.pick_then(pick, |offer, path| offer.accept_file(path))
+        self.pick_then(token, offer, pick, crate::file_transfer::fs::Target::File);
+        true
     }
 
     /// Accepts the offer into a folder that `pick` returns, for example from
@@ -435,97 +611,102 @@ impl<M> TransferOffer<M> {
     /// [`Self::accept_file_with`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn accept_dir_with(
-        self,
-        pick: impl FnOnce(&TransferOffer<M>) -> Option<std::path::PathBuf> + Send + 'static,
-    ) -> TransferHandle
-    where
-        M: Send + 'static,
-    {
-        self.pick_then(pick, |offer, dir| offer.accept_dir(dir))
+        &self,
+        pick: impl FnOnce(&DownloadOffer<M>) -> Option<std::path::PathBuf> + Send + 'static,
+    ) -> bool {
+        let Some((token, offer)) = self.answer() else {
+            return false;
+        };
+        self.pick_then(token, offer, pick, crate::file_transfer::fs::Target::Dir);
+        true
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn accept_files(
+        &self,
+        token: OfferToken,
+        offer: &DownloadOffer<M>,
+        target: crate::file_transfer::fs::Target,
+    ) {
+        accept_files(&self.view, token, offer, target);
+    }
+
+    /// Runs `pick` on a thread of its own, then accepts into what it picked.
+    #[cfg(not(target_arch = "wasm32"))]
     fn pick_then(
-        self,
-        pick: impl FnOnce(&TransferOffer<M>) -> Option<std::path::PathBuf> + Send + 'static,
-        accept: fn(TransferOffer<M>, std::path::PathBuf) -> TransferHandle,
-    ) -> TransferHandle
-    where
-        M: Send + 'static,
-    {
-        self.token.expose();
-        let handle = TransferHandle::new(self.token.shared().clone());
+        &self,
+        token: OfferToken,
+        offer: Arc<DownloadOffer<M>>,
+        pick: impl FnOnce(&DownloadOffer<M>) -> Option<std::path::PathBuf> + Send + 'static,
+        target: fn(std::path::PathBuf) -> crate::file_transfer::fs::Target,
+    ) {
+        self.view.set_kind_for(token.shared(), view::PENDING);
         // A thread of its own: a dialog may stay open for minutes, and the
-        // runtime's threads carry the connection. The offer is shared with
+        // runtime's threads carry the connection. The token is shared with
         // the thread, so that it is still here to fail when the thread does
-        // not start.
-        let offer = std::sync::Arc::new(parking_lot::Mutex::new(Some(self)));
-        let taken = offer.clone();
+        // not start. A thread that dies drops the token, which rejects the
+        // offer.
+        let token = Arc::new(parking_lot::Mutex::new(Some(token)));
+        let taken = token.clone();
+        let view = self.view.clone();
         let spawned = std::thread::Builder::new()
             .name("egui_states_pick".to_string())
             .spawn(move || {
-                let Some(offer) = taken.lock().take() else {
+                let Some(token) = taken.lock().take() else {
                     return;
                 };
                 match pick(&offer) {
-                    Some(path) => {
-                        accept(offer, path);
-                    }
-                    None => offer.token.reject(
-                        RejectKind::Rejected,
-                        "cancelled by user",
-                        Some(TransferError::Cancelled {
-                            by_peer: false,
-                            reason: None,
-                        }),
-                    ),
+                    Some(path) => accept_files(&view, token, &offer, target(path)),
+                    None => token.reject(RejectKind::Rejected, "cancelled by user", None),
                 }
             });
         if let Err(error) = spawned
-            && let Some(offer) = offer.lock().take()
+            && let Some(token) = token.lock().take()
         {
-            let error = TransferError::Io(format!("cannot start a thread: {error}"));
-            offer.token.fail(error);
+            token.fail(TransferError::Io(format!("cannot start a thread: {error}")));
         }
-        handle
-    }
-
-    /// Accepts a single-file offer into memory, up to `limit` bytes; take the
-    /// data with [`TransferHandle::take_data`] once it is done.
-    ///
-    /// An offer of several files, or larger than `limit`, is rejected, and
-    /// the handle fails.
-    pub fn accept_memory(self, limit: u64) -> TransferHandle {
-        TransferHandle::new(
-            self.token
-                .accept(Sink::memory(limit), AcceptMode::Lane, None),
-        )
-    }
-
-    /// Rejects the offer; the server's transfer fails with `reason`.
-    pub fn reject(self, reason: impl Into<String>) {
-        self.token
-            .reject(RejectKind::Rejected, &reason.into(), None);
     }
 }
 
+/// Accepts `offer` into files at `target`, dropping the data an earlier
+/// memory download left.
+#[cfg(not(target_arch = "wasm32"))]
+fn accept_files<M>(
+    view: &EndpointView,
+    token: OfferToken,
+    offer: &DownloadOffer<M>,
+    target: crate::file_transfer::fs::Target,
+) {
+    use crate::file_transfer::fs::{FileSink, Target};
+    let single = matches!(target, Target::File(_));
+    let path = FileSink::display_path(&target);
+    let body = offer.body();
+    let sink = Sink::Files {
+        sink: Box::new(FileSink::new(target, &body.files)),
+        single,
+    };
+    view.drop_data();
+    token.accept(sink, AcceptMode::Lane, Some(path));
+}
+
 #[cfg(feature = "rfd")]
-impl<M: Send + 'static> TransferOffer<M> {
-    /// Accepts the offer where the user chooses in a file dialog.
+impl<M: TransferMeta> Download<M> {
+    /// Accepts the offer last read where the user chooses in a file dialog.
     ///
     /// On native clients a single file goes where the user saves it, in a
     /// save dialog that suggests its name, as with [`Self::accept_file`];
     /// several files go into the folder the user picks, as with
-    /// [`Self::accept_dir`]. Returns a pending handle at once and shows the
-    /// dialog from a thread of its own; closing the dialog rejects the offer
-    /// as cancelled by the user. A browser shows no dialog: the download
-    /// manager saves the data, several files as one zip, as with
-    /// `accept_download_bundled`.
+    /// [`Self::accept_dir`]. The dialog runs on a thread of its own and the
+    /// status is `Pending` meanwhile; closing it rejects the offer as
+    /// cancelled by the user and returns to `Idle`. A browser shows no
+    /// dialog: the download manager saves the data, several files as one
+    /// zip, as with `accept_download_bundled`. Returns `false` without
+    /// effect when there is no offer to answer; see [`Download`].
     ///
     /// Needs the `rfd` feature. On Linux the dialog comes from the XDG
     /// desktop portal, or from GTK when the application turns on rfd's
     /// `gtk3` or `gtk4` feature.
-    pub fn accept_with_dialog(self) -> TransferHandle {
+    pub fn accept_with_dialog(&self) -> bool {
         self.accept_with_dialog_config(|dialog| dialog)
     }
 
@@ -533,29 +714,34 @@ impl<M: Send + 'static> TransferOffer<M> {
     /// `config` adjusts, for example with a title, a filter, a starting
     /// folder, or the parent window.
     ///
-    /// `config` runs at once on the calling thread and gets a dialog that
-    /// already suggests the name of a single file. A browser shows no
-    /// dialog and does not run `config`.
+    /// `config` runs at once on the calling thread, only when there is an
+    /// offer to answer, and gets a dialog that already suggests the name of
+    /// a single file. A browser shows no dialog and does not run `config`.
     pub fn accept_with_dialog_config(
-        self,
+        &self,
         config: impl FnOnce(rfd::AsyncFileDialog) -> rfd::AsyncFileDialog,
-    ) -> TransferHandle {
+    ) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let [file] = self.files.as_slice() {
+            use crate::file_transfer::fs::Target;
+            let Some((token, offer)) = self.answer() else {
+                return false;
+            };
+            if let [file] = offer.files.as_slice() {
                 let name = file.name.rsplit('/').next().unwrap_or(&file.name);
                 let dialog = config(rfd::AsyncFileDialog::new().set_file_name(name));
-                let pick = move |_: &TransferOffer<M>| {
+                let pick = move |_: &DownloadOffer<M>| {
                     block_on(dialog.save_file()).map(|picked| picked.path().to_path_buf())
                 };
-                self.pick_then(pick, |offer, path| offer.accept_file(path))
+                self.pick_then(token, offer, pick, Target::File);
             } else {
                 let dialog = config(rfd::AsyncFileDialog::new());
-                let pick = move |_: &TransferOffer<M>| {
+                let pick = move |_: &DownloadOffer<M>| {
                     block_on(dialog.pick_folder()).map(|picked| picked.path().to_path_buf())
                 };
-                self.pick_then(pick, |offer, dir| offer.accept_dir(dir))
+                self.pick_then(token, offer, pick, Target::Dir);
             }
+            true
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -993,7 +1179,8 @@ impl<M> Clone for Download<M> {
         Self {
             endpoint: self.endpoint,
             engine: self.engine.clone(),
-            _meta: PhantomData,
+            view: self.view.clone(),
+            offer: self.offer.clone(),
         }
     }
 }
@@ -1024,11 +1211,12 @@ mod tests {
         assert_eq!(download_base("ws://[::1]:9000/ws"), "http://[::1]:9000");
     }
 
-    /// A client engine with an upload endpoint, a lane that records the
-    /// frames it sends and a pump that sends its data.
+    /// A client engine with an upload and a download endpoint, a lane that
+    /// records the frames it sends and a pump that sends its data.
     pub(super) struct Fixture {
         pub(super) engine: Engine,
         pub(super) view: Arc<EndpointView>,
+        down_view: Arc<EndpointView>,
         frames: std::sync::mpsc::Receiver<Vec<u8>>,
         lane: crate::file_transfer::engine::StateLane,
         data: parking_lot::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
@@ -1038,6 +1226,7 @@ mod tests {
     }
 
     pub(super) const UP: u64 = 7;
+    pub(super) const DOWN: u64 = 8;
 
     impl Fixture {
         /// The fixture, not connected yet.
@@ -1052,6 +1241,7 @@ mod tests {
                 })),
             );
             let view = engine.register(UP, Role::Send, 0).unwrap();
+            let down_view = engine.register(DOWN, Role::Receive, 0).unwrap();
             let (tx, frames) = std::sync::mpsc::channel();
             let tx = parking_lot::Mutex::new(tx);
             let (data_tx, data) = tokio::sync::mpsc::channel(64);
@@ -1063,6 +1253,7 @@ mod tests {
             Self {
                 engine,
                 view,
+                down_view,
                 frames,
                 lane: Arc::new(move |message| {
                     let _ = tx.lock().send(message);
@@ -1080,11 +1271,44 @@ mod tests {
             fixture
         }
 
-        pub(super) fn connect(&self) {
+        pub(super) fn connect(&self) -> u64 {
             let generation = self.engine.attach(self.lane.clone());
             let (engine, data) = (self.engine.clone(), self.data_tx.clone());
             self.runtime
                 .spawn(async move { engine.pump(generation, data).await });
+            generation
+        }
+
+        pub(super) fn download<M: TransferMeta>(&self) -> Download<M> {
+            Download::new(DOWN, self.engine.clone(), self.down_view.clone())
+        }
+
+        /// The server offers `size` bytes as one file named `name`, with the
+        /// encoded metadata `meta`.
+        pub(super) fn offer_down(&self, serial: u32, name: &str, size: u64, meta: &[u8]) {
+            let body = OfferBody {
+                name: name.to_string(),
+                files: vec![FileEntry {
+                    name: name.to_string(),
+                    size,
+                    modified: None,
+                }],
+            };
+            let payload = crate::protocol::file_transfer::encode_offer(&body, meta).unwrap();
+            self.engine.handle_frame(
+                DOWN,
+                TransferFrame::Offer {
+                    serial,
+                    meta_type: 0,
+                },
+                Bytes::from(payload),
+            );
+        }
+
+        /// A frame of the server for the download endpoint.
+        pub(super) fn server_down(&self, frame: TransferFrame, payload: &[u8]) {
+            self.engine
+                .handle_frame(DOWN, frame, Bytes::copy_from_slice(payload));
         }
 
         pub(super) fn upload<M: TransferMeta>(&self) -> Upload<M> {
@@ -1413,6 +1637,343 @@ mod tests {
         f.no_frame();
     }
 
+    /// The server's transfer of `serial` sends all of `data` and the
+    /// client's answer: the accept, then the confirmation.
+    fn deliver(f: &Fixture, serial: u32, data: &[u8]) {
+        assert!(matches!(f.frame().0, TransferFrame::Accept { .. }));
+        f.server_down(TransferFrame::Chunk { serial, last: true }, data);
+        assert_eq!(
+            f.frame().0,
+            TransferFrame::Finished {
+                serial,
+                error: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_offer_shows_as_offered_and_read_offer_does_not_take_it() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        assert_eq!(download.status(), TransferStatus::Idle);
+        assert!(download.read_offer(|_| ()).is_none());
+        f.offer_down(1, "a.bin", 4, &[]);
+        assert_eq!(download.status(), TransferStatus::Offered);
+        assert!(download.is_busy());
+        assert_eq!(download.name(), "a.bin");
+        for _ in 0..2 {
+            let read = download.read_offer(|offer| {
+                (
+                    offer.name().to_string(),
+                    offer.total_size(),
+                    offer.files().len(),
+                )
+            });
+            assert_eq!(read, Some(("a.bin".to_string(), Some(4), 1)));
+        }
+        assert_eq!(download.status(), TransferStatus::Offered);
+        f.no_frame();
+    }
+
+    #[test]
+    fn accept_without_read_offer_returns_false() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        assert!(!download.accept_memory(10));
+        f.offer_down(1, "a.bin", 4, &[]);
+        assert!(!download.accept_memory(10));
+        assert!(!download.accept_file("/tmp/x.bin"));
+        assert!(!download.accept_file_with(|_| None));
+        assert!(!download.reject("no"));
+        assert_eq!(download.status(), TransferStatus::Offered);
+        f.no_frame();
+    }
+
+    #[test]
+    fn accept_answers_only_the_offer_last_read() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ()).unwrap();
+        f.server_down(TransferFrame::Cancel { serial: 1 }, &[]);
+        f.offer_down(1, "b.bin", 4, &[]);
+        // The offer read is gone; the new one was not read.
+        assert!(!download.accept_memory(10));
+        assert_eq!(download.status(), TransferStatus::Offered);
+        f.no_frame();
+        assert_eq!(
+            download
+                .read_offer(|offer| offer.name().to_string())
+                .unwrap(),
+            "b.bin"
+        );
+        assert!(download.accept_memory(10));
+        deliver(&f, 1, b"bbbb");
+        assert_eq!(download.take_data().unwrap(), b"bbbb");
+    }
+
+    #[test]
+    fn a_second_answer_to_the_same_offer_returns_false() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        assert!(download.accept_memory(10));
+        assert!(!download.accept_memory(10));
+        assert!(!download.reject("late"));
+        assert_eq!(download.status(), TransferStatus::Pending);
+        assert!(download.read_offer(|_| ()).is_none());
+        assert!(matches!(f.frame().0, TransferFrame::Accept { .. }));
+        f.no_frame();
+    }
+
+    #[test]
+    fn reject_returns_to_idle_and_sends_the_reason() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        assert!(download.reject("not now"));
+        assert_eq!(download.status(), TransferStatus::Idle);
+        assert!(!download.is_busy());
+        assert_eq!(download.name(), "");
+        let (frame, reason) = f.frame();
+        assert_eq!(
+            frame,
+            TransferFrame::Reject {
+                serial: 1,
+                kind: crate::protocol::file_transfer::RejectKind::Rejected
+            }
+        );
+        assert_eq!(&reason[..], b"not now");
+    }
+
+    #[test]
+    fn a_withdrawn_or_disconnected_offer_returns_to_idle() {
+        let f = Fixture::new();
+        let generation = f.connect();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        f.server_down(TransferFrame::Cancel { serial: 1 }, &[]);
+        assert_eq!(download.status(), TransferStatus::Idle);
+
+        // Also while its destination is picked.
+        f.offer_down(2, "b.bin", 4, &[]);
+        download.read_offer(|_| ());
+        let (open, picked) = std::sync::mpsc::channel::<()>();
+        assert!(download.accept_file_with(move |_| {
+            let _ = picked.recv();
+            None
+        }));
+        assert_eq!(download.status(), TransferStatus::Pending);
+        f.server_down(TransferFrame::Cancel { serial: 2 }, &[]);
+        assert_eq!(download.status(), TransferStatus::Idle);
+        open.send(()).unwrap();
+
+        f.offer_down(3, "c.bin", 4, &[]);
+        assert_eq!(download.status(), TransferStatus::Offered);
+        f.engine.detach(generation);
+        assert_eq!(download.status(), TransferStatus::Idle);
+        assert!(download.read_offer(|_| ()).is_none());
+    }
+
+    #[test]
+    fn read_offer_is_none_while_a_destination_is_picked() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        let (open, picked) = std::sync::mpsc::channel::<()>();
+        let path =
+            std::env::temp_dir().join(format!("egui_states_picked_{}.bin", std::process::id()));
+        let target = path.clone();
+        assert!(download.accept_file_with(move |offer| {
+            assert_eq!(offer.name(), "a.bin");
+            let _ = picked.recv();
+            Some(target)
+        }));
+        assert_eq!(download.status(), TransferStatus::Pending);
+        assert!(download.read_offer(|_| ()).is_none());
+        assert!(!download.accept_memory(10), "a destination is being picked");
+        f.no_frame();
+        open.send(()).unwrap();
+        assert!(matches!(f.frame().0, TransferFrame::Accept { .. }));
+        assert_eq!(download.status(), TransferStatus::Pending);
+        download.cancel();
+        assert_eq!(f.frame().0, TransferFrame::Cancel { serial: 1 });
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_closed_save_dialog_rejects_and_returns_to_idle() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        assert!(download.accept_file_with(|_| None));
+        let (frame, reason) = f.frame();
+        assert!(matches!(frame, TransferFrame::Reject { serial: 1, .. }));
+        assert_eq!(&reason[..], b"cancelled by user");
+        assert_eq!(download.status(), TransferStatus::Idle);
+    }
+
+    #[test]
+    fn an_accept_the_sink_refuses_shows_failed() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 40, &[]);
+        download.read_offer(|_| ());
+        assert!(download.accept_memory(10));
+        assert_eq!(
+            download.status(),
+            TransferStatus::Failed(TransferError::TooLarge)
+        );
+        assert!(matches!(
+            f.frame().0,
+            TransferFrame::Reject { serial: 1, .. }
+        ));
+        assert!(!download.is_busy());
+        download.clear();
+        assert_eq!(download.status(), TransferStatus::Idle);
+    }
+
+    #[test]
+    fn memory_data_survives_a_new_offer_and_goes_with_take_clear_or_the_next_accept() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        let receive = |serial: u32, data: &[u8]| {
+            f.offer_down(serial, "a.bin", data.len() as u64, &[]);
+            download.read_offer(|_| ());
+            assert!(download.accept_memory(100));
+            deliver(&f, serial, data);
+            assert_eq!(download.status(), TransferStatus::Done);
+        };
+
+        // Across a new offer, until it is taken.
+        receive(1, b"one");
+        f.offer_down(2, "b.bin", 3, &[]);
+        assert_eq!(download.status(), TransferStatus::Offered);
+        assert_eq!(download.take_data().unwrap(), b"one");
+        assert!(download.take_data().is_none());
+        download.read_offer(|_| ());
+        download.reject("no");
+        f.frame();
+
+        // Until it is cleared.
+        receive(3, b"two");
+        download.clear();
+        assert!(download.take_data().is_none());
+
+        // Until the next accept.
+        receive(4, b"three");
+        f.offer_down(5, "c.bin", 3, &[]);
+        download.read_offer(|_| ());
+        assert!(download.accept_memory(100));
+        assert!(download.take_data().is_none());
+        deliver(&f, 5, b"new");
+        assert_eq!(download.take_data().unwrap(), b"new");
+    }
+
+    #[test]
+    fn take_data_leaves_done_until_clear() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 2, &[]);
+        download.read_offer(|_| ());
+        download.accept_memory(10);
+        deliver(&f, 1, b"ok");
+        assert_eq!(download.take_data().unwrap(), b"ok");
+        assert_eq!(download.status(), TransferStatus::Done);
+        assert_eq!(download.progress().done, 2);
+        download.clear();
+        assert_eq!(download.status(), TransferStatus::Idle);
+    }
+
+    #[test]
+    fn metadata_that_cannot_be_decoded_fails_the_offer() {
+        let f = Fixture::connected();
+        let download = f.download::<u32>();
+        // Not a varint: every byte says that more follow.
+        f.offer_down(1, "a.bin", 2, &[0xff; 6]);
+        assert!(download.read_offer(|_| ()).is_none());
+        assert!(matches!(
+            download.status(),
+            TransferStatus::Failed(TransferError::Meta(_))
+        ));
+        assert!(matches!(
+            f.frame().0,
+            TransferFrame::Reject { serial: 1, .. }
+        ));
+        // A good one goes through, decoded.
+        f.offer_down(2, "b.bin", 2, &postcard::to_stdvec(&7_u32).unwrap());
+        assert_eq!(download.read_offer(|offer| *offer.meta()), Some(7));
+    }
+
+    #[test]
+    fn cancel_while_offered_withdraws_with_a_cancel_frame() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 4, &[]);
+        download.read_offer(|_| ());
+        download.cancel();
+        assert_eq!(download.status(), TransferStatus::Idle);
+        assert_eq!(f.frame().0, TransferFrame::Cancel { serial: 1 });
+        // A later accept finds no offer.
+        assert!(!download.accept_memory(10));
+        f.no_frame();
+
+        // A running download.
+        f.offer_down(2, "b.bin", 8, &[]);
+        download.read_offer(|_| ());
+        download.accept_memory(10);
+        f.frame();
+        f.server_down(
+            TransferFrame::Chunk {
+                serial: 2,
+                last: false,
+            },
+            b"half",
+        );
+        assert_eq!(download.status(), TransferStatus::Running);
+        download.cancel();
+        assert_eq!(download.status(), TransferStatus::Idle);
+        assert_eq!(f.frame().0, TransferFrame::Cancel { serial: 2 });
+        assert!(download.take_data().is_none());
+    }
+
+    #[test]
+    fn a_server_cancel_after_accept_is_failed_cancelled_by_peer() {
+        let f = Fixture::connected();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 8, &[]);
+        download.read_offer(|_| ());
+        download.accept_memory(10);
+        f.frame();
+        f.server_down(TransferFrame::Cancel { serial: 1 }, b"stop");
+        assert_eq!(
+            download.status(),
+            TransferStatus::Failed(TransferError::Cancelled {
+                by_peer: true,
+                reason: Some("stop".to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn a_disconnect_during_a_download_is_failed_disconnected() {
+        let f = Fixture::new();
+        let generation = f.connect();
+        let download = f.download::<()>();
+        f.offer_down(1, "a.bin", 8, &[]);
+        download.read_offer(|_| ());
+        download.accept_memory(10);
+        f.engine.detach(generation);
+        assert_eq!(
+            download.status(),
+            TransferStatus::Failed(TransferError::Disconnected)
+        );
+    }
+
     #[test]
     fn every_status_change_requests_a_repaint() {
         let f = Fixture::new();
@@ -1452,5 +2013,32 @@ mod tests {
         f.offer();
         upload.cancel();
         assert!(f.repaints() >= before + 2, "a send and a cancel repaint");
+
+        let download = f.download::<()>();
+        let before = f.repaints();
+        f.offer_down(1, "a.bin", 2, &[]);
+        changed(before);
+        download.read_offer(|_| ());
+        let before = f.repaints();
+        download.accept_memory(10);
+        changed(before);
+        let before = f.repaints();
+        f.frame();
+        f.server_down(
+            TransferFrame::Chunk {
+                serial: 1,
+                last: true,
+            },
+            b"ok",
+        );
+        changed(before);
+        let before = f.repaints();
+        download.clear();
+        changed(before);
+        f.offer_down(2, "b.bin", 2, &[]);
+        download.read_offer(|_| ());
+        let before = f.repaints();
+        download.reject("no");
+        changed(before);
     }
 }

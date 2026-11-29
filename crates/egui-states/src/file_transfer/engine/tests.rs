@@ -153,6 +153,12 @@ fn send_bytes(engine: &Engine, endpoint: u64, data: Vec<u8>) -> Arc<TransferShar
         .unwrap()
 }
 
+/// Whether the endpoint still holds the offer of `token`, unanswered.
+fn open(token: &OfferToken) -> bool {
+    let state = token.engine.0.state.lock();
+    token.is_open(&state)
+}
+
 /// What the client `endpoint` of `engine` shows.
 fn view(engine: &Engine, endpoint: u64) -> Arc<EndpointView> {
     engine.0.state.lock().endpoints[&endpoint]
@@ -192,8 +198,8 @@ fn download_into_memory_spans_several_credit_windows() {
 
     assert_eq!(finished(&received), TransferStatus::Done);
     assert_eq!(finished(&sent), TransferStatus::Done);
-    assert_eq!(received.take_data().unwrap(), data);
-    assert!(received.take_data().is_none(), "taken once");
+    assert_eq!(view(&link.client, DOWN).take_data().unwrap(), data);
+    assert!(view(&link.client, DOWN).take_data().is_none(), "taken once");
     assert_eq!(sent.progress().done, data.len() as u64);
     assert!(!link.server.is_busy(DOWN));
     assert!(Arc::ptr_eq(&link.client.last(DOWN).unwrap(), &received));
@@ -251,7 +257,11 @@ fn an_empty_transfer_completes() {
     let offer = link.client_offer(DOWN);
     let received = offer.token.accept(Sink::memory(0), AcceptMode::Lane, None);
     assert_eq!(finished(&sent), TransferStatus::Done);
-    assert_eq!(received.take_data().unwrap(), Vec::<u8>::new());
+    assert_eq!(finished(&received), TransferStatus::Done);
+    assert_eq!(
+        view(&link.client, DOWN).take_data().unwrap(),
+        Vec::<u8>::new()
+    );
 }
 
 #[test]
@@ -380,7 +390,8 @@ fn a_second_endpoint_waits_behind_the_running_transfer() {
     assert_eq!(finished(&first), TransferStatus::Done);
     assert_eq!(finished(&second), TransferStatus::Done);
     assert_eq!(first_rx.status(), TransferStatus::Done);
-    assert_eq!(second_rx.take_data().unwrap(), vec![7; 10]);
+    assert_eq!(finished(&second_rx), TransferStatus::Done);
+    assert_eq!(view(&link.client, DOWN2).take_data().unwrap(), vec![7; 10]);
 }
 
 #[test]
@@ -428,7 +439,7 @@ fn a_disconnect_fails_every_transfer_and_frees_the_endpoints() {
             TransferStatus::Failed(TransferError::Disconnected)
         );
     }
-    assert!(pending.token.is_cancelled());
+    assert!(!open(&pending.token));
     assert_eq!(
         pending
             .token
@@ -451,7 +462,8 @@ fn a_disconnect_fails_every_transfer_and_frees_the_endpoints() {
         .token
         .accept(Sink::memory(4), AcceptMode::Lane, None);
     assert_eq!(finished(&again), TransferStatus::Done);
-    assert_eq!(received.take_data().unwrap(), vec![2; 4]);
+    assert_eq!(finished(&received), TransferStatus::Done);
+    assert_eq!(view(&link.client, DOWN).take_data().unwrap(), vec![2; 4]);
 }
 
 #[test]
@@ -1073,12 +1085,12 @@ fn an_offer_token_from_an_earlier_connection_does_not_touch_a_new_offer() {
     // The new connection's sender starts its serials again at 0.
     offer(0);
     let new = engine.take_offer(DOWN).unwrap();
-    assert!(old.token.is_cancelled());
-    assert!(!new.token.is_cancelled());
+    assert!(!open(&old.token));
+    assert!(open(&new.token));
     let failed = old.token.accept(Sink::memory(4), AcceptMode::Lane, None);
     assert!(failed.is_finished());
     assert!(
-        !new.token.is_cancelled(),
+        open(&new.token),
         "accepting the old token left the new offer alone"
     );
     let received = new.token.accept(Sink::memory(4), AcceptMode::Lane, None);
@@ -1299,16 +1311,6 @@ fn a_handle_for_an_ended_offer_is_the_last_one() {
         TransferStatus::Failed(TransferError::Cancelled { by_peer: true, .. })
     ));
     assert!(Arc::ptr_eq(&rx.engine.last(DOWN).unwrap(), &failed));
-
-    // The same for a destination picked off the calling thread.
-    rx.offer(3, 4);
-    let picked = rx.engine.take_offer(DOWN).unwrap();
-    cancel(3);
-    picked.token.expose();
-    assert!(Arc::ptr_eq(
-        &rx.engine.last(DOWN).unwrap(),
-        picked.token.shared()
-    ));
 
     // An offer answered after a later transfer got its handle does not
     // replace it.

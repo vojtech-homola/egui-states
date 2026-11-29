@@ -26,6 +26,7 @@ pub(crate) struct TransferShared {
     /// status change.
     view: Option<Arc<EndpointView>>,
     /// The engine that runs the transfer, for `cancel`.
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(super) engine: Weak<engine::Inner>,
     /// The endpoint of the transfer.
     pub(super) endpoint: u64,
@@ -89,8 +90,14 @@ impl TransferShared {
         self.state.lock().done = done;
     }
 
+    /// Keeps the data of a transfer received into memory: on a client
+    /// endpoint the endpoint keeps it, so that a new offer does not take it
+    /// away.
     pub(super) fn set_data(&self, data: Vec<u8>) {
-        self.state.lock().data = Some(data);
+        match &self.view {
+            Some(view) => view.store_data(data),
+            None => self.state.lock().data = Some(data),
+        }
     }
 
     /// Moves the transfer to `status` unless it has already finished;
@@ -157,6 +164,7 @@ impl TransferShared {
         }
     }
 
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn take_data(&self) -> Option<Vec<u8>> {
         let mut state = self.state.lock();
         if state.status == TransferStatus::Done {
@@ -185,6 +193,7 @@ impl TransferShared {
     }
 
     /// Cancels the transfer; nothing happens once it has finished.
+    #[cfg_attr(not(any(feature = "server", feature = "python")), allow(dead_code))]
     pub(crate) fn cancel(self: &Arc<Self>, reason: Option<String>) {
         if self.is_finished() {
             return;
@@ -253,13 +262,13 @@ fn files_done(sizes: &[u64], done: u64) -> u32 {
 ///
 /// A handle is cheap to clone, and every clone shows the same transfer.
 /// Dropping it does not cancel the transfer.
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 #[derive(Clone)]
 pub struct TransferHandle {
     pub(crate) shared: Arc<TransferShared>,
 }
 
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 impl TransferHandle {
     pub(crate) fn new(shared: Arc<TransferShared>) -> Self {
         Self { shared }
@@ -339,7 +348,7 @@ impl TransferHandle {
     }
 }
 
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 impl std::fmt::Debug for TransferHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TransferHandle")

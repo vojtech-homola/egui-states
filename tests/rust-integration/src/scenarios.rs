@@ -506,6 +506,26 @@ fn all_commands() -> Vec<egui_states_test_schema::data_enums::TestCommand> {
     ]
 }
 
+/// Waits for an offer on `download` and reads it.
+fn offered<M: egui_states::TransferMeta, R>(
+    download: &egui_states::Download<M>,
+    f: impl FnOnce(&egui_states::DownloadOffer<M>) -> R,
+) -> R {
+    wait("offer", || {
+        (download.status() == egui_states::TransferStatus::Offered).then_some(())
+    });
+    download.read_offer(f).expect("the offer waits")
+}
+
+/// Waits until the transfer of `download` has ended and returns how.
+fn downloaded<M: egui_states::TransferMeta>(
+    download: &egui_states::Download<M>,
+) -> egui_states::TransferStatus {
+    wait("download", || {
+        (!download.is_busy()).then(|| download.status())
+    })
+}
+
 /// Waits until a send of `upload` has ended and returns how.
 fn uploaded<M: egui_states::TransferMeta>(
     upload: &egui_states::Upload<M>,
@@ -536,16 +556,15 @@ fn data_enums(state: &State) {
     assert_eq!(e.optional.get(), Some(TestStatus::Failed("init".into())));
 
     s.command.emit(38u32);
-    let offer = wait("download with an enum as metadata", || {
-        e.download.take_offer()
-    });
+    let meta = offered(&e.download, |offer| offer.meta().clone());
     assert_eq!(
-        offer.meta(),
-        &TestCommand::Report(TestStatus::Busy { progress: 1.0 })
+        meta,
+        TestCommand::Report(TestStatus::Busy { progress: 1.0 })
     );
-    let download = offer.accept_memory(1024);
+    assert!(e.download.accept_memory(1024));
     phase(s, 38);
-    assert_eq!(download.take_data().unwrap(), b"enum");
+    assert_eq!(downloaded(&e.download), TransferStatus::Done);
+    assert_eq!(e.download.take_data().unwrap(), b"enum");
     assert_eq!(e.command.get(), TestCommand::Pair(-1, "server".into()));
     assert_eq!(
         e.fixed.get(),
@@ -611,43 +630,53 @@ fn data_enums(state: &State) {
 /// the servers send on commands 40 to 42 and check their finished callbacks
 /// on command 43.
 fn file_transfers(state: &State) {
+    use egui_states::TransferStatus;
     use egui_states_test_schema::transfers::TransferInfo;
 
     let s = &state.integration;
     let t = &state.transfers;
     s.command.emit(40u32);
-    let plain = wait("plain offer", || t.files.take_offer());
-    assert_eq!(plain.name(), "hello.txt");
-    assert_eq!(plain.total_size(), Some(5));
-    let plain = plain.accept_memory(1024);
-    let typed = wait("typed offer", || t.results.take_offer());
+    let plain = offered(&t.files, |offer| {
+        (offer.name().to_string(), offer.total_size())
+    });
+    assert_eq!(plain, ("hello.txt".to_string(), Some(5)));
+    assert!(t.files.accept_memory(1024));
+    let typed = offered(&t.results, |offer| offer.meta().clone());
     assert_eq!(
-        typed.meta(),
-        &TransferInfo {
+        typed,
+        TransferInfo {
             run: 42,
             label: "label".into()
         }
     );
-    let typed = typed.accept_memory(1024);
+    assert!(t.results.accept_memory(1024));
     transfer_phase(s, 40);
-    assert_eq!(plain.take_data().unwrap(), b"hello");
-    assert_eq!(typed.take_data().unwrap(), b"meta");
+    assert_eq!(downloaded(&t.files), TransferStatus::Done);
+    assert_eq!(t.files.take_data().unwrap(), b"hello");
+    assert_eq!(downloaded(&t.results), TransferStatus::Done);
+    assert_eq!(t.results.take_data().unwrap(), b"meta");
 
     s.command.emit(41u32);
-    wait("offer to reject", || t.files.take_offer()).reject("nope");
+    offered(&t.files, |_| ());
+    assert!(t.files.reject("nope"));
+    assert_eq!(t.files.status(), TransferStatus::Idle);
     transfer_phase(s, 41);
 
     s.command.emit(42u32);
-    let offer = wait("folder offer", || t.files.take_offer());
-    let mut names: Vec<_> = offer.files().iter().map(|f| f.name().to_string()).collect();
+    let mut names = offered(&t.files, |offer| {
+        offer
+            .files()
+            .iter()
+            .map(|f| f.name().to_string())
+            .collect::<Vec<_>>()
+    });
     names.sort();
     assert_eq!(names, ["run/a.txt", "run/empty", "run/sub/b.txt"]);
     let dir = std::env::temp_dir().join(format!("egui_states_probe_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let handle = offer.accept_dir(&dir);
+    assert!(t.files.accept_dir(&dir));
     transfer_phase(s, 42);
-    wait("saved", || handle.is_finished().then_some(()));
-    assert_eq!(handle.status(), egui_states::TransferStatus::Done);
+    assert_eq!(downloaded(&t.files), TransferStatus::Done);
     assert_eq!(std::fs::read(dir.join("run/a.txt")).unwrap(), b"alpha");
     assert_eq!(std::fs::read(dir.join("run/sub/b.txt")).unwrap(), b"beta");
     assert_eq!(std::fs::read(dir.join("run/empty")).unwrap(), b"");

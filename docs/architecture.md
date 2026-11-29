@@ -434,6 +434,27 @@ receiver that fails before it answers is reported to the client as
 `Receiver`, with its message. The `Reject` frame carries which of the three
 it is, so a client tells a refusal on purpose from a server-side failure.
 
+**Client endpoints.** On the client, `Upload` and `Download` are the
+transfer, as a `Request` is the request: there is no handle. Each client
+endpoint has a view that the engine updates in the same critical section as
+the endpoint, and a transfer forwards each status change to it while its own
+lock is held, so the view follows a transfer's changes in their order even
+when they come from several threads (the pump, a picker). The status kind is
+one atomic read; the view's lock is the last one taken (engine, then
+transfer, then view), so reading a status, the progress or the name never
+takes the engine's lock. The view shows the latest send or offer: `Idle`
+when nothing is shown, `Offered` for an offer not answered yet, then
+`Pending`, `Running`, `Done` or `Failed`. A cancel, a rejection, a withdrawn
+offer and a closed picker go back to `Idle` at once, and a late status of the
+transfer they left is ignored. The data of a memory download stays on the
+endpoint, so a new offer does not take it away.
+
+A `Download` answers an offer by its key: every transfer of an engine has a
+key that is never used again, and `read_offer` remembers the key of the offer
+it showed. An accept or a rejection takes the right to answer only while that
+offer still waits unanswered, so one for an offer withdrawn, replaced or
+answered already does nothing.
+
 **Disconnects.** A transfer belongs to one connection. A disconnect fails every
 transfer on both sides as disconnected, and nothing is resumed after a
 reconnect. A client process that exits during a transfer can leave a
