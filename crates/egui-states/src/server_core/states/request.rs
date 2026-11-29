@@ -138,32 +138,34 @@ impl RequestCore {
     /// Sends `answer` to the request the calling worker delivers, unless the
     /// client stopped waiting for it.
     ///
-    /// An answer over the value size limit is replaced by a handler failure
-    /// and returned as an error to report.
+    /// An answer that cannot be sent, such as one over the value size limit,
+    /// is replaced by a handler failure and returned as an error to report:
+    /// on an error the request is failed already.
     pub(crate) fn answer(&self, answer: &[u8]) -> Result<(), String> {
-        if let Err(error) = check_value_size(&self.name, answer.len()) {
+        let sent = check_value_size(&self.name, answer.len()).and_then(|()| {
+            let Some(ticket) = self.current() else {
+                return Ok(());
+            };
+            let _latest = self.latest.lock();
+            if self.is_live(&ticket) && self.connected.load(Ordering::Acquire) {
+                let message = ServerHeader::serialize_request_done(
+                    self.id,
+                    self.resp_type,
+                    ticket.number,
+                    answer,
+                )
+                .map_err(str::to_owned)?;
+                self.sender.send(message);
+            }
+            Ok(())
+        });
+        if let Err(error) = &sent {
             self.fail(
                 RequestFailure::Handler,
                 &format!("the answer could not be sent: {error}"),
             );
-            return Err(error);
         }
-        let Some(ticket) = self.current() else {
-            return Ok(());
-        };
-        let _latest = self.latest.lock();
-        if self.is_live(&ticket) && self.connected.load(Ordering::Acquire) {
-            match ServerHeader::serialize_request_done(
-                self.id,
-                self.resp_type,
-                ticket.number,
-                answer,
-            ) {
-                Ok(message) => self.sender.send(message),
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        Ok(())
+        sent
     }
 
     /// Ends the request the calling worker delivers without an answer,
@@ -364,6 +366,7 @@ mod tests {
             message.starts_with("the answer could not be sent"),
             "{message}"
         );
+        assert!(receiver.try_recv().is_err(), "the request failed twice");
     }
 
     #[test]

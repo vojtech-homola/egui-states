@@ -224,12 +224,20 @@ where
         };
         match catch_unwind(AssertUnwindSafe(|| handler(request))) {
             Ok(Ok(answer)) => {
-                let sent = serialize_bytes(&answer)
-                    .map_err(|error| error.message().to_owned())
-                    .and_then(|answer| self.core.answer(&answer));
+                let sent = match serialize_bytes(&answer) {
+                    Ok(answer) => self.core.answer(&answer),
+                    Err(error) => {
+                        let error = error.message().to_owned();
+                        self.core.fail(
+                            RequestFailure::Handler,
+                            &format!("the answer could not be sent: {error}"),
+                        );
+                        Err(error)
+                    }
+                };
+                // On an error the request is failed already.
                 if let Err(error) = sent {
                     let message = format!("the answer could not be sent: {error}");
-                    self.core.fail(RequestFailure::Handler, &message);
                     self.report(location, data, "failed", &message);
                 }
             }

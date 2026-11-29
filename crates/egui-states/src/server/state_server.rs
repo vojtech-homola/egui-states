@@ -4253,6 +4253,68 @@ mod connection_tests {
             );
             server.stop();
         }
+
+        /// Serializes as an error, so it is never sent.
+        struct Unencodable;
+
+        impl Serialize for Unencodable {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot be encoded"))
+            }
+        }
+
+        // SAFETY: never serialized successfully, so no value ever has to
+        // match the description.
+        unsafe impl Typed for Unencodable {
+            fn get_type() -> ObjectType {
+                ObjectType::U8
+            }
+        }
+
+        /// An answer that cannot be sent fails the request once, with a
+        /// handler error.
+        #[test]
+        fn an_answer_that_cannot_be_sent_fails_the_request_once() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let mut options = ServerOptions::new();
+            options.signal_workers = 1;
+            let server = StateServer::with_options(options).unwrap();
+            let oversized = Request::<u8, String>::new(&server, "root.oversized").unwrap();
+            let unencodable = Request::<u8, Unencodable>::new(&server, "root.unencodable").unwrap();
+            let ping = Request::<()>::new(&server, "root.ping").unwrap();
+            let _handlers = (
+                oversized.on_request(|_| "x".repeat(VALUE_MAX_SIZE)),
+                unencodable.on_request(|_| Unencodable),
+                ping.on_request(|()| ()),
+            );
+
+            let mut peer = start(&server);
+            for request in [oversized.id(), unencodable.id()] {
+                peer.request(request, type_id::<u8>(), 1, &[0]);
+                let (id, number, outcome) = peer.outcomes(1).pop().unwrap();
+                assert_eq!((id, number), (request, 1));
+                match outcome {
+                    Outcome::Failed(RequestFailure::Handler, message) => assert!(
+                        message.starts_with("the answer could not be sent: "),
+                        "{message}"
+                    ),
+                    outcome => panic!("expected a handler error, got {outcome:?}"),
+                }
+                // The only worker sent everything for the request before it
+                // took this one, so a second failure would come first.
+                peer.request(ping.id(), type_id::<()>(), 1, &[]);
+                assert_eq!(
+                    peer.outcomes(1),
+                    [(ping.id(), 1, Outcome::Done(Vec::new()))]
+                );
+            }
+            server.stop();
+        }
     }
 
     /// Connections with TLS.
