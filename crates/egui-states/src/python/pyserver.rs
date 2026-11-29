@@ -12,7 +12,7 @@ use pyo3::exceptions::{
     PyIndexError, PyKeyError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyDict, PyList};
+use pyo3::types::{PyByteArray, PyDict, PyList, PyString};
 
 use crate::ObjectType;
 use crate::hashing::NoHashMap;
@@ -686,7 +686,11 @@ impl StateServerCore {
     /// Ends the request the calling worker delivers without an answer;
     /// `kind` is 0 for no handler, 1 for a rejection, 2 for a handler error
     /// and 3 for a request that could not be decoded.
-    fn request_fail(&self, value_id: u64, kind: u8, message: &str) -> PyResult<()> {
+    ///
+    /// Text that is not valid Unicode, such as a lone surrogate of a file
+    /// name, reaches the client with replacement characters, so the failure
+    /// is always sent.
+    fn request_fail(&self, value_id: u64, kind: u8, message: &Bound<PyString>) -> PyResult<()> {
         let (request, _) = self.inner_request(value_id)?;
         let failure = match kind {
             0 => RequestFailure::NoHandler,
@@ -699,7 +703,7 @@ impl StateServerCore {
                 )));
             }
         };
-        request.fail(failure, message);
+        request.fail(failure, &message.to_string_lossy());
         Ok(())
     }
 

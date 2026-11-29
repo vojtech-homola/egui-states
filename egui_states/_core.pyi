@@ -201,7 +201,9 @@ class StateServerCore:
             value_id (int): Protocol id of the request.
             kind (int): 0 for no handler, 1 for a rejection, 2 for a handler
                 error and 3 for a request that could not be decoded.
-            message (str): The reason or the error message.
+            message (str): The reason or the error message. Text that is not
+                valid Unicode, such as a lone surrogate, is sent with
+                replacement characters.
         """
 
     # lists -----------------------------------------------------------------------

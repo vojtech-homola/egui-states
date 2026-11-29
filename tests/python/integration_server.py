@@ -481,7 +481,9 @@ def configure_requests(st):
         raise RequestRejected(reason)
 
     def fail(number):
-        raise ValueError(f"bad {number}")
+        # A lone surrogate, as in a file name decoded with `surrogateescape`,
+        # still reaches the client, with a replacement character.
+        raise ValueError(f"bad {number} \udcff")
 
     def slow(number):
         st.request_started.set(number)

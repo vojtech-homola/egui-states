@@ -823,3 +823,98 @@ def test_request_rejected_carries_its_reason() -> None:
     copy = pickle.loads(pickle.dumps(rejection))
     assert isinstance(copy, RequestRejected)
     assert copy.reason == rejection.reason
+
+
+class _RequestServer:
+    """Forwards to the native server and records the failures of requests.
+
+    ``request_begin`` always says to run, so ``_serve`` can be called outside
+    a delivery; the native ``request_fail`` then sends nothing but still
+    converts its message.
+    """
+
+    def __init__(self, server: Any, fail_raises: int = 0) -> None:
+        self._server = server
+        self._fail_raises = fail_raises
+        self.failures: list[tuple[int, str]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._server, name)
+
+    @staticmethod
+    def request_begin(_value_id: int) -> bool:
+        return True
+
+    def request_fail(self, value_id: int, kind: int, message: str) -> None:
+        self.failures.append((kind, message))
+        if self._fail_raises:
+            self._fail_raises -= 1
+            raise RuntimeError("the failure could not be queued")
+        self._server.request_fail(value_id, kind, message)
+
+
+def test_request_failures_with_unencodable_text_are_sent_and_reported(
+    local_bundle: tuple[StatesServer, State, list[Exception]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _server, states, errors = local_bundle
+    echo = states.integration.echo
+    server = _RequestServer(echo._server)
+    monkeypatch.setattr(echo, "_server", server)
+
+    def bad_file(text: str) -> str:
+        raise ValueError(f"bad filename: {text}")
+
+    def refuse(text: str) -> str:
+        raise RequestRejected(f"cannot open {text}")
+
+    # A lone surrogate, as a file name decoded with `surrogateescape` has.
+    name = b"\xff".decode(errors="surrogateescape")
+    echo.on_request(bad_file)
+    echo._serve((name,))
+    assert server.failures == [(2, f"ValueError: bad filename: {name}")]
+    assert len(errors) == 1
+    cause = errors.pop().__cause__
+    assert isinstance(cause, ValueError)
+    assert cause.args == (f"bad filename: {name}",)
+
+    server.failures.clear()
+    echo.on_request(refuse)
+    echo._serve((name,))
+    assert server.failures == [(1, f"cannot open {name}")]
+    assert not errors
+
+
+def test_a_request_failure_that_cannot_be_sent_is_reported_and_replaced(
+    local_bundle: tuple[StatesServer, State, list[Exception]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _server, states, errors = local_bundle
+    echo = states.integration.echo
+    server = _RequestServer(echo._server, fail_raises=1)
+    monkeypatch.setattr(echo, "_server", server)
+
+    def broken(_text: str) -> str:
+        raise ValueError("broken")
+
+    echo.on_request(broken)
+    echo._serve(("x",))
+    assert server.failures == [(2, "ValueError: broken"), (2, "the failure could not be sent")]
+    causes = [type(error.__cause__) for error in errors]
+    assert causes == [RuntimeError, ValueError]
+    errors.clear()
+
+    # A reason that cannot be read is a failure to send the rejection.
+    class Unprintable:
+        def __str__(self) -> str:
+            raise TypeError("no text")
+
+    def refuse(_text: str) -> str:
+        raise RequestRejected(Unprintable())  # ty: ignore[invalid-argument-type]
+
+    server.failures.clear()
+    echo.on_request(refuse)
+    echo._serve(("x",))
+    assert server.failures == [(2, "the failure could not be sent")]
+    assert [type(error.__cause__) for error in errors] == [TypeError]
+    errors.clear()

@@ -439,6 +439,10 @@ class _RequestBase[R](_CallbackBase):
     def _serve(self, args: tuple[Any, ...]) -> None:
         """Run the handler for the request a worker delivers and send its result.
 
+        Whatever happens after the handler ran, the request is answered: a
+        failure that cannot be sent is reported and replaced by a handler
+        error with a fixed message.
+
         Args:
             args (tuple[Any, ...]): The decoded request as the handler's
                 arguments: empty for ``()``.
@@ -451,20 +455,54 @@ class _RequestBase[R](_CallbackBase):
         if handler is None:
             server.request_fail(value_id, _REQUEST_NO_HANDLER, "")
             return
-        manager = self._signals_manager
         try:
             answer = handler(*args)
         except RequestRejected as rejection:
-            server.request_fail(value_id, _REQUEST_REJECTED, rejection.reason)
+            self._fail(handler, args, rejection)
             return
         except BaseException as error:
-            server.request_fail(value_id, _REQUEST_HANDLER, manager._describe_exception(error))
-            manager._report(manager._callback_error(value_id, handler, args, error))
+            self._fail(handler, args, error)
+            self._report_error(handler, args, error)
             return
         try:
             server.request_answer(value_id, answer)
         except BaseException as error:
-            manager._report(manager._callback_error(value_id, handler, args, error))
+            # The answer could not be sent, and the request is failed already.
+            self._report_error(handler, args, error)
+
+    def _fail(self, handler: Callable[..., R], args: tuple[Any, ...], error: BaseException) -> None:
+        """Fail the request being served for what the handler raised; never raises.
+
+        Args:
+            handler (Callable[..., R]): The handler that ran, for a report.
+            args (tuple[Any, ...]): Its arguments, for a report.
+            error (BaseException): What the handler raised: a rejection, or a
+                handler error.
+        """
+        try:
+            if isinstance(error, RequestRejected):
+                kind, message = _REQUEST_REJECTED, error.reason
+            else:
+                kind, message = _REQUEST_HANDLER, self._signals_manager._describe_exception(error)
+            self._server.request_fail(self._value_id, kind, message)
+            return
+        except BaseException as fail_error:
+            self._report_error(handler, args, fail_error)
+        try:
+            self._server.request_fail(self._value_id, _REQUEST_HANDLER, "the failure could not be sent")
+        except BaseException as fail_error:
+            self._report_error(handler, args, fail_error)
+
+    def _report_error(self, handler: Callable[..., R], args: tuple[Any, ...], error: BaseException) -> None:
+        """Pass an error of serving a request to the error handler; never raises.
+
+        Args:
+            handler (Callable[..., R]): The handler that ran.
+            args (tuple[Any, ...]): Its arguments.
+            error (BaseException): What was raised.
+        """
+        manager = self._signals_manager
+        manager._report(manager._callback_error(self._value_id, handler, args, error))
 
 
 class Request[Q, R](_RequestBase[R]):
