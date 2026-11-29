@@ -158,7 +158,8 @@ while let Some(line) = state.log.take() {
 
 A `Request<Req, Resp>` sends a value to the server and receives the answer
 of its handler; `Resp` is `()` when only the outcome matters. One request is
-pending at a time, and the client reads its status without a lock:
+pending at a time, and reading its status takes no lock while it is `Idle`,
+`Pending` or `Done`:
 
 ```rust
 #[derive(egui_states::State)]
