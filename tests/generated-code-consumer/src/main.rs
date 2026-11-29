@@ -73,6 +73,11 @@ mod tests {
         assert_eq!(initials.counter.get().unwrap(), 7);
         assert!(initials.flag.get().unwrap());
         assert_eq!(initials.plain.get().unwrap(), 0);
+        let _lookup = initials.lookup.on_request(|choice| match choice {
+            bindings::enums::Choice::High => Some(bindings::structs::Inner { enabled: true }),
+            bindings::enums::Choice::Low => None,
+        });
+        let _ping = initials.ping.on_request(|()| ());
     }
 
     #[cfg(feature = "awkward")]

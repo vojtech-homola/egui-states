@@ -1,4 +1,6 @@
-use egui_states::{Data, Signal, State, StatesCreator, Static, StaticAtomic, Value, ValueAtomic};
+use egui_states::{
+    Data, Request, Signal, State, StatesCreator, Static, StaticAtomic, Value, ValueAtomic,
+};
 use std::collections::HashMap;
 
 #[egui_states::typed(rust_derive(
@@ -92,6 +94,8 @@ pub struct Initials {
     pub flag: StaticAtomic<bool>,
     pub plain: Value<i32>,
     pub reset: Signal<()>,
+    pub lookup: Request<Choice, Option<Inner>>,
+    pub ping: Request<()>,
 }
 
 // Reusing a state containing a HashMap used to fail nondeterministically.

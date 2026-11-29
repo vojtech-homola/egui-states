@@ -137,6 +137,8 @@ pub(crate) enum StateType {
     ValueMap(String, ObjectType, ObjectType),
     ValueVec(String, ObjectType),
     Signal(String, ObjectType, bool),
+    /// Name, request type and answer type.
+    Request(String, ObjectType, ObjectType),
     /// Name, element type, header type (`None` for a state without one) and
     /// whether the field is marked for low send priority.
     Data(String, DataType, Option<ObjectType>, bool),
@@ -177,6 +179,7 @@ impl StateType {
             | Self::ValueMap(name, ..)
             | Self::ValueVec(name, ..)
             | Self::Signal(name, ..)
+            | Self::Request(name, ..)
             | Self::Data(name, ..)
             | Self::DataTake(name, ..)
             | Self::DataMulti(name, ..)
@@ -420,6 +423,11 @@ impl StatesCreator for StatesCreatorBuild {
             states_creator::REQUEST_HASH_ID,
         );
 
+        self.states.push(StateType::Request(
+            name.to_owned(),
+            Req::get_type(),
+            Resp::get_type(),
+        ));
         // Codegen only walks the layout, so the handle needs no connection.
         Request::new(
             full_name,
