@@ -67,6 +67,44 @@ pub fn register_callbacks(server: &StatesServer) -> Vec<s::CallbackHandle> {
         Ok(format!("waited {seconds} s on the Rust server"))
     }));
 
+    let queries = states.queries.clone();
+    callbacks.push(states.queries.ask_confirm.connect(move |()| {
+        use crate::bindings::structs::Dialog;
+
+        // `ask` holds this callback worker until the GUI answers.
+        let dialog = Dialog {
+            title: "Confirm".into(),
+            text: "Do you want to continue?".into(),
+            confirm: true,
+        };
+        let answer = match queries
+            .dialog
+            .ask(dialog, Some(std::time::Duration::from_secs(30)))
+        {
+            Ok(true) => "confirmed".to_owned(),
+            Ok(false) => "cancelled".to_owned(),
+            Err(s::QueryError::Timeout) => "timed out".to_owned(),
+            Err(error) => format!("no answer: {error}"),
+        };
+        queries.last_answer.set(answer)
+    }));
+    let queries = states.queries.clone();
+    callbacks.push(states.queries.send_notices.connect(move |()| {
+        // Notices nobody waits for queue up and are shown one after another.
+        let accepted = (1..=3)
+            .filter(|number| {
+                queries.dialog.send(crate::bindings::structs::Dialog {
+                    title: "Notice".into(),
+                    text: format!("Notice {number} of 3."),
+                    confirm: false,
+                })
+            })
+            .count();
+        queries
+            .last_answer
+            .set(format!("{accepted} of 3 notices queued"))
+    }));
+
     // One queued signal keeps the commands in order; `match` reads each
     // variant's fields.
     let commands = states.commands.clone();
