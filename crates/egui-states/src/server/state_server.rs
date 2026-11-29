@@ -30,6 +30,7 @@ use crate::server_core::states::data_take::{
 use crate::server_core::states::image::multi::ImageMulti as CoreImageMulti;
 use crate::server_core::states::image::single::Image as CoreImage;
 use crate::server_core::states::map::ValueMap as CoreMap;
+use crate::server_core::states::query::QueryCore as CoreQuery;
 use crate::server_core::states::request::RequestCore as CoreRequest;
 use crate::server_core::states::value::{
     SignalCore as CoreSignal, ValueCore as CoreValue, ValueStaticCore as CoreStatic,
@@ -694,6 +695,27 @@ impl StateServer {
             ServerError::new(format!("request not found after registration: {name}"))
         })?;
         Ok((id, value))
+    }
+
+    pub(super) fn add_query<Req, Resp>(
+        &self,
+        name: String,
+        capacity: usize,
+    ) -> Result<(u64, Arc<CoreQuery>)>
+    where
+        Req: Typed,
+        Resp: Typed,
+    {
+        let question_type = Req::get_type().get_hash();
+        let answer_type = Resp::get_type().get_hash();
+        let mut server = self.inner.server.write();
+        let id = server
+            .add_query(&name, question_type, answer_type, capacity)
+            .map_err(ServerError::new)?;
+        let query = server.get_query(id).ok_or_else(|| {
+            ServerError::new(format!("query not found after registration: {name}"))
+        })?;
+        Ok((id, query))
     }
 
     /// The signals of the server, which log its diagnostics.
@@ -2415,8 +2437,10 @@ mod connection_tests {
                 }
                 ServerHeader::ValueVec(.., length)
                 | ServerHeader::RequestDone(.., length)
-                | ServerHeader::RequestFailed(.., length) => *length as usize,
+                | ServerHeader::RequestFailed(.., length)
+                | ServerHeader::Query(.., length) => *length as usize,
                 ServerHeader::Update(_)
+                | ServerHeader::QueryWithdraw(..)
                 | ServerHeader::TransferLimits(..)
                 | ServerHeader::Heartbeat(_)
                 | ServerHeader::KeepAlive => 0,
@@ -4381,6 +4405,304 @@ mod connection_tests {
                     [(ping.id(), 1, Outcome::Done(Vec::new()))]
                 );
             }
+            server.stop();
+        }
+    }
+
+    mod queries {
+        use super::*;
+        use crate::protocol::query::QueryFailure;
+        use crate::server::{Query, QueryError, Signal};
+
+        type Asked<T> = mpsc::Receiver<std::result::Result<T, QueryError>>;
+
+        /// What the server sent about questions, in order.
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Repaint,
+            Question(u64, u32, Vec<u8>),
+            Withdraw(u64, u32),
+        }
+
+        impl Peer {
+            fn answer(&mut self, id: u64, type_id: u32, number: u32, payload: &[u8]) {
+                let header = ClientHeader::QueryAnswer(id, type_id, number, payload.len() as u32);
+                self.send(header, payload);
+            }
+
+            fn fail(&mut self, id: u64, number: u32, failure: QueryFailure, message: &str) {
+                let payload = match failure {
+                    QueryFailure::TooLarge => Vec::new(),
+                    QueryFailure::Protocol => postcard::to_stdvec(message).unwrap(),
+                };
+                let header = ClientHeader::QueryFailed(id, number, failure, payload.len() as u32);
+                self.send(header, &payload);
+            }
+
+            /// Reads until a question arrives, and returns what was seen.
+            fn until_question(&mut self) -> Vec<Seen> {
+                let mut seen = Vec::new();
+                loop {
+                    let messages = match self.next(Duration::from_secs(5)) {
+                        Event::Frame(messages) => messages,
+                        Event::Closed(code) => panic!("connection closed: {code:?}"),
+                        Event::Silent => panic!("no question within 5s: {seen:?}"),
+                    };
+                    for (header, payload) in messages {
+                        match header {
+                            ServerHeader::Update(_) => seen.push(Seen::Repaint),
+                            ServerHeader::Query(id, _, number, _) => {
+                                seen.push(Seen::Question(id, number, payload));
+                            }
+                            ServerHeader::QueryWithdraw(id, number) => {
+                                seen.push(Seen::Withdraw(id, number));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if matches!(seen.last(), Some(Seen::Question(..))) {
+                        return seen;
+                    }
+                }
+            }
+
+            /// The number of the next question.
+            fn question(&mut self) -> u32 {
+                match self.until_question().pop() {
+                    Some(Seen::Question(_, number, _)) => number,
+                    _ => unreachable!(),
+                }
+            }
+
+            /// Whether a question or a withdrawal arrives within `within`.
+            fn hears_of_questions(&mut self, within: Duration) -> bool {
+                let deadline = Instant::now() + within;
+                while Instant::now() < deadline {
+                    if let Event::Frame(messages) = self.next(Duration::from_millis(50))
+                        && messages.iter().any(|(header, _)| {
+                            matches!(
+                                header,
+                                ServerHeader::Query(..) | ServerHeader::QueryWithdraw(..)
+                            )
+                        })
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+
+        fn start(server: &StateServer) -> (Peer, u16) {
+            server.finalize().unwrap();
+            let port = free_port();
+            server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+            (Peer::connect(port, None), port)
+        }
+
+        fn type_id<T: Typed>() -> u32 {
+            T::get_type().get_hash()
+        }
+
+        /// Asks `question` on another thread once a client is connected.
+        fn ask<T>(query: &Query<String, T>, question: &str) -> Asked<T>
+        where
+            T: for<'a> Deserialize<'a> + Typed + Send + 'static,
+        {
+            let (query, question) = (query.clone(), question.to_owned());
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let result = loop {
+                    match query.ask(question.clone(), None) {
+                        Err(QueryError::NotConnected) if Instant::now() < deadline => {
+                            thread::yield_now();
+                        }
+                        result => break result,
+                    }
+                };
+                let _ = sender.send(result);
+            });
+            receiver
+        }
+
+        fn result<T>(asked: &Asked<T>) -> std::result::Result<T, QueryError> {
+            asked.recv_timeout(Duration::from_secs(5)).unwrap()
+        }
+
+        /// The question follows the initial sync and its repaint, and the
+        /// answer to it returns from `ask`; one with another number is
+        /// dropped.
+        #[test]
+        fn a_question_follows_the_sync_and_is_answered() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let _value = crate::server::Value::new(&server, "root.value", 5_i32, false).unwrap();
+            let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
+            let asked = ask(&query, "sure?");
+            let (mut peer, _) = start(&server);
+
+            let seen = peer.until_question();
+            let question = postcard::to_stdvec("sure?").unwrap();
+            assert_eq!(
+                seen,
+                [Seen::Repaint, Seen::Question(query.id(), 1, question)]
+            );
+            assert!(query.is_busy());
+            peer.answer(query.id(), type_id::<bool>(), 2, &[1]);
+            thread::sleep(Duration::from_millis(50));
+            assert!(asked.try_recv().is_err(), "a wrong number was taken");
+            peer.answer(query.id(), type_id::<bool>(), 1, &[1]);
+            assert_eq!(result(&asked), Ok(true));
+            assert!(!query.is_busy());
+            server.stop();
+        }
+
+        #[test]
+        fn failures_of_the_client_reach_ask() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let query = Query::<String, String>::new(&server, "root.query", 1).unwrap();
+            let (mut peer, _) = start(&server);
+
+            let asked = ask(&query, "a");
+            let number = peer.question();
+            peer.fail(query.id(), number, QueryFailure::TooLarge, "");
+            assert_eq!(result(&asked), Err(QueryError::TooLarge));
+
+            let asked = ask(&query, "b");
+            let number = peer.question();
+            peer.fail(query.id(), number, QueryFailure::Protocol, "cannot decode");
+            assert_eq!(
+                result(&asked),
+                Err(QueryError::Protocol("cannot decode".to_owned()))
+            );
+
+            // An answer that does not decode is a protocol error.
+            let asked = ask(&query, "c");
+            let number = peer.question();
+            peer.answer(query.id(), type_id::<String>(), number, &[5, b'a']);
+            assert!(matches!(
+                result(&asked),
+                Err(QueryError::Protocol(message))
+                    if message.starts_with("the answer could not be decoded")
+            ));
+            server.stop();
+        }
+
+        #[test]
+        fn a_disconnect_ends_the_question() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
+            let (mut peer, _) = start(&server);
+            let asked = ask(&query, "a");
+            peer.question();
+            peer.close();
+            assert_eq!(result(&asked), Err(QueryError::Disconnected));
+            assert!(!query.is_busy());
+            server.stop();
+        }
+
+        /// A takeover ends the first client's question, and the second
+        /// client never sees it.
+        #[test]
+        fn a_takeover_ends_the_question_of_the_first_client() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
+            let (mut first, port) = start(&server);
+            let asked = ask(&query, "a");
+            first.question();
+            let mut second = Peer::connect(port, None);
+            assert_eq!(result(&asked), Err(QueryError::Disconnected));
+            assert!(!second.hears_of_questions(Duration::from_millis(300)));
+            assert!(!query.is_busy());
+            server.stop();
+        }
+
+        /// An answer for an id the server does not know is logged, and the
+        /// connection goes on.
+        #[test]
+        fn an_answer_for_an_unknown_id_is_logged() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let error = crate::test_support::server_logs(log::Level::Error);
+            let server = StateServer::new().unwrap();
+            let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
+            let (mut peer, _) = start(&server);
+            peer.answer(17, type_id::<bool>(), 1, &[1]);
+            let logged = error.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(logged.contains("Query with id 17 not found"), "{logged}");
+
+            let asked = ask(&query, "a");
+            let number = peer.question();
+            peer.answer(query.id(), type_id::<bool>(), number, &[0]);
+            assert_eq!(result(&asked), Ok(false));
+            server.stop();
+        }
+
+        /// A failure the client reports for a question of `send()` is
+        /// logged as an error, and the turn goes on.
+        #[test]
+        fn a_failure_of_a_sent_question_is_logged() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let error = crate::test_support::server_logs(log::Level::Error);
+            let server = StateServer::new().unwrap();
+            let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
+            let (mut peer, _) = start(&server);
+            wait("connected", || server.is_connected());
+            assert!(query.send("notice".to_owned()));
+            let number = peer.question();
+            peer.fail(query.id(), number, QueryFailure::Protocol, "broken");
+            let logged = error.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                logged.contains("root.query") && logged.contains("broken"),
+                "{logged}"
+            );
+            assert!(query.send("next".to_owned()));
+            server.stop();
+        }
+
+        /// The answer needs no worker: with the only one blocked in `ask`
+        /// inside a callback, the answer still arrives.
+        #[test]
+        fn ask_inside_a_callback_gets_its_answer() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let mut options = ServerOptions::new();
+            options.signal_workers = 1;
+            let server = StateServer::with_options(options).unwrap();
+            let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
+            let signal = Signal::<()>::new(&server, "root.signal", false).unwrap();
+            let (sender, answered) = mpsc::channel();
+            let asking = query.clone();
+            let _handle = signal.connect(move |()| {
+                let _ = sender.send(asking.ask("from a callback".to_owned(), None));
+            });
+            let (mut peer, _) = start(&server);
+            wait("connected", || server.is_connected());
+
+            let id = crate::hashing::generate_value_id("root.signal");
+            peer.send(ClientHeader::Signal(id, type_id::<()>(), 0), &[]);
+            let number = peer.question();
+            peer.answer(query.id(), type_id::<bool>(), number, &[1]);
+            assert_eq!(
+                answered.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Ok(true)
+            );
             server.stop();
         }
     }

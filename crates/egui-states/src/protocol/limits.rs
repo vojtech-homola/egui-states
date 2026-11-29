@@ -1,5 +1,7 @@
 //! Size limits both peers apply.
 
+use std::borrow::Cow;
+
 // TODO: make these constants configurable
 /// The largest serialized value of a state.
 pub(crate) const VALUE_MAX_SIZE: usize = 1024 * 1024; // 1 MB
@@ -36,6 +38,22 @@ pub(crate) fn check_value_size(name: impl std::fmt::Display, size: usize) -> Res
     Ok(())
 }
 
+/// Bytes of the message of a failed request or question at most, the
+/// ellipsis that marks a cut included. A rejection reason, an exception text,
+/// a panic message or a decoding error may be of any length, and one over the
+/// WebSocket message limit would make the peer drop the connection.
+pub(crate) const MAX_FAILURE_MESSAGE: usize = 4096;
+
+/// `message`, cut on a character boundary to [`MAX_FAILURE_MESSAGE`] bytes
+/// with `…` at the end when it is longer.
+pub(crate) fn cut_failure_message(message: &str) -> Cow<'_, str> {
+    if message.len() <= MAX_FAILURE_MESSAGE {
+        return Cow::Borrowed(message);
+    }
+    let end = message.floor_char_boundary(MAX_FAILURE_MESSAGE - '…'.len_utf8());
+    Cow::Owned(format!("{}…", &message[..end]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,5 +66,23 @@ mod tests {
         let error = check_value_size("root.value", VALUE_MAX_SIZE + 1).unwrap_err();
         assert!(error.contains("root.value"), "{error}");
         assert!(error.contains(&(VALUE_MAX_SIZE + 1).to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_failure_message_is_cut_on_a_character_boundary() {
+        let fits = "x".repeat(MAX_FAILURE_MESSAGE);
+        assert_eq!(cut_failure_message(&fits), fits);
+
+        let long = "x".repeat(MAX_FAILURE_MESSAGE + 1);
+        let cut = cut_failure_message(&long);
+        assert_eq!(cut.len(), MAX_FAILURE_MESSAGE);
+        assert!(cut.ends_with("x…"), "{cut}");
+
+        // Two bytes per character: the cut moves back to a boundary.
+        let wide = "é".repeat(MAX_FAILURE_MESSAGE);
+        let cut = cut_failure_message(&wide);
+        assert!(cut.len() <= MAX_FAILURE_MESSAGE, "{}", cut.len());
+        assert!(cut.ends_with("é…"), "{cut}");
+        assert_eq!(cut.chars().count(), (MAX_FAILURE_MESSAGE - 3) / 2 + 1);
     }
 }

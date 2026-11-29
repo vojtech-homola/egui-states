@@ -481,6 +481,7 @@ impl StateServerCore {
                         .ok_or_else(|| missing("request answer", id))?;
                     PyState::Request(state, answer)
                 }
+                StateRef::Query(_) => return Err(missing("query", id)),
             };
             states.insert(id, state);
         }

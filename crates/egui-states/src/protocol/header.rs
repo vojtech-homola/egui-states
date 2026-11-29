@@ -7,6 +7,7 @@ use crate::protocol::collections::{MapHeader, VecHeader};
 use crate::protocol::data::{DataHeader, DataMultiTakeHeader, DataTakeHeader, MultiDataHeader};
 use crate::protocol::file_transfer::TransferFrame;
 use crate::protocol::image::{ImageHeader, ImageMultiHeader};
+use crate::protocol::query::QueryFailure;
 use crate::protocol::request::RequestFailure;
 
 // ServerHeader ---------------------------------------------------------------
@@ -53,6 +54,12 @@ pub(crate) enum ServerHeader {
     /// A request that ended without an answer: state id, request number,
     /// why, payload length.
     RequestFailed(u64, u32, RequestFailure, u32),
+    /// A question for the client: state id, question type id, question
+    /// number, payload length.
+    Query(u64, u32, u32, u32),
+    /// Takes back a question the client has not answered yet: state id,
+    /// question number.
+    QueryWithdraw(u64, u32),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,6 +79,12 @@ pub(crate) enum ClientHeader {
     Request(u64, u32, u32, u32),
     /// Stops waiting for a request: state id, request number.
     RequestCancel(u64, u32),
+    /// The answer to a question: state id, answer type id, question number,
+    /// payload length.
+    QueryAnswer(u64, u32, u32, u32),
+    /// A question the client could not answer: state id, question number,
+    /// why, payload length.
+    QueryFailed(u64, u32, QueryFailure, u32),
 }
 
 #[cfg(test)]
@@ -135,6 +148,8 @@ mod tests {
             ServerHeader::KeepAlive,
             ServerHeader::RequestDone(1, 2, 3, 0),
             ServerHeader::RequestFailed(1, 3, RequestFailure::NoHandler, 0),
+            ServerHeader::Query(1, 2, 3, 0),
+            ServerHeader::QueryWithdraw(1, 3),
         ];
         for (index, header) in server.iter().enumerate() {
             let data: FastVec<32> = serialize(header).unwrap();
@@ -156,6 +171,8 @@ mod tests {
             ClientHeader::AckKey(1, 2),
             ClientHeader::Request(1, 2, 3, 0),
             ClientHeader::RequestCancel(1, 3),
+            ClientHeader::QueryAnswer(1, 2, 3, 0),
+            ClientHeader::QueryFailed(1, 3, QueryFailure::TooLarge, 0),
         ];
         for (index, header) in client.iter().enumerate() {
             let data: FastVec<32> = serialize(header).unwrap();
@@ -330,6 +347,10 @@ mod tests {
             ],
         );
         assert_tags(
+            "QueryFailure",
+            &[QueryFailure::TooLarge, QueryFailure::Protocol],
+        );
+        assert_tags(
             "MapHeader",
             &[
                 MapHeader::All(0),
@@ -497,6 +518,19 @@ mod tests {
                 3
             )),
             [19, 5, 2, 1, 3]
+        );
+        assert_eq!(
+            bytes(&ServerHeader::Query(300, 7, 2, 4)),
+            [20, 0xac, 0x02, 7, 2, 4]
+        );
+        assert_eq!(bytes(&ServerHeader::QueryWithdraw(5, 2)), [21, 5, 2]);
+        assert_eq!(
+            bytes(&ClientHeader::QueryAnswer(300, 7, 2, 4)),
+            [10, 0xac, 0x02, 7, 2, 4]
+        );
+        assert_eq!(
+            bytes(&ClientHeader::QueryFailed(5, 2, QueryFailure::Protocol, 3)),
+            [11, 5, 2, 1, 3]
         );
         assert_eq!(
             bytes(&ClientHeader::Handshake(7, Some(1), None)),

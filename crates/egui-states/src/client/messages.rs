@@ -6,9 +6,10 @@ use crate::client::states_creator::ValuesList;
 use crate::file_transfer::TransferLimits;
 use crate::protocol::data::{DataMultiTakeHeader, MultiDataHeader};
 use crate::protocol::image::ImageMultiHeader;
+use crate::protocol::query::QueryFailure;
 use crate::protocol::{
-    ClientHeader, FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT, MessageData, ServerHeader, serialize,
-    serialize_to_data,
+    ClientHeader, FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT, MessageData, ServerHeader,
+    cut_failure_message, serialize, serialize_to_data,
 };
 
 pub(crate) enum ChannelMessage {
@@ -24,6 +25,9 @@ pub(crate) enum ChannelMessage {
     Request(u64, u32, u32, MessageData),
     /// Stops waiting for a request: state id, request number.
     RequestCancel(u64, u32),
+    /// A question that gets no answer: state id, question number, why, and
+    /// the message for [`QueryFailure::Protocol`], cut when it is sent.
+    QueryFailed(u64, u32, QueryFailure, String),
     /// An encoded file transfer message.
     Raw(Vec<u8>),
     /// Panics the send task, to test that its panics are contained.
@@ -97,6 +101,16 @@ fn parse_to_send(message: ChannelMessage, data: &mut FastVec<64>) {
         }
         ChannelMessage::RequestCancel(id, number) => {
             serialize_to_data(&ClientHeader::RequestCancel(id, number), data).unwrap();
+        }
+        ChannelMessage::QueryFailed(id, number, failure, message) => {
+            let payload = match failure {
+                QueryFailure::TooLarge => Vec::new(),
+                QueryFailure::Protocol => postcard::to_stdvec(&cut_failure_message(&message))
+                    .expect("Failed to serialize the message"),
+            };
+            let header = ClientHeader::QueryFailed(id, number, failure, payload.len() as u32);
+            serialize_to_data(&header, data).unwrap();
+            data.extend_from_data(&FastVec::<0>::Heap(payload));
         }
         ChannelMessage::Raw(message) => data.extend_from_data(&FastVec::<0>::Heap(message)),
         #[cfg(test)]
@@ -330,6 +344,17 @@ pub(crate) async fn handle_message(
             Some(request) => request.fail(number, failure, &payload)?,
             None => return Err(format!("Request with id {} not found", id)),
         },
+        ServerHeader::Query(id, _, number, _) => {
+            // Possible when the layouts differ, as the handshake checks them
+            // only for a server given a version. The server is told, or its
+            // question waits for good.
+            let message = format!("Query with id {id} not found");
+            client.send_query_failed(id, number, QueryFailure::Protocol, message.clone());
+            return Err(message);
+        }
+        ServerHeader::QueryWithdraw(id, _) => {
+            return Err(format!("Query with id {id} not found"));
+        }
         ServerHeader::Static(id, type_id, ..) => match vals.static_value(id) {
             Some(value) => value.update_value(type_id, &payload)?,
             None => return Err(format!("Static with id {} not found", id)),
@@ -1009,7 +1034,9 @@ mod serializer_tests {
                 | ClientHeader::Signal(_, _, size)
                 | ClientHeader::Message(size)
                 | ClientHeader::Transfer(_, _, size)
-                | ClientHeader::Request(_, _, _, size) => size as usize,
+                | ClientHeader::Request(_, _, _, size)
+                | ClientHeader::QueryAnswer(_, _, _, size)
+                | ClientHeader::QueryFailed(_, _, _, size) => size as usize,
                 ClientHeader::Ack(_)
                 | ClientHeader::AckKey(..)
                 | ClientHeader::Handshake(..)
