@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use egui_states::build_scripts::{generate_python, generate_rust};
 use egui_states::{
     ClientBuilder, Data, DataMulti, DataMultiTake, DataTake, Download, Image, ImageMulti, MapState,
-    Request, Signal, State, StatesCreator, Static, StaticAtomic, Upload, Value, ValueAtomic,
+    Query, Request, Signal, State, StatesCreator, Static, StaticAtomic, Upload, Value, ValueAtomic,
     ValueTake, VecState,
 };
 
@@ -330,6 +330,9 @@ impl State for AllKinds {
         let _: Request<String, GeneratedOuter> = c.request("request");
         let _: Request<(), Vec<u8>> = c.request("request_empty");
         let _: Request<GeneratedEnum> = c.request("request_unit");
+        let _: Query<String, GeneratedOuter> = c.query("query");
+        let _: Query<(), bool> = c.queue(|c| c.query("query_empty"));
+        let _: Query<GeneratedEnum> = c.queue_capacity(3, |c| c.query("query_unit"));
         let _: Image = c.image("image");
         let _: ImageMulti = c.image_multi("images");
         let _: MapState<u16, GeneratedOuter> = c.map("map");
@@ -790,7 +793,7 @@ fn layout_hash_of_a_fixed_schema_is_stable() {
 /// registration cannot change the hash of any of them.
 #[test]
 fn layout_hash_of_a_schema_with_every_kind_is_stable() {
-    const GOLDEN: u64 = 9222265502055788407;
+    const GOLDEN: u64 = 15771704803938467156;
     assert_eq!(
         ClientBuilder::<AllKinds>::new(egui::Context::default(), 0).get_version_hash(),
         GOLDEN
@@ -1174,6 +1177,8 @@ one_state! {
     Download<Option<()>> => |c| c.download("state"),
     Request<Option<()>, u8> => |c| c.request("state"),
     Request<u8, Vec<()>> => |c| c.request("state"),
+    Query<Option<()>, u8> => |c| c.query("state"),
+    Query<u8, Vec<()>> => |c| c.query("state"),
     Value<()> => |c| c.value("state", ()),
     Static<()> => |c| c.add_static("state", ()),
     VecState<()> => |c| c.vec("state"),
@@ -1197,6 +1202,8 @@ fn a_unit_inside_another_type_is_rejected() {
         rejections::<OneState<Download<Option<()>>>>("unit_in_meta"),
         rejections::<OneState<Request<Option<()>, u8>>>("unit_in_request"),
         rejections::<OneState<Request<u8, Vec<()>>>>("unit_in_answer"),
+        rejections::<OneState<Query<Option<()>, u8>>>("unit_in_question"),
+        rejections::<OneState<Query<u8, Vec<()>>>>("unit_in_query_answer"),
     ];
     for message in nested.as_flattened() {
         assert_eq!(
@@ -1270,6 +1277,102 @@ fn a_unit_is_the_whole_type_of_a_signal_or_a_take_value() {
         assert!(python.contains(expected), "missing {expected} in\n{python}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A query's generated server field carries its capacity: 1 by default,
+/// `QUERY_QUEUE` in a `queue` scope and N with `queue_capacity`.
+#[test]
+fn queries_carry_their_capacity_into_the_generated_code() {
+    #[derive(State)]
+    #[allow(dead_code)]
+    struct Queries {
+        confirm: Query<String, bool>,
+        #[state(queue)]
+        notices: Query<String>,
+        #[state(queue = 7)]
+        picks: Query<(), u32>,
+        ping: Query<()>,
+    }
+
+    let dir = output_dir("queries", 0);
+    generate_rust::<Queries>(&dir).unwrap();
+    generate_python::<Queries>(dir.join("python")).unwrap();
+    let rust = std::fs::read_to_string(dir.join("mod.rs")).unwrap();
+    for expected in [
+        "pub confirm: s::Query<::std::string::String, bool>,",
+        "confirm: s::Query::<::std::string::String, bool>::new(server, format!(\"{parent}.confirm\"), 1)?,",
+        "notices: s::Query::<::std::string::String, ()>::new(server, format!(\"{parent}.notices\"), 100)?,",
+        "picks: s::Query::<(), u32>::new(server, format!(\"{parent}.picks\"), 7)?,",
+        "pub ping: s::Query<(), ()>,",
+        "/// Server-to-client question answered by the client UI.",
+    ] {
+        assert!(rust.contains(expected), "missing {expected} in\n{rust}");
+    }
+    let python = std::fs::read_to_string(dir.join("python/__init__.py")).unwrap();
+    for expected in [
+        "self.confirm: s.Query[str, bool] = s.Query[str, bool](0, 1, 1)\n",
+        "self.notices: s.Query[str, None] = s.Query[str, None](0, None, 100)\n",
+        "self.picks: s.QueryEmpty[int] = s.QueryEmpty[int](2, 7)\n",
+        "self.ping: s.QueryEmpty[None] = s.QueryEmpty[None](None, 1)\n",
+    ] {
+        assert!(python.contains(expected), "missing {expected} in\n{python}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The capacity is the server's alone: `queue` on a query leaves the layout
+/// hash as it is, so a client built without it still connects.
+#[test]
+fn the_query_capacity_is_not_in_the_layout_hash() {
+    struct Plain;
+    impl State for Plain {
+        const NAME: &'static str = "Plain";
+        fn new(c: &mut impl StatesCreator) -> Self {
+            let _: Query<String, bool> = c.query("dialog");
+            Self
+        }
+    }
+    struct Queued;
+    impl State for Queued {
+        const NAME: &'static str = "Plain";
+        fn new(c: &mut impl StatesCreator) -> Self {
+            let _: Query<String, bool> = c.queue(|c| c.query("dialog"));
+            let _: Query<(), u8> = c.queue_capacity(5, |c| c.query("other"));
+            Self
+        }
+    }
+    struct Other;
+    impl State for Other {
+        const NAME: &'static str = "Plain";
+        fn new(c: &mut impl StatesCreator) -> Self {
+            let _: Query<String, bool> = c.query("dialog");
+            let _: Query<(), u8> = c.query("other");
+            Self
+        }
+    }
+
+    let hash = |name: &str, generate: fn(&PathBuf)| {
+        let dir = output_dir(name, 0);
+        generate(&dir);
+        let rust = std::fs::read_to_string(dir.join("mod.rs")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        generated_hash(&rust, "pub const VERSION_HASH: u64 = ")
+    };
+    let queued = hash("query_hash_queued", |dir| {
+        generate_rust::<Queued>(dir).unwrap()
+    });
+    let other = hash("query_hash_other", |dir| {
+        generate_rust::<Other>(dir).unwrap()
+    });
+    assert_eq!(queued, other);
+    assert_eq!(
+        other,
+        ClientBuilder::<Other>::new(egui::Context::default(), 0).get_version_hash()
+    );
+    let plain = hash("query_hash_plain", |dir| {
+        generate_rust::<Plain>(dir).unwrap()
+    });
+    assert_ne!(plain, other);
 }
 
 /// Raw identifiers as struct fields.
