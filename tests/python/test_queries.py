@@ -70,7 +70,10 @@ def _port(server: StatesServer) -> int:
 
 
 def _hold(request: pytest.FixtureRequest, server: StatesServer) -> subprocess.Popen[str]:
-    """Start ``client-probe hold-query``, which shows the next question until it is withdrawn."""
+    """Start ``client-probe hold-query``.
+
+    The probe shows the next question until it is withdrawn.
+    """
     return subprocess.Popen(
         [request.config._client_probe, "hold-query", str(_port(server))],  # ty: ignore[missing-attribute]
         stdout=subprocess.PIPE,
