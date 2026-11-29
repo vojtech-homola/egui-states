@@ -790,9 +790,19 @@ async fn reader<S: FrameSource>(
                 transfers.handle_frame(endpoint, frame, payload);
             }
             Ok(ClientMessage::LaneAck) => answers.answer(),
-            Ok(ClientMessage::Request(id, ..) | ClientMessage::RequestCancel(id, _)) => {
-                signals.error(format_args!("Request with id {} not found", id))
-            }
+            Ok(ClientMessage::Request(id, type_id, number, data)) => match values.requests.get(&id)
+            {
+                Some(request) => {
+                    if let Err(e) = request.receive(type_id, number, data) {
+                        signals.error(format_args!("request failed: {}", e));
+                    }
+                }
+                None => signals.error(format_args!("Request with id {} not found", id)),
+            },
+            Ok(ClientMessage::RequestCancel(id, number)) => match values.requests.get(&id) {
+                Some(request) => request.cancel(number),
+                None => signals.error(format_args!("Request with id {} not found", id)),
+            },
         }
     }
 
@@ -1103,6 +1113,10 @@ async fn writer<K: FrameSink>(
     // reset all pendings values
     for v in values.ack.values() {
         v.reset();
+    }
+    // Answers of requests from this connection are dropped.
+    for request in values.requests.values() {
+        request.reset();
     }
 
     MessageReceiver {

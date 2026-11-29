@@ -455,6 +455,11 @@ impl StateServerCore {
                     transfer_events.push(id);
                     PyState::Upload(state, types.remove(&id))
                 }
+                StateRef::Request(_) => {
+                    return Err(PyValueError::new_err(format!(
+                        "Request ID {id} is not supported by the Python server yet"
+                    )));
+                }
             };
             states.insert(id, state);
         }
