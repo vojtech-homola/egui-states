@@ -323,9 +323,11 @@ made before it is sent.
 | file transfer data | no: it has a channel of its own |
 | work handed to another thread without waiting for it | no |
 
-A question and an answer are values, at most 1 MiB each. The messages of
-`QueryFailed` and of the errors `ask()` returns are cut to 4096 bytes on a
-character boundary, like request failures.
+A question and an answer are values, at most 1 MiB each. The message of
+`QueryFailed` is cut to 4096 bytes on a character boundary, like request
+failures, by the client and again by the server, and so is the message of an
+answer that does not decode. The text of a protocol error `ask()` returns or
+raises adds the prefix `protocol error: ` to it.
 
 The Python server never holds the lane lock while it takes the GIL. `ask()`,
 `send()`, `is_busy()` and `cancel()` encode the question with the GIL, then

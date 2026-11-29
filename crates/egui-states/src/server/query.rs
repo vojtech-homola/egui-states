@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::Typed;
+use crate::protocol::cut_failure_message;
 use crate::server_core::states::query::{Outcome, QueryCore, QueryFault, TIMEOUT_MESSAGE};
 
 use super::Result;
@@ -171,7 +172,8 @@ where
             .ok_or(QueryError::Timeout)?;
         match outcome {
             Outcome::Answer(answer) => deserialize_bytes::<Resp>(&answer).map_err(|error| {
-                QueryError::Protocol(format!("the answer could not be decoded: {error}"))
+                let message = format!("the answer could not be decoded: {error}");
+                QueryError::Protocol(cut_failure_message(&message).into_owned())
             }),
             Outcome::Failed(fault) => Err(fault.into()),
         }

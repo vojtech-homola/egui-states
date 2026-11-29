@@ -22,6 +22,7 @@ use crate::hashing::NoHashMap;
 type SignalEvent<'py> = (u64, Bound<'py, PyAny>, bool, Option<Bound<'py, PyAny>>);
 use crate::file_transfer::TransferProfile;
 use crate::file_transfer::engine::Engine;
+use crate::protocol::cut_failure_message;
 use crate::protocol::data::header_type_id;
 use crate::protocol::request::RequestFailure;
 use crate::python::pyadmission::PyConnectRequest;
@@ -803,10 +804,11 @@ impl StateServerCore {
                 let mut parser = ValueParser::new(answer);
                 match pyparsing::deserialize_py(py, &mut parser, answer_type) {
                     Ok(answer) => Ok((0, answer)),
-                    Err(error) => query_failure(
-                        py,
-                        &QueryFault::Protocol(format!("the answer could not be decoded: {error}")),
-                    ),
+                    Err(error) => {
+                        let message = format!("the answer could not be decoded: {error}");
+                        let message = cut_failure_message(&message).into_owned();
+                        query_failure(py, &QueryFault::Protocol(message))
+                    }
                 }
             }
         }

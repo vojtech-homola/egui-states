@@ -4582,6 +4582,22 @@ mod connection_tests {
                 Err(QueryError::Protocol("cannot decode".to_owned()))
             );
 
+            // A long message is cut by the server, whatever the client sent.
+            let asked = ask(&query, "long");
+            let number = peer.question();
+            peer.fail(
+                query.id(),
+                number,
+                QueryFailure::Protocol,
+                &"x".repeat(10_000),
+            );
+            match result(&asked) {
+                Err(QueryError::Protocol(message)) => {
+                    assert_eq!(message.len(), crate::protocol::MAX_FAILURE_MESSAGE);
+                }
+                other => panic!("expected a protocol error, got {other:?}"),
+            }
+
             // An answer that does not decode is a protocol error.
             let asked = ask(&query, "c");
             let number = peer.question();

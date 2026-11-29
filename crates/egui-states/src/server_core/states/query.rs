@@ -16,7 +16,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::hashing::NoHashMap;
 use crate::protocol::query::QueryFailure;
-use crate::protocol::{ServerHeader, check_value_size};
+use crate::protocol::{ServerHeader, check_value_size, cut_failure_message};
 use crate::server_core::net::sender::MessageSender;
 
 /// Why a question of [`QueryCore::enqueue`] got no answer.
@@ -309,7 +309,10 @@ impl QueryCore {
     }
 
     /// Takes the client's failure to answer question `number` from the
-    /// reader.
+    /// reader. The client's message is cut to [`MAX_FAILURE_MESSAGE`] bytes,
+    /// as the client does not have to.
+    ///
+    /// [`MAX_FAILURE_MESSAGE`]: crate::protocol::MAX_FAILURE_MESSAGE
     ///
     /// The failure of a question of `send()`, which nobody waits for, is
     /// returned as an error to log.
@@ -321,10 +324,12 @@ impl QueryCore {
     ) -> Result<(), String> {
         let fault = match failure {
             QueryFailure::TooLarge => QueryFault::TooLarge,
-            QueryFailure::Protocol => QueryFault::Protocol(
-                postcard::from_bytes::<String>(&message)
-                    .unwrap_or_else(|_| "the client's message does not decode".to_owned()),
-            ),
+            QueryFailure::Protocol => {
+                QueryFault::Protocol(postcard::from_bytes::<String>(&message).map_or_else(
+                    |_| "the client's message does not decode".to_owned(),
+                    |message| cut_failure_message(&message).into_owned(),
+                ))
+            }
         };
         let mut lane = self.lane.lock();
         if !lane.holds(number) {
@@ -712,6 +717,35 @@ mod tests {
             fault_of(f.core.wait(b, None)),
             QueryFault::Protocol("cannot decode".to_owned())
         );
+    }
+
+    /// The server cuts a long message itself, as a client may not.
+    #[test]
+    fn a_long_failure_message_is_cut() {
+        use crate::protocol::MAX_FAILURE_MESSAGE;
+
+        let f = fixture(1);
+        let a = f.core.enqueue(q(b"A")).unwrap();
+        let long = "x".repeat(10_000);
+        f.core
+            .failed(a, QueryFailure::Protocol, failure_message(&long))
+            .unwrap();
+        match fault_of(f.core.wait(a, None)) {
+            QueryFault::Protocol(message) => {
+                assert_eq!(message.len(), MAX_FAILURE_MESSAGE);
+                assert!(message.ends_with("x…"), "{message}");
+            }
+            other => panic!("expected a protocol failure, got {other:?}"),
+        }
+
+        // The error logged for a question of `send()` is bounded too.
+        assert!(f.core.send(q(b"B")));
+        let number = f.core.lane.lock().shown.as_ref().unwrap().number;
+        let logged = f
+            .core
+            .failed(number, QueryFailure::Protocol, failure_message(&long))
+            .unwrap_err();
+        assert!(logged.len() < MAX_FAILURE_MESSAGE + 100, "{}", logged.len());
     }
 
     #[test]
