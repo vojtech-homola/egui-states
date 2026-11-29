@@ -29,6 +29,10 @@ pub enum RequestStatus {
 }
 
 /// Why a [`Request`] ended without an answer.
+///
+/// The server sends the message of `Rejected`, `Handler` and `Protocol` with
+/// at most 4096 bytes: a longer one is cut on a character boundary and ends
+/// with `…`.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestError {

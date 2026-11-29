@@ -203,6 +203,10 @@ handler is answered with `NoHandler` at once, without a worker.
 | the request does not decode, or the server knows no request with its id | `Failed(Protocol(message))` | yes |
 | no handler | `Failed(NoHandler)` | no |
 
+The server sends a failure message, a reason, an exception text or a panic
+message, with at most 4096 bytes: a longer one is cut on a character boundary
+and ends with `…`, so it stays far below the WebSocket message limit.
+
 When a connection ends, the client fails a pending request with
 `Disconnected` and keeps a finished result. The server drops the waiting
 request with the other pending changes, and a per-state generation drops the

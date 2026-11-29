@@ -385,9 +385,9 @@ class SignalEmpty(_SignalBase):
 class RequestRejected(Exception):  # noqa: N818
     """Raised by a request handler to refuse a request on purpose.
 
-    The client receives the reason as ``RequestError::Rejected``. Unlike any
-    other exception a handler raises, a rejection is not passed to the
-    server's error handler.
+    The client receives the reason as ``RequestError::Rejected``, cut to
+    4096 bytes. Unlike any other exception a handler raises, a rejection is
+    not passed to the server's error handler.
 
     Args:
         reason (str): Why the request is refused, shown to the client.

@@ -4276,6 +4276,27 @@ mod connection_tests {
             server.stop();
         }
 
+        /// A long rejection reason reaches the client cut to 4096 bytes.
+        #[test]
+        fn a_long_rejection_reason_is_cut() {
+            if crate::test_support::isolated() {
+                return;
+            }
+            let server = StateServer::new().unwrap();
+            let request = Request::<u8, u8>::new(&server, "root.request").unwrap();
+            let _handler = request.on_request(|_| Err("é".repeat(VALUE_MAX_SIZE).into()));
+            let mut peer = start(&server);
+            peer.request(request.id(), type_id::<u8>(), 1, &[0]);
+            match peer.outcomes(1).pop().unwrap().2 {
+                Outcome::Failed(RequestFailure::Rejected, reason) => {
+                    assert!(reason.len() <= 4096, "{}", reason.len());
+                    assert!(reason.ends_with("é…"), "{reason}");
+                }
+                outcome => panic!("expected a rejection, got {outcome:?}"),
+            }
+            server.stop();
+        }
+
         /// Serializes as an error, so it is never sent.
         struct Unencodable;
 
