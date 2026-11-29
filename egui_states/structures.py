@@ -689,11 +689,11 @@ class Query[Q, A](_QueryBase[A]):
     and an ``answer()`` on a question it never read returns ``false`` and
     logs a warning.
 
-    What was queued before ``ask()`` or ``send()`` returns reaches the client
-    before the question, except for low-priority states, the later parts of
-    an image update split with ``max_lines`` that does not wait, file transfer
-    data, and work handed to another thread. A question asked while a new
-    connection is synchronized waits for the end of the sync.
+    What was queued before the call of ``ask()`` or ``send()`` reaches the
+    client before the question, except for low-priority states, the later
+    parts of an image update split with ``max_lines`` that does not wait, file
+    transfer data, and work handed to another thread. A question asked while a
+    new connection is synchronized waits for the end of the sync.
     """
 
     def ask(self, question: Q, timeout: float | None = None) -> A:
@@ -721,7 +721,7 @@ class Query[Q, A](_QueryBase[A]):
             QueryError: If the question ends without an answer.
             TimeoutError: If the client does not answer within ``timeout``.
             TypeError: If ``question`` does not match the question type.
-            ValueError: If ``timeout`` is negative or NaN.
+            ValueError: If ``timeout`` is not a finite number >= 0.
         """
         return self._ask(question, timeout)
 
@@ -778,7 +778,7 @@ class QueryEmpty[A](_QueryBase[A]):
         Raises:
             QueryError: If the question ends without an answer.
             TimeoutError: If the client does not answer within ``timeout``.
-            ValueError: If ``timeout`` is negative or NaN.
+            ValueError: If ``timeout`` is not a finite number >= 0.
         """
         return self._ask(None, timeout)
 

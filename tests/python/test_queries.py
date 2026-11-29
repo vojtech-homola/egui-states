@@ -40,7 +40,7 @@ def test_without_a_client_nothing_is_asked(local_bundle: tuple[StatesServer, Sta
         question.ask(5)
     with pytest.raises(TypeError):
         question.send(5)
-    for timeout in (-1, float("nan")):
+    for timeout in (-1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="timeout"):
             question.ask("x", timeout)
     # A timeout too long for the clock is no timeout, not a panic.

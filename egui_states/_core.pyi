@@ -227,7 +227,7 @@ class StateServerCore:
 
         Raises:
             TypeError: If ``question`` does not match the question type.
-            ValueError: If ``timeout`` is negative or NaN.
+            ValueError: If ``timeout`` is not a finite number >= 0.
         """
     def query_send(self, value_id: int, question: object) -> bool:
         """Put a question to the client without waiting for an answer.

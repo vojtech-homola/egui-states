@@ -757,10 +757,10 @@ impl StateServerCore {
     ///
     /// Returns `(0, answer)`, or `(kind, message)` without one: kind 1 to 5
     /// is the `QueryErrorKind` plus one, and 6 a timeout. A question of the
-    /// wrong type raises, as does a negative or NaN timeout. The wait runs
-    /// without the GIL, in slices of 100 ms with signal checks between
-    /// them; an exception a signal handler raises withdraws the question
-    /// like a timeout and propagates.
+    /// wrong type raises, as does a timeout that is not a finite number of
+    /// at least 0. The wait runs without the GIL, in slices of 100 ms with
+    /// signal checks between them; an exception a signal handler raises
+    /// withdraws the question like a timeout and propagates.
     fn query_ask<'py>(
         &self,
         py: Python<'py>,

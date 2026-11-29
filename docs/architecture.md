@@ -307,11 +307,11 @@ Every race is decided under the lane lock:
 | `disconnect_client()` or `stop()` | new calls get `NotConnected` or `false`; queued questions fail with `Disconnected` |
 | another client takes over | the old connection ends first, so the new client never sees its questions; a question asked between the two fails with `NotConnected` |
 
-What was queued before `ask()` or `send()` returns reaches the client before
-the question, because the question goes on the same normal lane, at once or
-later when its turn comes. Unlike a request answer, a change made while a new
-connection is synchronized is no exception, as the question waits for the
-end of the sync. A question that waits for its turn also follows the changes
+What was queued before the call of `ask()` or `send()` reaches the client
+before the question, because the question goes on the same normal lane, at
+once or later when its turn comes. Unlike a request answer, a change made
+while a new connection is synchronized is no exception, as the question waits
+for the end of the sync. A question that waits for its turn also follows the changes
 made before it is sent.
 
 | Change made before the question | Before the question? |

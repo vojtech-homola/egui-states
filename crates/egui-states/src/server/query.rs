@@ -72,11 +72,11 @@ impl From<QueryFault> for QueryError {
 /// client holds one question at a time; the others wait for their turn, in
 /// the order of the calls, and both kinds share it.
 ///
-/// What was queued before `ask()` or `send()` returns reaches the client
-/// before the question, except for low-priority states, the later parts of
-/// an `Image` update split with `max_lines` that does not wait, file
-/// transfer data, and work handed to another thread. A question asked while
-/// a new connection is synchronized waits for the end of the sync. A
+/// What was queued before the call of `ask()` or `send()` reaches the
+/// client before the question, except for low-priority states, the later
+/// parts of an `Image` update split with `max_lines` that does not wait,
+/// file transfer data, and work handed to another thread. A question asked
+/// while a new connection is synchronized waits for the end of the sync. A
 /// question that waits for its turn also follows the later changes made
 /// before it is sent.
 ///

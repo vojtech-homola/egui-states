@@ -336,7 +336,7 @@ When the connection ends, the client drops its question and what it read,
 and every waiting `ask()` fails with `Disconnected`; questions are never
 carried over to a new connection. A question asked while a new client is being
 synchronized waits for the end of the synchronization. What the server
-changed before `ask()` or `send()` returned reaches the client before the
+changed before it called `ask()` or `send()` reaches the client before the
 question, with the exceptions listed in [queries](docs/architecture.md#queries).
 
 ## File transfers
