@@ -21,7 +21,7 @@ pub fn setup_server() -> s::Result<CounterServer> {
         .count
         .connect(|value| println!("count: {value}"));
     let count = server.states.count.clone();
-    let reset = server.states.reset.connect_empty(move || {
+    let reset = server.states.reset.connect(move |()| {
         if let Err(error) = count.set(0) {
             eprintln!("reset failed: {error}");
         }

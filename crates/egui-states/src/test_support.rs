@@ -139,7 +139,9 @@ pub(crate) fn tls_connect(
 /// `log` logger installed for the test process.
 ///
 /// The logger is shared by every test in the process, so a test that checks
-/// what is logged runs [`isolated`].
+/// what is logged runs [`isolated`]. A client in the same process logs to the
+/// same target; its messages are left out, so they cannot be taken for the
+/// server's.
 #[cfg(all(feature = "client", any(feature = "server", feature = "python")))]
 pub(crate) fn server_logs(level: log::Level) -> std::sync::mpsc::Receiver<String> {
     use std::sync::Mutex;
@@ -153,7 +155,10 @@ pub(crate) fn server_logs(level: log::Level) -> std::sync::mpsc::Receiver<String
         }
 
         fn log(&self, record: &log::Record) {
-            if self.enabled(record.metadata()) {
+            let from_client = record
+                .module_path()
+                .is_some_and(|module| module.starts_with("egui_states::client"));
+            if self.enabled(record.metadata()) && !from_client {
                 for (level, sender) in self.0.lock().unwrap().iter() {
                     if *level == record.level() {
                         let _ = sender.send(record.args().to_string());

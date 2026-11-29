@@ -47,19 +47,18 @@ const STRUCTS_MODULE_NAMES: [&str; 3] = ["enums", "dataclass", "s"];
 /// either language: the server and the modules it refers to.
 const STATES_MODULE_NAMES: [&str; 4] = ["StatesServer", "enums", "structs", "s"];
 
-/// The further names the generated `__init__.py` binds or uses bare: NumPy,
-/// the one builtin class it names, and the private aliases of what it
-/// imports. Its imports are aliased so that a state group may be called
-/// `Sequence` or `ClientPolicy`.
+/// The further names the generated `__init__.py` binds: NumPy and the
+/// private aliases of what it imports. Its imports are aliased so that a
+/// state group may be called `Sequence` or `ClientPolicy`.
 const PYTHON_STATES_MODULE_NAMES: [&str; 9] = [
     "np",
-    "Exception",
     "_Callable",
     "_Sequence",
     "_PathLike",
     "_ClientPolicy",
     "_StatesBase",
     "_StateServerBase",
+    "_CallbackError",
     "_TransferProfile",
 ];
 

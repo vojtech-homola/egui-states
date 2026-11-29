@@ -457,16 +457,12 @@ impl Fixture {
         }
         let logged_before = SERVER_LOGS.0.lock().unwrap().len();
         let errors = Arc::new(Mutex::new(Vec::new()));
-        let on_error = errors.clone();
         let client_policy = match scenario {
             "busy-client" => s::ClientPolicy::Reject,
             _ => s::ClientPolicy::Replace,
         };
         let server = StatesServer::with_options(s::ServerOptions {
             version: Some(StatesServer::VERSION_HASH),
-            error_handler: Some(Arc::new(move |error| {
-                on_error.lock().unwrap().push(error.to_string())
-            })),
             client_policy,
             ..s::ServerOptions::default()
         })?;
@@ -498,7 +494,7 @@ impl Fixture {
                 .states
                 .signals
                 .empty_signal
-                .connect_empty(move || record.lock().unwrap().push("empty".into())),
+                .connect(move |()| record.lock().unwrap().push("empty".into())),
         );
         let record = signals.clone();
         callbacks.push(
@@ -732,15 +728,21 @@ impl Fixture {
 
     /// Waits for a logged warning containing `text`.
     pub fn assert_warning(&self, text: &str) {
+        self.wait_for_log(log::Level::Warn, text);
+    }
+
+    /// Waits for a message logged at `level` containing `text`, and returns
+    /// it.
+    pub fn wait_for_log(&self, level: log::Level, text: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let warnings = logged(log::Level::Warn, self.logged_before);
-            if warnings.iter().any(|w| w.contains(text)) {
-                break;
+            let messages = logged(level, self.logged_before);
+            if let Some(message) = messages.iter().find(|m| m.contains(text)) {
+                return message.clone();
             }
             assert!(
                 Instant::now() < deadline,
-                "no warning containing {text:?}: {warnings:?}"
+                "no {level} message containing {text:?}: {messages:?}"
             );
             std::thread::sleep(Duration::from_millis(5));
         }

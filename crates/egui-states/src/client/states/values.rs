@@ -6,7 +6,6 @@ use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::client::client::print_error;
 use crate::client::messages::{ChannelMessage, MessageSender};
 use crate::client::states::atomics::{Atomic, AtomicCell, UpdateLock};
 use crate::protocol::{check_value_size, deserialize, to_message};
@@ -14,7 +13,7 @@ use crate::protocol::{check_value_size, deserialize, to_message};
 /// Report a value that cannot be sent, locally and to the server.
 #[cold]
 fn report_error(sender: &MessageSender, error: String) {
-    print_error(&error);
+    log::error!(target: crate::LOG_TARGET, "{error}");
     sender.send_message(&error);
 }
 

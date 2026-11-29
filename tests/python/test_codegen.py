@@ -17,7 +17,7 @@ from typing import cast
 import pytest
 from tests.preparation import ROOT, run
 
-from egui_states import ClientPolicy, TransferProfile
+from egui_states import CallbackError, ClientPolicy, TransferProfile
 from egui_states.server import StatesBase, StateServerBase
 from egui_states.structures import ISubStates
 
@@ -177,7 +177,7 @@ def test_state_groups_named_like_the_imports_of_the_bindings(awkward_bindings):
     assert hints["allowed_origins"] == Sequence[str]
     assert hints["transfer_profile"] is TransferProfile
     assert hints["client_policy"] is ClientPolicy
-    assert hints["error_handler"] == Callable[[Exception], None] | None
+    assert hints["error_handler"] == Callable[[CallbackError], None] | None
     assert hints["web_path"] == str | PathLike[str] | None
     assert isinstance(server, StateServerBase)
     assert isinstance(server.states, StatesBase)

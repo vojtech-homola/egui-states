@@ -207,10 +207,9 @@ impl Listener for SocketListener {
         }
         // Browsers abort downloads on navigation, so failures here are not
         // server errors.
-        let report = |_served: std::io::Result<()>, _signals: &SignalsManager| {
-            #[cfg(debug_assertions)]
-            if let Err(error) = _served {
-                _signals.debug(format!("serving HTTP failed: {error:?}"));
+        let report = |served: std::io::Result<()>, signals: &SignalsManager| {
+            if let Err(error) = served {
+                signals.debug(format_args!("serving HTTP failed: {error}"));
             }
         };
         match timeout_at(deadline, web::dispatch(stream)).await {
@@ -241,7 +240,7 @@ impl Listener for SocketListener {
             // closed unused, so these are not reported.
             Ok(Ok(Dispatch::Closed)) | Err(_) => Served::Done,
             Ok(Err(e)) => {
-                signals.error(format!("reading request failed: {:?}", e));
+                signals.warning(format_args!("reading request failed: {e}"));
                 Served::Done
             }
         }
@@ -289,8 +288,8 @@ impl Listener for SocketListener {
             Ok(ws) => ws,
             Err(e) => {
                 match rejection {
-                    Some(reason) => signals.warning(format!("rejected connection: {reason}")),
-                    None => signals.error(format!("websocket handshake failed: {:?}", e)),
+                    Some(reason) => signals.warning(format_args!("rejected connection: {reason}")),
+                    None => signals.warning(format_args!("websocket handshake failed: {e}")),
                 }
                 return None;
             }
@@ -327,7 +326,7 @@ async fn secure(
         Ok(Ok(Secured::Tls(stream))) => Some(stream),
         Ok(Ok(Secured::Plain(stream))) => {
             match timeout_at(deadline, web::refuse_plain(stream)).await {
-                Ok(Ok(web::Refused::RequiresTls)) => signals.warning(format!(
+                Ok(Ok(web::Refused::RequiresTls)) => signals.warning(format_args!(
                     "refused a connection without TLS from {peer}; the server requires TLS"
                 )),
                 // A browser that opened the http:// address, sent on to https://.
@@ -339,9 +338,8 @@ async fn secure(
         Ok(Ok(Secured::Closed)) | Err(_) => None,
         // A browser aborts the first handshake with an untrusted certificate
         // to show its warning, so a failed handshake is routine.
-        Ok(Err(_error)) => {
-            #[cfg(debug_assertions)]
-            signals.debug(format!("TLS handshake with {peer} failed: {_error}"));
+        Ok(Err(error)) => {
+            signals.debug(format_args!("TLS handshake with {peer} failed: {error}"));
             None
         }
     }

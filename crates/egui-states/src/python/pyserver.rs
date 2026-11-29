@@ -679,6 +679,8 @@ impl StateServerCore {
                 // Failing here means the caller never learns it exists, so
                 // release it or that value's signals are stuck for good.
                 self.signals.release(id);
+                // The worker names the state in its report.
+                let _ = error.value(py).setattr("_egui_value_id", id);
                 Err(error)
             }
         }

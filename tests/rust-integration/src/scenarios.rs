@@ -766,12 +766,14 @@ fn data_headers(port: u16, state: &State, connection: Connection) {
     drop(connection);
     let (next, _connection) = connect(port);
     let h = &next.headers;
-    wait("stored header for a new client", || {
-        (h.series.header() == Some(meta(4.0, "cleared", &[0]))).then_some(())
+    // Each state arrives in a message of its own, so wait for both.
+    wait("stored headers for a new client", || {
+        (h.series.header() == Some(meta(4.0, "cleared", &[0]))
+            && h.keyed.header(2) == Some(meta(3.0, "renamed", &[])))
+        .then_some(())
     });
     assert_eq!(h.series.get(), Some(vec![]));
     assert_eq!(h.transient.get_with_header(), None);
-    assert_eq!(h.keyed.header(2), Some(meta(3.0, "renamed", &[])));
     assert_eq!(h.keyed.header(1), None);
     once(
         "cached take with its header",

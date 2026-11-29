@@ -7,6 +7,7 @@ and images that can be controlled from Python.
 
 from egui_states import version
 from egui_states.server import ClientPolicy, ConnectRequest
+from egui_states.signals import CallbackError
 from egui_states.structures import (
     UNSET,
     Data,
@@ -48,6 +49,7 @@ from egui_states.version import __version__
 __all__ = [
     "version",
     "__version__",
+    "CallbackError",
     "Signal",
     "SignalEmpty",
     "Value",
