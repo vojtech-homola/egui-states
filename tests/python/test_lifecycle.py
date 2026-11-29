@@ -4,6 +4,8 @@
 import sys
 from typing import Any, cast
 
+import pytest
+
 from tests.preparation import ROOT, run
 
 
@@ -130,7 +132,12 @@ def test_connect_request_callback_is_not_asked_about_an_ended_request():
         server._server = core
 
 
-def test_a_failing_connect_request_callback_refuses_before_the_error_is_reported(request):
+@pytest.mark.parametrize(
+    ("raised", "described"),
+    [(ValueError("cannot decide"), "ValueError: cannot decide"), (SystemExit(1), "SystemExit: 1")],
+    ids=["exception", "system-exit"],
+)
+def test_a_failing_connect_request_callback_refuses_before_the_error_is_reported(request, raised, described):
     """Refuse the client at once; a slow error handler must not leave it waiting."""
     import time
 
@@ -145,7 +152,7 @@ def test_a_failing_connect_request_callback_refuses_before_the_error_is_reported
         # Fails for the first client and accepts the next one.
         asked.append(connect_request)
         if len(asked) == 1:
-            raise ValueError("cannot decide")
+            raise raised
         return True
 
     def slow_handler(error):
@@ -170,7 +177,8 @@ def test_a_failing_connect_request_callback_refuses_before_the_error_is_reported
     assert not pending, "the request was still pending while its error was reported"
     message = str(error)
     assert message.startswith("Callback error in server event on_connect_request: "), message
-    assert message.endswith(" raised ValueError: cannot decide"), message
+    assert message.endswith(f" raised {described}"), message
+    assert error.__cause__ is raised
     assert len(asked) == 2
     assert not errors, errors
 

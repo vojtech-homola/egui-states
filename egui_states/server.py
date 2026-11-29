@@ -547,7 +547,7 @@ class StateServerBase[T: StatesBase]:
                 argument = ConnectRequest(request)
                 try:
                     accept = bool(func(argument))
-                except Exception as e:
+                except BaseException as e:
                     failure = self._signals_manager._callback_error(_ON_CONNECT_REQUEST_ID, func, (argument,), e)
         finally:
             # A callback that raises refuses the client at once; the error

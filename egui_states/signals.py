@@ -81,7 +81,7 @@ def _argument(value: Any) -> str:
         if type(value).__repr__ is object.__repr__:
             return f"<{type(value).__name__}>"
         text = _ARGUMENTS.repr(value)
-    except Exception:
+    except BaseException:
         return "<unrepresentable>"
     return text if len(text) <= _MAX_ARGUMENT else text[: _MAX_ARGUMENT - 3] + "..."
 
@@ -97,7 +97,7 @@ def _exception(error: BaseException) -> str:
     """
     try:
         message = str(error)
-    except Exception:
+    except BaseException:
         message = ""
     return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
@@ -116,7 +116,7 @@ def _callable_name(callback: Callable[..., Any]) -> str:
         name = getattr(callback, "__qualname__", None)
         if isinstance(name, str) and name:
             return name
-    except Exception:
+    except BaseException:
         pass
     return type(callback).__name__
 
@@ -134,12 +134,12 @@ def _write_stderr(error: object, *notes: str) -> None:
         if stream is not None:
             stream.write("".join([f"egui_states: {error}\n", *(f"({note})\n" for note in notes)]))
             stream.flush()
-    except Exception:
+    except BaseException:
         # Nowhere is left to report it; the worker must go on.
         pass
 
 
-def _not_logged(logging_error: Exception) -> str:
+def _not_logged(logging_error: BaseException) -> str:
     return f"not logged: logging raised {_exception(logging_error)}"
 
 
@@ -159,7 +159,7 @@ def _run(manager_ref: "weakref.ref[SignalsManager]", server: StateServerCore) ->
     while True:
         try:
             event = server.signal_get(last_id)
-        except Exception as e:
+        except BaseException as e:
             # `signal_get` released `last_id` before it failed, and the id of
             # the failed event as well. Passing either again would release a
             # claim another worker may hold by now.
@@ -169,7 +169,7 @@ def _run(manager_ref: "weakref.ref[SignalsManager]", server: StateServerCore) ->
                 return
             try:
                 manager._report(manager._decode_error(e))
-            except Exception as failure:
+            except BaseException as failure:
                 _write_stderr(e, f"not reported: reporting it raised {_exception(failure)}")
             del manager
             continue
@@ -183,7 +183,7 @@ def _run(manager_ref: "weakref.ref[SignalsManager]", server: StateServerCore) ->
         # one: the state's later callbacks would never run.
         try:
             manager._dispatch(last_id, arg, has_previous, previous)
-        except Exception as e:
+        except BaseException as e:
             kind, path = manager._name(last_id)
             _write_stderr(f"Callback error in {kind} {path}: dispatching its event raised {_exception(e)}")
         del manager, event, arg, previous
@@ -262,12 +262,12 @@ class SignalsManager:
         """
         try:
             return callback(*args)
-        except Exception as e:
+        except BaseException as e:
             self._report(self._callback_error(value_id, callback, args, e))
             return None
 
     def _callback_error(
-        self, value_id: int, callback: Callable[..., Any], args: tuple[Any, ...], error: Exception
+        self, value_id: int, callback: Callable[..., Any], args: tuple[Any, ...], error: BaseException
     ) -> CallbackError:
         """Describe a failed callback call.
 
@@ -275,7 +275,7 @@ class SignalsManager:
             value_id (int): Native protocol id of the state.
             callback (Callable[..., Any]): The callback that raised.
             args (tuple[Any, ...]): The arguments it was called with.
-            error (Exception): What it raised.
+            error (BaseException): What it raised.
 
         Returns:
             CallbackError: The error, with ``error`` as its cause. Describing
@@ -286,17 +286,17 @@ class SignalsManager:
         try:
             call = f"{_callable_name(callback)}({', '.join(_argument(arg) for arg in args)})"
             message = f"Callback error in {kind} {path}: {call} raised {_exception(error)}"
-        except Exception:
+        except BaseException:
             message = f"Callback error in {kind} {path}: a callback raised {type(error).__name__}"
         callback_error = CallbackError(message, path, callback)
         callback_error.__cause__ = error
         return callback_error
 
-    def _decode_error(self, error: Exception) -> CallbackError:
+    def _decode_error(self, error: BaseException) -> CallbackError:
         """Describe an event whose value could not be decoded for its callbacks.
 
         Args:
-            error (Exception): What decoding raised; the native server tags it
+            error (BaseException): What decoding raised; the native server tags it
                 with the id of the state.
 
         Returns:
@@ -325,15 +325,15 @@ class SignalsManager:
         if handler is None:
             try:
                 self._default_error_handler(error)
-            except Exception as logging_error:
+            except BaseException as logging_error:
                 _write_stderr(error, _not_logged(logging_error))
             return
         try:
             handler(error)
-        except Exception as handler_error:
+        except BaseException as handler_error:
             try:
                 logger.exception("The error handler failed for: %s", error)
-            except Exception as logging_error:
+            except BaseException as logging_error:
                 _write_stderr(
                     error, f"the error handler raised {_exception(handler_error)}", _not_logged(logging_error)
                 )

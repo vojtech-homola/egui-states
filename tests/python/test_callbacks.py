@@ -2,6 +2,7 @@
 """Callback registration, delivery, and removal through generated state handles."""
 
 import logging
+import sys
 import threading
 import time
 from typing import Any, override
@@ -420,6 +421,67 @@ def test_failing_error_handler_does_not_stop_dispatch(server_bundle):
         unexpected.clear()
     finally:
         server.set_error_handler(unexpected.append)
+
+
+def test_a_callback_calling_sys_exit_is_reported_and_dispatch_goes_on(server_bundle):
+    """``SystemExit`` would end only the worker, stranding the state's claim."""
+    server, states, unexpected = server_bundle
+    handled, received = [], []
+
+    def exiting(value):
+        sys.exit(1)
+
+    server.set_error_handler(handled.append)
+    states.values.title.signal_set_to_queue()
+    states.values.title.connect(exiting)
+    states.values.title.connect(received.append)
+    try:
+        states.values.title.set("one", set_signal=True)
+        states.values.title.set("two", set_signal=True)
+        drain_callbacks(states)
+    finally:
+        server.set_error_handler(unexpected.append)
+    assert received == ["one", "two"]
+    assert [str(error) for error in handled] == [
+        "Callback error in Value root.values.title: "
+        f"test_a_callback_calling_sys_exit_is_reported_and_dispatch_goes_on.<locals>.exiting('{value}') "
+        "raised SystemExit: 1"
+        for value in ("one", "two")
+    ]
+    assert all(isinstance(error, signals.CallbackError) for error in handled)
+    assert all(type(error.__cause__) is SystemExit for error in handled)
+
+
+def test_an_error_handler_raising_system_exit_does_not_stop_dispatch(server_bundle):
+    """A handler that raises something other than ``Exception`` is logged like any other."""
+    server, states, unexpected = server_bundle
+    handled, received = [], []
+
+    def exiting_handler(error):
+        handled.append(error)
+        raise SystemExit(1)
+
+    def broken(value):
+        raise ValueError(f"bad {value}")
+
+    server.set_error_handler(exiting_handler)
+    states.values.title.signal_set_to_queue()
+    states.values.title.connect(broken)
+    states.values.title.connect(received.append)
+    try:
+        states.values.title.set("one", set_signal=True)
+        states.values.title.set("two", set_signal=True)
+        drain_callbacks(states)
+    finally:
+        server.set_error_handler(unexpected.append)
+    assert received == ["one", "two"]
+    assert [str(error.__cause__) for error in handled] == ["bad one", "bad two"]
+    prefix = "The error handler failed for: Callback error in Value root.values.title: "
+    assert [str(error).removeprefix(prefix).split("(")[1] for error in unexpected] == [
+        "'one') raised ValueError: bad one",
+        "'two') raised ValueError: bad two",
+    ]
+    unexpected.clear()
 
 
 class _RaisingLogHandler(logging.Handler):
