@@ -506,6 +506,13 @@ fn all_commands() -> Vec<egui_states_test_schema::data_enums::TestCommand> {
     ]
 }
 
+/// Waits until a send of `upload` has ended and returns how.
+fn uploaded<M: egui_states::TransferMeta>(
+    upload: &egui_states::Upload<M>,
+) -> egui_states::TransferStatus {
+    wait("upload", || (!upload.is_busy()).then(|| upload.status()))
+}
+
 /// Enums with data in every state kind, header and transfer: the servers
 /// set them on command 38 and check what the client sent on command 39.
 fn data_enums(state: &State) {
@@ -591,11 +598,11 @@ fn data_enums(state: &State) {
     for command in all_commands() {
         e.commands.emit(command);
     }
-    let sent = e
-        .upload
-        .send_bytes(b"up".to_vec(), "up.bin", TestCommand::Pair(2, "up".into()));
-    let status = wait("upload", || sent.is_finished().then(|| sent.status()));
-    assert_eq!(status, TransferStatus::Done);
+    assert!(
+        e.upload
+            .send_bytes(b"up".to_vec(), "up.bin", TestCommand::Pair(2, "up".into()))
+    );
+    assert_eq!(uploaded(&e.upload), TransferStatus::Done);
     s.command.emit(39u32);
     phase(s, 39);
 }
@@ -663,17 +670,14 @@ fn uploads(state: &State) {
         run: 7,
         label: "up".into(),
     };
-    let sent = t.inputs.send_bytes(b"upload".to_vec(), "u.bin", info);
-    let status = wait("upload", || sent.is_finished().then(|| sent.status()));
-    assert_eq!(status, TransferStatus::Done);
+    assert!(t.inputs.send_bytes(b"upload".to_vec(), "u.bin", info));
+    assert_eq!(uploaded(&t.inputs), TransferStatus::Done);
     let failing = TransferInfo {
         run: 13,
         label: "fail".into(),
     };
-    let failed = t.inputs.send_bytes(b"bad".to_vec(), "bad.bin", failing);
-    let status = wait("failing receiver", || {
-        failed.is_finished().then(|| failed.status())
-    });
+    assert!(t.inputs.send_bytes(b"bad".to_vec(), "bad.bin", failing));
+    let status = uploaded(&t.inputs);
     assert!(
         matches!(
             &status,
@@ -682,11 +686,11 @@ fn uploads(state: &State) {
         ),
         "{status:?}"
     );
-    let refused = t.logs.send_bytes(b"log".to_vec(), "log.txt", ());
-    let status = wait("refusal", || {
-        refused.is_finished().then(|| refused.status())
-    });
-    assert_eq!(status, TransferStatus::Failed(TransferError::NoReceiver));
+    assert!(t.logs.send_bytes(b"log".to_vec(), "log.txt", ()));
+    assert_eq!(
+        uploaded(&t.logs),
+        TransferStatus::Failed(TransferError::NoReceiver)
+    );
     s.command.emit(44u32);
     phase(s, 44);
 }

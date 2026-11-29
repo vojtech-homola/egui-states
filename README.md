@@ -269,6 +269,27 @@ if let Some(handle) = state.files.last() {
 }
 ```
 
+An `Upload` is the transfer itself: a send returns at once, `false` while
+one is still pending or running, and the endpoint's `status()` and
+`progress()` then show how it goes. `cancel()` stops it and `clear()`
+dismisses a finished result; both return to `Idle`:
+
+```rust
+let upload = &state.upload;
+if ui.add_enabled(!upload.is_busy(), egui::Button::new("upload")).clicked() {
+    upload.send_file_with_dialog(());
+}
+match upload.status() {
+    TransferStatus::Running => {
+        ui.add(egui::ProgressBar::new(upload.progress().fraction().unwrap_or(0.0)));
+    }
+    TransferStatus::Failed(error) => {
+        ui.label(error.to_string());
+    }
+    _ => {}
+}
+```
+
 `accept_with_dialog` and `Upload::send_file_with_dialog` come with the `rfd`
 feature and show [rfd](https://docs.rs/rfd) file dialogs: on native clients a
 save dialog that suggests the file's name, or a folder dialog for several

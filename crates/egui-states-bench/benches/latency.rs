@@ -268,12 +268,17 @@ fn run_cases(peer: &mut Peer) {
     peer.command(STOP_DOWNLOAD);
     wait_until("file download end", || download.is_finished());
 
-    let upload = upload_pattern(&peer.states.inputs, ENDLESS);
-    running(&upload);
-    let (samples, moved) = measured(&upload, || peer.round_trips());
+    // A clone, as the round trips borrow the peer.
+    let upload = peer.states.inputs.clone();
+    assert!(upload_pattern(&upload, ENDLESS));
+    wait_until("upload start", || upload.progress().done > 0);
+    let (start_bytes, start) = (upload.progress().done, Instant::now());
+    let samples = peer.round_trips();
+    let moved = (upload.progress().done - start_bytes, start.elapsed());
     report("upload", samples, Some(moved));
+    // A cancelled upload frees the endpoint at once.
     upload.cancel();
-    wait_until("upload end", || upload.is_finished());
+    assert!(!upload.is_busy());
 
     for (label, command) in [("data set", START_DATA), ("low data", START_LOW_DATA)] {
         peer.command(command);

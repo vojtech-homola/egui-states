@@ -43,6 +43,14 @@ fn wait<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// Waits until the client's upload endpoint is free and returns how its
+/// send ended.
+fn uploaded(upload: &crate::Upload<u32>) -> TransferStatus {
+    wait("upload end", || {
+        (!upload.is_busy()).then(|| upload.status())
+    })
+}
+
 fn finished(handle: &crate::TransferHandle) -> TransferStatus {
     wait("transfer end", || {
         handle.is_finished().then(|| handle.status())
@@ -136,14 +144,17 @@ fn bytes_travel_both_ways() {
     assert_eq!(received.progress().files_done, 1);
 
     // Upload: the server has no receiver yet, so the offer is rejected.
-    let rejected = peers.states.inputs.send_bytes(vec![1, 2, 3], "b.bin", 7);
+    let inputs = &peers.states.inputs;
+    assert!(inputs.send_bytes(vec![1, 2, 3], "b.bin", 7));
     assert_eq!(
-        finished(&rejected),
+        uploaded(inputs),
         TransferStatus::Failed(TransferError::NoReceiver)
     );
     crate::bench_support_test::discard(&peers.inputs);
-    let uploaded = peers.states.inputs.send_bytes(data(500_000), "c.bin", 9);
-    assert_eq!(finished(&uploaded), TransferStatus::Done);
+    assert!(inputs.send_bytes(data(500_000), "c.bin", 9));
+    assert_eq!(uploaded(inputs), TransferStatus::Done);
+    assert_eq!(inputs.name(), "c.bin");
+    assert_eq!(inputs.progress().done, 500_000);
 }
 
 #[test]
@@ -182,16 +193,14 @@ fn a_busy_endpoint_refuses_or_waits() {
     assert_eq!(finished(&data), TransferStatus::Done);
     assert_eq!(data.take_data().unwrap(), vec![2]);
 
-    // A client upload while busy fails at once and leaves last() alone.
+    // A client upload while busy is refused and leaves the status alone.
     crate::bench_support_test::discard(&peers.inputs);
-    let running = peers.states.inputs.send_bytes(vec![0; 10], "x", 1);
-    let refused = peers.states.inputs.send_bytes(vec![0; 10], "y", 1);
-    assert!(
-        refused.status() == TransferStatus::Failed(TransferError::Busy) || running.is_finished(),
-        "{:?}",
-        refused.status()
-    );
-    finished(&running);
+    let inputs = &peers.states.inputs;
+    assert!(inputs.send_bytes(vec![0; 10], "x", 1));
+    if !inputs.send_bytes(vec![0; 10], "y", 1) {
+        assert_eq!(inputs.name(), "x");
+    }
+    assert_eq!(uploaded(inputs), TransferStatus::Done);
 }
 
 #[test]
@@ -544,9 +553,10 @@ fn uploads_reach_the_server_receiver() {
     std::fs::write(source.join("b.bin"), data(7)).unwrap();
 
     // Without a receiver, offers are rejected.
-    let refused = peers.states.inputs.send_bytes(vec![1], "x", 0);
+    let inputs = &peers.states.inputs;
+    assert!(inputs.send_bytes(vec![1], "x", 0));
     assert_eq!(
-        finished(&refused),
+        uploaded(inputs),
         TransferStatus::Failed(TransferError::NoReceiver)
     );
 
@@ -566,35 +576,29 @@ fn uploads_reach_the_server_receiver() {
         }
     });
 
-    let uploaded = peers.states.inputs.send_files(
+    assert!(inputs.send_files(
         vec![source.join("a.bin").into(), source.join("b.bin").into()],
         "set",
         5,
-    );
-    assert_eq!(finished(&uploaded), TransferStatus::Done);
+    ));
+    assert_eq!(uploaded(inputs), TransferStatus::Done);
     assert_eq!(listing(&target), ["a.bin", "b.bin"]);
     assert_eq!(std::fs::read(target.join("a.bin")).unwrap(), data(300_000));
     let server_side = wait("server handle", || peers.inputs.last());
     assert_eq!(server_side.status(), TransferStatus::Done);
     assert_eq!(server_side.path(), Some(target.clone()));
 
-    let in_memory = peers
-        .states
-        .inputs
-        .send_bytes(b"small".to_vec(), "mem.bin", 6);
-    assert_eq!(finished(&in_memory), TransferStatus::Done);
+    assert!(inputs.send_bytes(b"small".to_vec(), "mem.bin", 6));
+    assert_eq!(uploaded(inputs), TransferStatus::Done);
     let server_side = wait("server handle", || {
         peers.inputs.last().filter(|h| h.name() == "mem.bin")
     });
     server_side.wait(Some(Duration::from_secs(10))).unwrap();
     assert_eq!(server_side.take_data().unwrap(), b"small");
 
-    let too_large = peers
-        .states
-        .inputs
-        .send_bytes(vec![0; 2_000_000], "big.bin", 7);
+    assert!(inputs.send_bytes(vec![0; 2_000_000], "big.bin", 7));
     assert_eq!(
-        finished(&too_large),
+        uploaded(inputs),
         TransferStatus::Failed(TransferError::Rejected("too large".to_string()))
     );
     assert_eq!(
@@ -607,45 +611,35 @@ fn uploads_reach_the_server_receiver() {
     );
 
     // Client-side failures: a missing file and a closed dialog.
-    let missing = peers.states.inputs.send_file(source.join("missing"), 0);
+    assert!(inputs.send_file(source.join("missing"), 0));
     assert!(matches!(
-        finished(&missing),
+        uploaded(inputs),
         TransferStatus::Failed(TransferError::Io(_))
     ));
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let picking = peers.states.inputs.send_file_with(
+    assert!(inputs.send_file_with(
         move || {
             released.recv().unwrap();
             None
         },
         0,
-    );
-    assert!(peers.states.inputs.is_busy());
-    let busy = peers.states.inputs.send_bytes(vec![1], "x", 0);
-    assert_eq!(busy.status(), TransferStatus::Failed(TransferError::Busy));
+    ));
+    assert!(inputs.is_busy());
+    assert!(!inputs.send_bytes(vec![1], "x", 0));
+    assert_eq!(inputs.status(), TransferStatus::Pending);
     release.send(()).unwrap();
-    assert_eq!(
-        finished(&picking),
-        TransferStatus::Failed(TransferError::Cancelled {
-            by_peer: false,
-            reason: None
-        })
-    );
-    wait("free", || (!peers.states.inputs.is_busy()).then_some(()));
+    assert_eq!(uploaded(inputs), TransferStatus::Idle);
 
     // An async picker on its own thread.
     let path = source.join("b.bin");
-    let picked = peers
-        .states
-        .inputs
-        .send_file_with_async(async move { Some(path.into()) }, 8);
-    assert_eq!(finished(&picked), TransferStatus::Done);
+    assert!(inputs.send_file_with_async(async move { Some(path.into()) }, 8));
+    assert_eq!(uploaded(inputs), TransferStatus::Done);
 
     // Dropping the receiver rejects offers again.
     drop(receiver);
-    let refused = peers.states.inputs.send_bytes(vec![1], "x", 0);
+    assert!(inputs.send_bytes(vec![1], "x", 0));
     assert_eq!(
-        finished(&refused),
+        uploaded(inputs),
         TransferStatus::Failed(TransferError::NoReceiver)
     );
     let _ = std::fs::remove_dir_all(&source);
@@ -657,7 +651,8 @@ fn uploads_reach_the_server_receiver() {
 /// receiver gets the error, and the endpoint no transfer.
 /// Sends a small upload and returns how it ended.
 fn upload(peers: &Peers, meta: u32) -> TransferStatus {
-    finished(&peers.states.inputs.send_bytes(vec![1, 2, 3], "u.bin", meta))
+    assert!(peers.states.inputs.send_bytes(vec![1, 2, 3], "u.bin", meta));
+    uploaded(&peers.states.inputs)
 }
 
 fn accept(offer: super::TransferOffer<u32>) {
@@ -791,12 +786,56 @@ fn an_offer_moved_out_of_the_receiver_can_be_answered_later() {
             *slot.lock().unwrap() = Some(offer);
             Err("parked".into())
         });
-    let sent = peers.states.inputs.send_bytes(vec![1, 2, 3], "u.bin", 0);
+    let inputs = &peers.states.inputs;
+    assert!(inputs.send_bytes(vec![1, 2, 3], "u.bin", 0));
     let offer = wait("parked offer", || parked.lock().unwrap().take());
     thread::sleep(Duration::from_millis(50));
-    assert_eq!(sent.status(), TransferStatus::Pending);
+    assert_eq!(inputs.status(), TransferStatus::Pending);
     accept(offer);
-    assert_eq!(finished(&sent), TransferStatus::Done);
+    assert_eq!(uploaded(inputs), TransferStatus::Done);
+}
+
+#[test]
+fn a_client_cancel_reaches_the_server_as_cancelled_by_peer() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let peers = Peers::connect();
+    let _receiver = peers.inputs.on_offer(|offer| {
+        offer.accept_memory(u64::MAX).unwrap();
+    });
+    let ended = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = ended.clone();
+    let _callback = peers.inputs.connect(move |handle| {
+        seen.lock().unwrap().push(handle.status());
+    });
+    let inputs = &peers.states.inputs;
+    let endless = crate::protocol::file_transfer::OfferBody {
+        name: "endless.bin".to_string(),
+        files: vec![crate::protocol::file_transfer::FileEntry {
+            name: "endless.bin".to_string(),
+            size: 1 << 40,
+            modified: None,
+        }],
+    };
+    let source = crate::file_transfer::source::Source::Pattern { remaining: 1 << 40 };
+    assert!(inputs.send(endless, 0, source));
+    wait("running", || (inputs.progress().done > 0).then_some(()));
+    assert_eq!(inputs.status(), TransferStatus::Running);
+    inputs.cancel();
+    assert_eq!(inputs.status(), TransferStatus::Idle);
+    assert!(!inputs.is_busy());
+    let ended = wait("server side", || ended.lock().unwrap().first().cloned());
+    assert_eq!(
+        ended,
+        TransferStatus::Failed(TransferError::Cancelled {
+            by_peer: true,
+            reason: None
+        })
+    );
+    // The endpoint takes the next send at once.
+    assert!(inputs.send_bytes(vec![1; 3], "next.bin", 0));
+    assert_eq!(uploaded(inputs), TransferStatus::Done);
 }
 
 #[test]
@@ -816,9 +855,10 @@ fn a_refused_accept_is_not_a_transfer_of_the_endpoint() {
         seen.lock().unwrap().push(handle.status());
     });
 
-    let refused = peers.states.inputs.send_bytes(data(5), "big.bin", 0);
+    let inputs = &peers.states.inputs;
+    assert!(inputs.send_bytes(data(5), "big.bin", 0));
     assert_eq!(
-        finished(&refused),
+        uploaded(inputs),
         TransferStatus::Failed(TransferError::Rejected(TransferError::TooLarge.to_string()))
     );
     assert_eq!(*errors.lock().unwrap(), [Some(TransferError::TooLarge)]);
@@ -826,8 +866,8 @@ fn a_refused_accept_is_not_a_transfer_of_the_endpoint() {
 
     // The callbacks run in order: the one of the refused offer would be
     // first.
-    let accepted = peers.states.inputs.send_bytes(data(4), "small.bin", 0);
-    assert_eq!(finished(&accepted), TransferStatus::Done);
+    assert!(inputs.send_bytes(data(4), "small.bin", 0));
+    assert_eq!(uploaded(inputs), TransferStatus::Done);
     wait("callback", || {
         (!ended.lock().unwrap().is_empty()).then_some(())
     });
@@ -1206,8 +1246,8 @@ fn a_receiver_without_connect_callbacks_keeps_no_finished_transfers() {
     let _receiver = peers.inputs.on_offer(move |offer| {
         *slot.lock().unwrap() = offer.accept_memory(1024).ok();
     });
-    let uploaded = peers.states.inputs.send_bytes(vec![7; 100], "mem.bin", 1);
-    assert_eq!(finished(&uploaded), TransferStatus::Done);
+    assert!(peers.states.inputs.send_bytes(vec![7; 100], "mem.bin", 1));
+    assert_eq!(uploaded(&peers.states.inputs), TransferStatus::Done);
     let received = wait("accept", || accepted.lock().unwrap().take());
     assert_eq!(finished(&received), TransferStatus::Done);
     // This handle and the endpoint's last one.

@@ -18,6 +18,7 @@ pub(crate) mod names;
 pub(crate) mod shared;
 pub(crate) mod sink;
 pub(crate) mod source;
+pub(crate) mod view;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod web;
 
@@ -145,12 +146,15 @@ pub(crate) fn meta_type_id<M: Typed>() -> u32 {
     crate::protocol::data::header_type_id(&M::get_type()).unwrap_or(0)
 }
 
-/// Where a transfer stands.
+/// Where a transfer, or a client endpoint, stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransferStatus {
-    /// Waiting for a file to be picked, for the other side's answer, or
-    /// behind a transfer of another endpoint.
+    /// Nothing to show: nothing sent yet, or the result was cleared or
+    /// cancelled. Client endpoints only.
+    Idle,
+    /// Waiting for a file to be picked, for the other side's answer or first
+    /// data, or behind a transfer of another endpoint.
     Pending,
     /// Data is flowing.
     Running,

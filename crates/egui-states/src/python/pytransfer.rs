@@ -92,7 +92,8 @@ impl PyTransferHandle {
     /// 0 pending, 1 running, 2 done, 3 failed.
     fn status(&self) -> u8 {
         match self.shared.status() {
-            TransferStatus::Pending => 0,
+            // A server transfer is never idle; only client endpoints are.
+            TransferStatus::Idle | TransferStatus::Pending => 0,
             TransferStatus::Running => 1,
             TransferStatus::Done => 2,
             TransferStatus::Failed(_) => 3,

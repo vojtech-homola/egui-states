@@ -1,4 +1,4 @@
-use egui_states::{TransferHandle, TransferStatus};
+use egui_states::{TransferHandle, TransferProgress, TransferStatus};
 
 use super::ViewState;
 
@@ -48,7 +48,15 @@ pub(super) fn show_transfers(ui: &mut egui::Ui, state: &mut ViewState) {
                 }
             });
         });
-        show_handle(ui, t.upload.last());
+        let upload = &t.upload;
+        show_status(
+            ui,
+            &upload.name(),
+            upload.status(),
+            || upload.progress(),
+            || upload.cancel(),
+            || upload.clear(),
+        );
         ui.label(format!("server: {}", t.upload_result.get()));
     });
 }
@@ -78,6 +86,55 @@ fn show_handle(ui: &mut egui::Ui, handle: Option<TransferHandle>) {
             }
             TransferStatus::Failed(error) => {
                 ui.label(format!("failed: {error}"));
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Shows where an endpoint stands, with a button to stop a transfer or to
+/// dismiss its result.
+fn show_status(
+    ui: &mut egui::Ui,
+    name: &str,
+    status: TransferStatus,
+    progress: impl FnOnce() -> TransferProgress,
+    cancel: impl FnOnce(),
+    clear: impl FnOnce(),
+) {
+    ui.horizontal(|ui| {
+        match &status {
+            TransferStatus::Idle => {
+                ui.label("idle");
+                return;
+            }
+            TransferStatus::Pending => {
+                ui.label(format!("{name}: waiting"));
+            }
+            TransferStatus::Running => {
+                ui.label(name);
+                ui.add(
+                    egui::ProgressBar::new(progress().fraction().unwrap_or(0.0)).show_percentage(),
+                );
+            }
+            TransferStatus::Done => {
+                ui.label(format!("{name}: done"));
+            }
+            TransferStatus::Failed(error) => {
+                ui.label(format!("{name}: failed: {error}"));
+            }
+            _ => {}
+        }
+        match status {
+            TransferStatus::Pending | TransferStatus::Running => {
+                if ui.button("cancel").clicked() {
+                    cancel();
+                }
+            }
+            TransferStatus::Done | TransferStatus::Failed(_) => {
+                if ui.button("dismiss").clicked() {
+                    clear();
+                }
             }
             _ => {}
         }

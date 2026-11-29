@@ -153,6 +153,26 @@ fn send_bytes(engine: &Engine, endpoint: u64, data: Vec<u8>) -> Arc<TransferShar
         .unwrap()
 }
 
+/// What the client `endpoint` of `engine` shows.
+fn view(engine: &Engine, endpoint: u64) -> Arc<EndpointView> {
+    engine.0.state.lock().endpoints[&endpoint]
+        .view
+        .clone()
+        .unwrap()
+}
+
+/// Reserves `endpoint` for a send, as the client `Upload` does.
+fn reserve(engine: &Engine, endpoint: u64) -> Result<Arc<TransferShared>, TransferError> {
+    match engine.client_reserve(endpoint, Ok(Bytes::new())) {
+        Reserve::Reserved(shared, _) => Ok(shared),
+        Reserve::Busy => Err(TransferError::Busy),
+        Reserve::Failed => match view(engine, endpoint).status() {
+            TransferStatus::Failed(error) => Err(error),
+            other => panic!("{other:?}"),
+        },
+    }
+}
+
 #[test]
 fn download_into_memory_spans_several_credit_windows() {
     let mut link = Link::new();
@@ -373,7 +393,7 @@ fn sending_without_a_connection_is_refused() {
         TransferError::NotConnected
     );
     assert_eq!(
-        link.client.reserve(UP).unwrap_err(),
+        reserve(&link.client, UP).unwrap_err(),
         TransferError::NotConnected
     );
     link.connect();
@@ -438,10 +458,10 @@ fn a_disconnect_fails_every_transfer_and_frees_the_endpoints() {
 fn a_reserved_send_is_busy_until_its_files_are_picked() {
     let mut link = Link::new();
     link.connect();
-    let picking = link.client.reserve(UP).unwrap();
+    let picking = reserve(&link.client, UP).unwrap();
     assert!(link.client.is_busy(UP));
-    assert_eq!(link.client.reserve(UP).unwrap_err(), TransferError::Busy);
-    assert!(Arc::ptr_eq(&link.client.last(UP).unwrap(), &picking));
+    assert_eq!(reserve(&link.client, UP).unwrap_err(), TransferError::Busy);
+    assert_eq!(view(&link.client, UP).status(), TransferStatus::Pending);
     link.client.send_reserved(
         &picking,
         single("a", 2),
@@ -456,7 +476,7 @@ fn a_reserved_send_is_busy_until_its_files_are_picked() {
     assert_eq!(finished(&picking), TransferStatus::Done);
 
     // Cancelled while picking: the picked files are never offered.
-    let picking = link.client.reserve(UP).unwrap();
+    let picking = reserve(&link.client, UP).unwrap();
     picking.cancel(None);
     assert!(!link.client.is_busy(UP));
     link.client.send_reserved(
@@ -1108,7 +1128,7 @@ fn a_client_fails_an_upload_accepted_over_http() {
 fn a_disconnect_ends_a_send_whose_files_are_being_picked() {
     let mut link = Link::new();
     link.connect();
-    let picking = link.client.reserve(UP).unwrap();
+    let picking = reserve(&link.client, UP).unwrap();
     link.disconnect();
     assert_eq!(
         picking.status(),
@@ -1451,4 +1471,32 @@ fn the_sink_worker_writes_the_chunks_and_ends_with_its_connection() {
     rx.engine.detach(rx.generation);
     worker.join().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A status change on one thread and a failure on another reach the view in
+/// the transfer's own order, so it never stays at `Running` once the
+/// transfer has failed.
+#[test]
+fn concurrent_status_changes_end_in_the_finished_kind() {
+    let engine = Engine::new(Side::Client, None);
+    engine.register(UP, Role::Send, 0);
+    engine.attach(Arc::new(|_| {}));
+    let view = view(&engine, UP);
+    for _ in 0..1000 {
+        let shared = reserve(&engine, UP).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let running = {
+            let (shared, barrier) = (shared.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                shared.set_status(TransferStatus::Running);
+            })
+        };
+        barrier.wait();
+        engine.release(&shared, TransferError::Io("picked".to_string()));
+        running.join().unwrap();
+        let failed = TransferStatus::Failed(TransferError::Io("picked".to_string()));
+        assert_eq!(shared.status(), failed);
+        assert_eq!(view.status(), failed);
+    }
 }

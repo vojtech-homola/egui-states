@@ -8,6 +8,7 @@ use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 
 use crate::file_transfer::engine::{self, Repaint};
+use crate::file_transfer::view::EndpointView;
 use crate::file_transfer::{TransferError, TransferProgress, TransferStatus};
 
 /// How long a running transfer waits before the progress it reported asks
@@ -21,6 +22,9 @@ pub(crate) struct TransferShared {
     state: Mutex<SharedState>,
     changed: Condvar,
     repaint: Option<Repaint>,
+    /// What the client endpoint of the transfer shows; it follows every
+    /// status change.
+    view: Option<Arc<EndpointView>>,
     /// The engine that runs the transfer, for `cancel`.
     pub(super) engine: Weak<engine::Inner>,
     /// The endpoint of the transfer.
@@ -45,6 +49,7 @@ impl TransferShared {
         endpoint: u64,
         key: u64,
         repaint: Option<Repaint>,
+        view: Option<Arc<EndpointView>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             name: OnceLock::new(),
@@ -59,18 +64,11 @@ impl TransferShared {
             }),
             changed: Condvar::new(),
             repaint,
+            view,
             engine,
             endpoint,
             key,
         })
-    }
-
-    /// A transfer that failed before it started, with no engine behind it.
-    #[cfg_attr(not(feature = "client"), allow(dead_code))]
-    pub(crate) fn failed(error: TransferError, repaint: Option<Repaint>) -> Arc<Self> {
-        let shared = Self::new(Weak::new(), 0, u64::MAX, repaint);
-        shared.state.lock().status = TransferStatus::Failed(error);
-        shared
     }
 
     /// Records the files once they are known.
@@ -105,6 +103,12 @@ impl TransferShared {
             }
             if status == TransferStatus::Done {
                 state.done = state.total;
+            }
+            // While the lock is held, so the view sees the changes of one
+            // transfer in their order, also when they come from several
+            // threads.
+            if let Some(view) = &self.view {
+                view.on_status(self, &status);
             }
             state.status = status;
         }
@@ -362,7 +366,7 @@ mod tests {
 
     #[test]
     fn a_finished_status_does_not_change() {
-        let shared = TransferShared::new(Weak::new(), 1, 1, None);
+        let shared = TransferShared::new(Weak::new(), 1, 1, None, None);
         assert!(shared.set_status(TransferStatus::Running));
         assert!(shared.set_status(TransferStatus::Done));
         assert!(!shared.set_status(TransferStatus::Failed(TransferError::Disconnected)));
