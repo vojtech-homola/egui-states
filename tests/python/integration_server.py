@@ -496,6 +496,7 @@ def configure_requests(st):
     st.fail.on_request(fail)
     st.slow.on_request(slow)
     st.ordered.on_request(st.request_value.set)
+    st.unsendable.on_request(lambda number: number if number == 0 else "x" * (2 << 20))
     return gate
 
 
@@ -535,7 +536,10 @@ def _run_scenario(probe, scenario, errors, warnings, client_policy):
             failed = [error for error in errors if getattr(error, "state", None) == "root.integration.fail"]
             assert len(failed) == 1, f"Expected one request error: {errors!r}"
             assert "ValueError: bad 3" in str(failed[0]), failed
-            errors = [error for error in errors if error not in failed]
+            # Each answer that could not be sent is reported as well.
+            unsendable = [error for error in errors if getattr(error, "state", None) == "root.integration.unsendable"]
+            assert len(unsendable) == 2, f"Expected two unsendable answers: {errors!r}"
+            errors = [error for error in errors if error not in failed and error not in unsendable]
         assert not errors, f"Unexpected callback errors: {errors!r}"
     expected = {"rejected-client": "wrong version", "busy-client": "another client is connected"}.get(scenario)
     if expected is not None:

@@ -797,6 +797,7 @@ fn request_handlers(
             Ok(number)
         }),
         st.ordered.on_request(move |number| value.set(number)),
+        st.unsendable.on_request(|_| "x".repeat(2 << 20)),
     ]
 }
 

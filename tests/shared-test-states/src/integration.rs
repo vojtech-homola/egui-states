@@ -37,5 +37,8 @@ pub struct IntegrationState {
     pub request_started: Static<u32>,
     /// Sets `request_value` before it answers.
     pub ordered: Request<i32>,
+    /// Answers with what cannot be sent: a string over the value size
+    /// limit, or in Python for 0 a number.
+    pub unsendable: Request<u32, String>,
     pub request_value: Static<i32>,
 }

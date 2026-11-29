@@ -13,12 +13,24 @@ fn scenario(scenario: &str) {
     );
     fixture.server.stop();
     if scenario == "requests" {
-        // The panicking handler is logged once; a rejection is not logged.
-        let failures = fixture.assert_no_errors_but("Request root.integration.fail");
+        // The panicking handler is logged once, and each answer that could
+        // not be sent; a rejection is not logged.
+        let (failures, unsendable): (Vec<_>, Vec<_>) = fixture
+            .assert_no_errors_but("Request root.integration.")
+            .into_iter()
+            .partition(|error| error.contains("Request root.integration.fail:"));
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(
             failures[0].contains("panicked") && failures[0].contains("bad 3"),
             "{failures:?}"
+        );
+        assert_eq!(unsendable.len(), 2, "{unsendable:?}");
+        assert!(
+            unsendable.iter().all(
+                |error| error.contains("Request root.integration.unsendable:")
+                    && error.contains("the answer could not be sent")
+            ),
+            "{unsendable:?}"
         );
     } else {
         fixture.assert_no_errors();
