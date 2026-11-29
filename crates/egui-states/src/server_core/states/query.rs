@@ -6,6 +6,7 @@
 //! the order of the decisions.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -32,6 +33,21 @@ pub(crate) enum QueryFault {
     /// A message could not be decoded, or the ids disagree.
     Protocol(String),
 }
+
+impl fmt::Display for QueryFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConnected => f.write_str("not connected"),
+            Self::Disconnected => f.write_str("the connection ended before an answer"),
+            Self::Cancelled => f.write_str("the question was cancelled"),
+            Self::TooLarge => f.write_str("the question or its answer exceeds the size limit"),
+            Self::Protocol(message) => write!(f, "protocol error: {message}"),
+        }
+    }
+}
+
+/// The message of a question the client did not answer in time.
+pub(crate) const TIMEOUT_MESSAGE: &str = "the client did not answer in time";
 
 /// How a question of [`QueryCore::enqueue`] ended.
 #[derive(Debug)]

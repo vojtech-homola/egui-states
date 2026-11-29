@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::Typed;
-use crate::server_core::states::query::{Outcome, QueryCore, QueryFault};
+use crate::server_core::states::query::{Outcome, QueryCore, QueryFault, TIMEOUT_MESSAGE};
 
 use super::Result;
 use super::state_server::{StateServer, deserialize_bytes, serialize_bytes};
@@ -36,14 +36,16 @@ pub enum QueryError {
 
 impl fmt::Display for QueryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotConnected => f.write_str("not connected"),
-            Self::Disconnected => f.write_str("the connection ended before an answer"),
-            Self::Cancelled => f.write_str("the question was cancelled"),
-            Self::TooLarge => f.write_str("the question or its answer exceeds the size limit"),
-            Self::Timeout => f.write_str("the client did not answer in time"),
-            Self::Protocol(message) => write!(f, "protocol error: {message}"),
-        }
+        // The Python server raises the same messages.
+        let fault = match self {
+            Self::NotConnected => QueryFault::NotConnected,
+            Self::Disconnected => QueryFault::Disconnected,
+            Self::Cancelled => QueryFault::Cancelled,
+            Self::TooLarge => QueryFault::TooLarge,
+            Self::Timeout => return f.write_str(TIMEOUT_MESSAGE),
+            Self::Protocol(message) => return write!(f, "protocol error: {message}"),
+        };
+        fault.fmt(f)
     }
 }
 

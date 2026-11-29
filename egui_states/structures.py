@@ -7,6 +7,7 @@ import operator
 import os
 import threading
 from abc import ABC, abstractmethod
+from enum import Enum
 from collections.abc import Buffer, Callable, Iterator, Sequence
 from typing import Any, Final, SupportsIndex, overload
 
@@ -587,6 +588,208 @@ class RequestEmpty[R](_RequestBase[R]):
         """
         self._set_handler(handler)
         return handler
+
+
+class QueryErrorKind(Enum):
+    """Why :meth:`Query.ask` returned without an answer."""
+
+    #: No client was connected when the question was asked.
+    NotConnected = 0
+    #: The connection ended, or another client took it over, before the
+    #: client answered.
+    Disconnected = 1
+    #: :meth:`Query.cancel` withdrew the question.
+    Cancelled = 2
+    #: The question, or the client's answer, is larger than 1 MiB.
+    TooLarge = 3
+    #: A message could not be decoded on either side, or the client and the
+    #: server disagree about the state.
+    Protocol = 4
+
+
+class QueryError(Exception):
+    """A question got no answer.
+
+    Args:
+        message (str): What happened.
+        kind (QueryErrorKind | int): The kind of failure.
+    """
+
+    def __init__(self, message: str, kind: QueryErrorKind | int) -> None:
+        super().__init__(message)
+        self.kind: QueryErrorKind = QueryErrorKind(kind)
+
+
+# The kind `StateServerCore.query_ask` returns for a timeout.
+_QUERY_TIMEOUT: Final = 6
+
+
+class _QueryBase[A](_StaticBase):
+    """What :class:`Query` and :class:`QueryEmpty` share."""
+
+    def __init__(self, question_id: int | None, answer_id: int | None, capacity: int) -> None:
+        """Initialize the query.
+
+        Args:
+            question_id (int | None): Index of the question's protocol type in
+                the generated type list, or ``None`` for ``()``.
+            answer_id (int | None): Index of the answer's protocol type in the
+                generated type list, or ``None`` for ``()``, whose answer is
+                ``None``.
+            capacity (int): How many questions of ``send()`` are stored at
+                once, at least 1.
+        """
+        self._question_id = question_id
+        self._answer_id = answer_id
+        self._capacity = capacity
+
+    def _initialize(self, name: str, types: list[PyObjectType]) -> None:
+        question = emp if self._question_id is None else types[self._question_id]
+        answer = emp if self._answer_id is None else types[self._answer_id]
+        self._value_id = self._server.add_query(name, question, answer, self._capacity)
+        del self._question_id
+        del self._answer_id
+        del self._capacity
+
+    def _ask(self, question: object, timeout: float | None) -> A:
+        kind, value = self._server.query_ask(self._value_id, question, timeout)
+        if kind == 0:
+            return value
+        if kind == _QUERY_TIMEOUT:
+            raise TimeoutError(value)
+        raise QueryError(value, kind - 1)
+
+    def is_busy(self) -> bool:
+        """Return whether a question is shown on the client or waits for its turn.
+
+        Returns:
+            bool: Whether the query holds a question.
+        """
+        return self._server.query_is_busy(self._value_id)
+
+    def cancel(self) -> None:
+        """Withdraw every question.
+
+        The client stops showing its question, and every waiting ``ask()``
+        raises :class:`QueryError` with :attr:`QueryErrorKind.Cancelled`.
+        """
+        self._server.query_cancel(self._value_id)
+
+
+class Query[Q, A](_QueryBase[A]):
+    """Server-to-client question answered by the client UI.
+
+    :meth:`ask` puts a question to the client and blocks until the UI answers
+    it, or the question ends otherwise; :meth:`send` puts one nobody waits
+    for, such as a notice. The client holds one question at a time; the
+    others wait for their turn in call order, and both kinds share it.
+
+    The client answers only the question it read last: the UI must call
+    ``get()`` or ``read()`` before ``answer()``, also for a ``()`` question,
+    and an ``answer()`` on a question it never read returns ``false`` and
+    logs a warning.
+
+    What was queued before ``ask()`` or ``send()`` returns reaches the client
+    before the question, except for low-priority states, the later parts of
+    an image update split with ``max_lines`` that does not wait, file transfer
+    data, and work handed to another thread. A question asked while a new
+    connection is synchronized waits for the end of the sync.
+    """
+
+    def ask(self, question: Q, timeout: float | None = None) -> A:
+        """Ask the client a question and wait for its answer.
+
+        Without a ``timeout`` this blocks until the client answers or
+        disconnects, or :meth:`cancel` is called: there is no "no handler"
+        case. With the heartbeat disabled, a client that vanished without
+        closing the connection is not noticed, so the call stays blocked. The
+        GIL is released while it waits. On the main thread,
+        ``KeyboardInterrupt``, or another exception a signal handler raises,
+        withdraws the question and propagates; Python delivers signals to the
+        main thread only.
+
+        Args:
+            question (Q): The question.
+            timeout (float | None, optional): Seconds to wait at most; the
+                question is then withdrawn, and an answer that arrived first
+                wins. ``None`` waits without end.
+
+        Returns:
+            A: The client's answer; ``None`` for a ``()`` answer.
+
+        Raises:
+            QueryError: If the question ends without an answer.
+            TimeoutError: If the client does not answer within ``timeout``.
+            TypeError: If ``question`` does not match the question type.
+            ValueError: If ``timeout`` is negative or NaN.
+        """
+        return self._ask(question, timeout)
+
+    def send(self, question: Q) -> bool:
+        """Put a question to the client without waiting for an answer.
+
+        The question has no timeout, so one the UI never answers holds the
+        turn of every later question, ``ask()`` included, until the client
+        disconnects or :meth:`cancel` is called. Errors the client reports for
+        it are logged as errors on the server.
+
+        Args:
+            question (Q): The question.
+
+        Returns:
+            bool: ``False`` and nothing is queued when no client is connected,
+                the question is larger than 1 MiB, or the stored questions of
+                ``send()`` fill the capacity.
+
+        Raises:
+            TypeError: If ``question`` does not match the question type.
+        """
+        return self._server.query_send(self._value_id, question)
+
+
+class QueryEmpty[A](_QueryBase[A]):
+    """Server-to-client question without a value, answered by the client UI.
+
+    It behaves like :class:`Query`; its question carries nothing, and the UI
+    still reads it before it answers.
+    """
+
+    def __init__(self, answer_id: int | None, capacity: int) -> None:
+        """Initialize the query.
+
+        Args:
+            answer_id (int | None): Index of the answer's protocol type in the
+                generated type list, or ``None`` for ``()``.
+            capacity (int): How many questions of ``send()`` are stored at
+                once, at least 1.
+        """
+        super().__init__(None, answer_id, capacity)
+
+    def ask(self, timeout: float | None = None) -> A:
+        """Ask the client and wait for its answer; see :meth:`Query.ask`.
+
+        Args:
+            timeout (float | None, optional): Seconds to wait at most, or
+                ``None`` to wait without end.
+
+        Returns:
+            A: The client's answer; ``None`` for a ``()`` answer.
+
+        Raises:
+            QueryError: If the question ends without an answer.
+            TimeoutError: If the client does not answer within ``timeout``.
+            ValueError: If ``timeout`` is negative or NaN.
+        """
+        return self._ask(None, timeout)
+
+    def send(self) -> bool:
+        """Put a question to the client without waiting; see :meth:`Query.send`.
+
+        Returns:
+            bool: ``False`` and nothing is queued when no client is connected
+                or the stored questions of ``send()`` fill the capacity.
+        """
+        return self._server.query_send(self._value_id, None)
 
 
 class _Unset:

@@ -206,6 +206,59 @@ class StateServerCore:
                 replacement characters.
         """
 
+    # queries ---------------------------------------------------------------------
+    def query_ask(self, value_id: int, question: object, timeout: float | None) -> tuple[int, Any]:
+        """Ask the client a question and wait for the answer.
+
+        The wait releases the GIL and checks for signals every 100 ms; an
+        exception a signal handler raises, such as ``KeyboardInterrupt``,
+        withdraws the question and propagates.
+
+        Args:
+            value_id (int): Protocol id of the query.
+            question (object): The question.
+            timeout (float | None): Seconds to wait at most, or ``None`` to
+                wait until the question ends.
+
+        Returns:
+            tuple[int, Any]: ``(0, answer)``, or ``(kind, message)`` without
+                an answer: 1 to 5 is the ``QueryErrorKind`` plus one, and 6 a
+                timeout.
+
+        Raises:
+            TypeError: If ``question`` does not match the question type.
+            ValueError: If ``timeout`` is negative or NaN.
+        """
+    def query_send(self, value_id: int, question: object) -> bool:
+        """Put a question to the client without waiting for an answer.
+
+        Args:
+            value_id (int): Protocol id of the query.
+            question (object): The question.
+
+        Returns:
+            bool: ``False`` when no client is connected, the question is too
+                large, or the stored questions fill the capacity.
+
+        Raises:
+            TypeError: If ``question`` does not match the question type.
+        """
+    def query_is_busy(self, value_id: int) -> bool:
+        """Return whether a question is shown or waits for its turn.
+
+        Args:
+            value_id (int): Protocol id of the query.
+
+        Returns:
+            bool: Whether the query holds a question.
+        """
+    def query_cancel(self, value_id: int) -> None:
+        """Withdraw every question of the query.
+
+        Args:
+            value_id (int): Protocol id of the query.
+        """
+
     # lists -----------------------------------------------------------------------
     def list_set(self, value_id: int, py_list: list[Any]) -> None: ...
     def list_get(self, value_id: int) -> list[Any]: ...
@@ -421,6 +474,7 @@ class StateServerCore:
     def add_static(self, name: str, object_type: PyObjectType, initial_value: object) -> int: ...
     def add_signal(self, name: str, object_type: PyObjectType, queue: bool) -> int: ...
     def add_request(self, name: str, request_type: PyObjectType, answer_type: PyObjectType) -> int: ...
+    def add_query(self, name: str, question_type: PyObjectType, answer_type: PyObjectType, capacity: int) -> int: ...
     def add_vec(self, name: str, object_type: PyObjectType) -> int: ...
     def add_map(self, name: str, key_type: PyObjectType, value_type: PyObjectType) -> int: ...
     # ``low_priority`` puts the state's transfers in the low-priority lane.
