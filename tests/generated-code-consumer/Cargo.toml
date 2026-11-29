@@ -212,3 +212,18 @@ required-features = ["invalid"]
 name = "state-queue-suffix"
 path = "src/bin/state-queue-suffix.rs"
 required-features = ["invalid"]
+
+[[bin]]
+name = "state-low-priority-query"
+path = "src/bin/state-low-priority-query.rs"
+required-features = ["invalid"]
+
+[[bin]]
+name = "state-init-query"
+path = "src/bin/state-init-query.rs"
+required-features = ["invalid"]
+
+[[bin]]
+name = "state-queue-zero-query"
+path = "src/bin/state-queue-zero-query.rs"
+required-features = ["invalid"]

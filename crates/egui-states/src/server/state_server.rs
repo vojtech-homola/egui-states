@@ -1176,6 +1176,20 @@ mod tests {
     }
 
     #[test]
+    fn a_query_capacity_of_zero_is_rejected() {
+        let server = StateServer::new().unwrap();
+        let Err(error) = crate::server::Query::<String, bool>::new(&server, "root.query", 0) else {
+            panic!("a query capacity of 0 was accepted");
+        };
+        assert!(
+            error.message().contains("root.query") && error.message().contains("at least 1"),
+            "{error}"
+        );
+        // The name stays free.
+        assert!(crate::server::Query::<String, bool>::new(&server, "root.query", 1).is_ok());
+    }
+
+    #[test]
     fn callback_handle_unregisters_on_drop() {
         let server = StateServer::new().unwrap();
         let (id, signal) = server
