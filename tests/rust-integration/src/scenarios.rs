@@ -334,6 +334,7 @@ pub fn run(port: u16, scenario: &str) {
         "file-transfers" => file_transfers(&state),
         "uploads" => uploads(&state),
         "requests" => requests(port, &state, connection),
+        "queries" => queries(port, &state, connection),
         _ => panic!("unknown scenario: {scenario}"),
     }
 }
@@ -456,6 +457,83 @@ fn requests(port: u16, state: &State, connection: Connection) {
         s.slow.status(),
         RequestStatus::Failed(RequestError::NotConnected)
     );
+}
+
+/// Waits until the server wrote `expected` to `query_result`.
+fn query_result(s: &IntegrationState, label: &str, expected: &str) {
+    wait(label, || (s.query_result.get() == expected).then_some(()));
+}
+
+/// Every way a question of the server ends: answered, queued, timed out,
+/// cancelled, refused for capacity, ended by a disconnect, and asked inside
+/// a callback.
+fn queries(port: u16, state: &State, connection: Connection) {
+    let s = &state.integration;
+
+    // What the server changed before it asked is there with the question.
+    s.command.emit(60u32);
+    wait("question q1", || s.question.is_pending().then_some(()));
+    assert_eq!(s.query_marker.get(), 7);
+    assert_eq!(s.question.get().as_deref(), Some("q1"));
+    assert!(s.question.answer("a1"));
+    assert!(!s.question.is_pending());
+    query_result(s, "answer to q1", "a1");
+
+    // Three sends take their turns in order.
+    s.command.emit(61u32);
+    for notice in ["n1", "n2", "n3"] {
+        let shown = wait(&format!("notice {notice}"), || s.question.get());
+        assert_eq!(shown, notice);
+        assert!(s.question.answer("seen"));
+    }
+    query_result(s, "the queue drained", "not busy");
+
+    // A timeout withdraws the question; a late answer is refused.
+    s.command.emit(62u32);
+    wait("timed question", || s.question.get());
+    wait("timed question withdrawn", || {
+        (!s.question.is_pending()).then_some(())
+    });
+    assert!(!s.question.answer("late"));
+    query_result(s, "timeout", "Timeout");
+
+    // A cancel withdraws it as well.
+    s.command.emit(63u32);
+    wait("question to cancel", || s.question.get());
+    s.command.emit(64u32);
+    wait("cancelled question withdrawn", || {
+        (!s.question.is_pending()).then_some(())
+    });
+    query_result(s, "cancel", "Cancelled");
+
+    // The capacity of one refuses a second send while the first is shown.
+    s.command.emit(65u32);
+    query_result(s, "two sends", "[true, false]");
+    assert_eq!(wait("confirm", || s.confirm.get()), ());
+    assert!(s.confirm.answer(true));
+
+    // A disconnect ends the question, and the next client never sees it.
+    s.command.emit(66u32);
+    wait("question to disconnect", || s.question.get());
+    drop(connection);
+    wait("question dropped", || {
+        (!s.question.is_pending()).then_some(())
+    });
+    let (next, _connection) = connect(port);
+    let n = &next.integration;
+    query_result(n, "disconnect", "Disconnected");
+    barrier(n);
+    assert!(!n.question.is_pending());
+
+    // A question asked inside a callback is answered.
+    n.command.emit(67u32);
+    assert_eq!(
+        wait("question in a callback", || n.question.get()).as_str(),
+        "in callback"
+    );
+    assert!(n.question.answer("from the UI"));
+    query_result(n, "answer in a callback", "from the UI");
+    barrier(n);
 }
 
 /// Typed image headers arrive with their images, stay or change with

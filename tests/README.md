@@ -69,7 +69,7 @@ uv run --no-sync python -m tests.clean_artifacts --delete  # remove runtime-* on
 
 ## Shared scenarios
 
-The 22 client/server scenarios run against both the Rust and the Python server and
+The 28 client/server scenarios run against both the Rust and the Python server and
 are reported individually by Cargo and pytest. They are registered once in
 `rust-integration/src/scenario_registry.rs`; pytest reads the list from
 `client-probe --list-scenarios`. To add one, register it there, implement it in

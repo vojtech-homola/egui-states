@@ -2,6 +2,7 @@
 """Python server implementation for the shared native-client scenarios."""
 
 import threading
+import time
 
 import numpy as np
 from egui_states_test_bindings import StatesServer  # ty: ignore[import-not-found]
@@ -356,6 +357,7 @@ def configure(states):  # noqa: PLR0915
     st.cached_multi[91].set(np.array([500, 600], dtype=np.uint16), cache=True)
     st.value.connect(st.callback_value.set)
     gate = configure_requests(st)
+    queries = configure_queries(st)
 
     def command(number):  # noqa: PLR0915
         if number == 1:
@@ -454,6 +456,9 @@ def configure(states):  # noqa: PLR0915
             else:
                 gate.set()
             st.phase.set(number)
+        elif 60 <= number <= 67:  # noqa: PLR2004
+            queries(number)
+            st.phase.set(number)
         elif number in {98, 99}:
             st.phase.set(number)
         else:
@@ -498,6 +503,64 @@ def configure_requests(st):
     st.ordered.on_request(st.request_value.set)
     st.unsendable.on_request(lambda number: number if number == 0 else "x" * (2 << 20))
     return gate
+
+
+def configure_queries(st):
+    """Return the handler of commands 60 to 67, which put questions to the client.
+
+    Args:
+        st (Any): The integration states.
+
+    Returns:
+        Callable[[int], None]: Runs one command; long questions run on a
+            thread of their own and write their result to ``query_result``.
+    """
+    from egui_states import QueryError
+
+    def result_of(question, timeout=None):
+        try:
+            return st.question.ask(question, timeout)
+        except QueryError as error:
+            return error.kind.name
+        except TimeoutError:
+            return "Timeout"
+
+    def ask_later(question, timeout=None):
+        def ask():
+            st.query_result.set(result_of(question, timeout))
+
+        threading.Thread(target=ask, daemon=True).start()
+
+    def wait_idle():
+        deadline = time.monotonic() + 10
+        while st.question.is_busy() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        st.query_result.set("busy" if st.question.is_busy() else "not busy")
+
+    def queries(number):  # noqa: PLR0912
+        if number == 60:  # noqa: PLR2004
+            st.query_marker.set(7)
+            ask_later("q1")
+        elif number == 61:  # noqa: PLR2004
+            for notice in ("n1", "n2", "n3"):
+                assert st.question.send(notice)
+            threading.Thread(target=wait_idle, daemon=True).start()
+        elif number == 62:  # noqa: PLR2004
+            ask_later("timed", 0.5)
+        elif number == 63:  # noqa: PLR2004
+            ask_later("to cancel")
+        elif number == 64:  # noqa: PLR2004
+            st.question.cancel()
+        elif number == 65:  # noqa: PLR2004
+            sent = [st.confirm.send(), st.confirm.send()]
+            st.query_result.set(f"[{str(sent[0]).lower()}, {str(sent[1]).lower()}]")
+        elif number == 66:  # noqa: PLR2004
+            ask_later("to disconnect")
+        else:
+            # Holds this worker while it waits; the answer needs none.
+            st.query_result.set(result_of("in callback"))
+
+    return queries
 
 
 def run_scenario(probe, scenario):

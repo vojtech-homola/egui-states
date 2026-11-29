@@ -1,6 +1,6 @@
 //! A test protocol independent of the examples, with observable callback results.
 use egui_states::{
-    DataMultiTake, DataTake, MapState, Request, Signal, Static, Value, ValueTake, VecState,
+    DataMultiTake, DataTake, MapState, Query, Request, Signal, Static, Value, ValueTake, VecState,
 };
 
 #[derive(egui_states::State)]
@@ -41,4 +41,14 @@ pub struct IntegrationState {
     /// limit, or in Python for 0 a number.
     pub unsendable: Request<u32, String>,
     pub request_value: Static<i32>,
+    /// The questions of commands 60 to 64, 66 and 67, whose results the
+    /// server writes to `query_result`.
+    #[state(queue)]
+    pub question: Query<String, String>,
+    /// Command 65 sends it twice; it stores one question.
+    pub confirm: Query<(), bool>,
+    /// The answer, or the name of the error kind, of the last question.
+    pub query_result: Static<String>,
+    /// Set by command 60 before its question.
+    pub query_marker: Static<u32>,
 }
