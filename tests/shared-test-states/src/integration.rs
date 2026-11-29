@@ -51,4 +51,6 @@ pub struct IntegrationState {
     pub query_result: Static<String>,
     /// Set by command 60 before its question.
     pub query_marker: Static<u32>,
+    /// Answered with `()` by `client-probe answer-notice`.
+    pub notice: Query<()>,
 }

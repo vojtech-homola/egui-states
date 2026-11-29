@@ -9,7 +9,7 @@ fn main() {
     assert_eq!(
         args.len(),
         3,
-        "Usage: client-probe PORT SCENARIO | --list-scenarios"
+        "Usage: client-probe PORT SCENARIO | hold-query PORT | answer-notice PORT | --list-scenarios"
     );
     // Also bounds the executable when invoked directly by Cargo integration tests.
     std::thread::spawn(|| {
@@ -17,6 +17,17 @@ fn main() {
         eprintln!("client-probe exceeded its hard timeout");
         std::process::exit(124);
     });
+    match args[1].as_str() {
+        "hold-query" => {
+            egui_states_test_support::scenarios::hold_query(args[2].parse().unwrap());
+            return;
+        }
+        "answer-notice" => {
+            egui_states_test_support::scenarios::answer_notice(args[2].parse().unwrap());
+            return;
+        }
+        _ => {}
+    }
     egui_states_test_support::scenarios::run(args[1].parse().unwrap(), &args[2]);
     println!("scenario {} passed", args[2]);
 }

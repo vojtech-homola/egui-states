@@ -57,6 +57,20 @@ fn connect_client(builder: ClientBuilder<State>) -> (State, Connection) {
     (state, connection)
 }
 
+/// Connects a client to a server that runs no scenario, so its states keep
+/// their initial values.
+fn connect_unconfigured(port: u16) -> (State, Connection) {
+    let builder = ClientBuilder::<State>::new(egui::Context::default(), port);
+    let hash = builder.get_version_hash();
+    let (state, client) = builder.version(hash).build();
+    let connection = Connection(client);
+    wait("client connection", || {
+        connection.0.connect();
+        (connection.0.get_state() == ConnectionState::Connected).then_some(())
+    });
+    (state, connection)
+}
+
 fn once<T: PartialEq + std::fmt::Debug>(
     label: &str,
     expected: T,
@@ -534,6 +548,52 @@ fn queries(port: u16, state: &State, connection: Connection) {
     assert!(n.question.answer("from the UI"));
     query_result(n, "answer in a callback", "from the UI");
     barrier(n);
+}
+
+/// Waits up to 10 s for `condition`; exits the probe with 1 when it does not
+/// come.
+fn hold_until(label: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        if Instant::now() >= deadline {
+            eprintln!("client-probe: {label} did not happen within 10 s");
+            std::process::exit(1);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `client-probe hold-query PORT`: shows the next question of `question`
+/// without answering it and prints `holding` once it is pending. It returns
+/// once another question is shown, which the server sends only after it
+/// withdrew the held one: the turn was freed.
+pub fn hold_query(port: u16) {
+    use std::io::Write as _;
+
+    let (state, _connection) = connect_unconfigured(port);
+    let question = &state.integration.question;
+    let mut held = None;
+    hold_until("a question", || {
+        held = question.get();
+        held.is_some()
+    });
+    println!("holding");
+    std::io::stdout().flush().unwrap();
+    hold_until("the next question", || {
+        let shown = question.get();
+        shown.is_some() && shown != held
+    });
+}
+
+/// `client-probe answer-notice PORT`: answers the next question of `notice`
+/// with `()`.
+pub fn answer_notice(port: u16) {
+    let (state, _connection) = connect_unconfigured(port);
+    let notice = &state.integration.notice;
+    hold_until("a notice", || notice.get().is_some());
+    assert!(notice.answer(()));
+    // The answer is sent before the connection closes.
+    std::thread::sleep(Duration::from_millis(200));
 }
 
 /// Typed image headers arrive with their images, stay or change with
