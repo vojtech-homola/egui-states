@@ -1201,7 +1201,7 @@ fn a_unit_inside_another_type_is_rejected() {
     for message in nested.as_flattened() {
         assert_eq!(
             message,
-            "State state: the unit type `()` is not supported inside another type; only a Signal, a ValueTake or a Request takes it, as its whole type"
+            "State state: the unit type `()` is not supported inside another type; only a Signal, a ValueTake, a Request or a Query takes it, as its whole type"
         );
     }
 }
@@ -1220,7 +1220,7 @@ fn a_unit_as_a_stored_value_or_an_item_is_rejected() {
     for message in whole.as_flattened() {
         assert_eq!(
             message,
-            "State state: the unit type `()` is supported only as the type of a Signal, a ValueTake or a Request"
+            "State state: the unit type `()` is supported only as the type of a Signal, a ValueTake, a Request or a Query"
         );
     }
 }
