@@ -1,8 +1,10 @@
 # Multiple clients (design)
 
 **Status: design, not implemented.** This document records what was agreed
-for a server that serves more than one client. When the feature lands, its
-behaviour moves into [architecture.md](architecture.md) and the user guide.
+for a server that serves more than one client.
+[multi-client-plan.md](multi-client-plan.md) says how the code changes and in
+which order. When the feature lands, its behaviour moves into
+[architecture.md](architecture.md) and the user guide.
 
 ## Goals
 
@@ -71,9 +73,10 @@ is a convenience, not a permission: whoever may connect as a viewer may also
 ask for the active role.
 
 **Description.** A client can give a short description of itself, set once on
-`ClientBuilder`. It is at most 128 bytes; a longer one is refused in the
-handshake. It is a label for logs and for whoever decides a connect request,
-not an identity.
+`ClientBuilder`. It is at most 128 bytes; a longer one is not cut: the client
+reports it before it connects, and the server refuses one that arrives
+anyway. It is a label for logs and for whoever decides a connect request, not
+an identity.
 
 ## What a passive client receives
 
@@ -92,7 +95,8 @@ not an identity.
 `blocking` take waits only for the active client, and a passive client that
 falls behind loses the oldest takes that wait for it. A passive client that
 joins receives only cached numeric takes (`cache = true`), as a new client
-does today.
+does today. A passive client that fell far behind on a `DataMultiTake` is
+treated like one that joins: it gets the cached takes again.
 
 ## A passive client in the UI
 
@@ -127,7 +131,8 @@ viewer's screen with nothing to correct it.
 
 Dropped writes are silent on the client. The server enforces the role by
 itself: it drops a write that arrives on a passive connection and logs a
-warning. Disabling the widgets is the application's job, one check of
+warning for the first one of each kind on a connection, the later ones at
+debug level. Disabling the widgets is the application's job, one check of
 `client.role()` at the top of the UI; without it the widgets snap back.
 
 ## How passive clients are synchronized
@@ -140,27 +145,35 @@ receive:
 - **Needs full sync.** A flag. The passive client will get the state's
   current content, built when its turn comes, so it is always the newest and
   costs no memory while it waits.
-- **A queue of updates.** For states that can change in part, the last few
-  partial updates, in order.
+- **Pending messages.** The messages the server already encoded for the
+  change, shared with the active client: a whole set of a bulk state, and
+  after it the last few partial updates, in order.
 
 A change of a state updates the entry of every passive connection:
 
-- A change that replaces the whole state, such as a `Value` set or an image
-  set, clears the queue and sets the flag.
+- A set of a small state (`Value`, `Static`, a whole `VecState` or
+  `MapState`) clears the entry and sets the flag.
+- A set of a bulk state (`Image`, `ImageMulti`, `Data`, `DataMulti`) replaces
+  the entry with the set's encoded messages. The passive client then costs no
+  copy of the state and no time under its lock; a newer set replaces a
+  pending one.
 - A partial update is appended to the queue.
-- When the queue then holds more than a fixed number of updates, or its bytes
-  reach the size of the full state, the queue is dropped and the flag is set.
-  Beyond that size a full sync is cheaper than the queue.
+- When the queue then holds more than a fixed number of updates, or their
+  bytes reach the size of the full state, the entry is dropped and the flag
+  is set. Beyond that size a full sync is cheaper than the queue.
 
 Both limits are built in; there is no parameter. States with partial updates
 are `Image` and `ImageMulti` (updates), `Data` and `DataMulti` (add, replace,
-remove), and `VecState` and `MapState` (single-item changes). Takes use the
-same queue without the fallback: on overflow the oldest take is dropped.
+remove), and `VecState` and `MapState` (single-item changes). `DataMulti` and
+`ImageMulti` are tracked per key, so a change of one key resends no other
+key. Takes use the same queue without the fallback: on overflow, by count or
+by bytes, the oldest take is dropped and the newest is always kept.
 
 What follows from this:
 
 - **Joining needs nothing special.** A new passive client starts with every
-  state flagged.
+  state flagged. The flag is also the fallback for a queue that overflowed
+  and for a change whose messages cannot be shared.
 - **Order within a state is exact.** The entry is updated under the state's
   own lock, the lock a full sync is taken under, so an update never lands
   before or twice around its snapshot.
@@ -169,8 +182,10 @@ What follows from this:
   final value.
 - **Bursts merge.** Two changes made back to back can reach a passive client
   as one, also on a fast link.
-- **Memory is bounded.** Per passive connection and state, at most about the
-  size of the state; the take queue has a fixed length.
+- **Memory is bounded.** Per passive connection and state, at most about
+  three times the size of the state: a pending set, the updates after it, and
+  an older set that is still being written. The messages are shared between
+  passive connections. The take queue is bounded by count and by bytes.
 - **The client needs no new message.** A passive client applies the update
   and synchronization messages a client handles today. It sends no
   acknowledgements.
@@ -180,13 +195,13 @@ small states before bulk ones and in turn, so a state that changes constantly
 cannot starve the others, and writes to its own socket. Passive work never
 runs on the server runtime's two workers, which serve the active client.
 
-**Encode once.** A change is encoded into one message that the active
-client's queue and the passive entries share, so a passive client costs no
-second copy and no extra time under the state's lock. This changes the
-message container on the active path from an owned one to a shareable one,
-which the benchmarks must show as neutral for single-client mode. With no
-active client connected the server still encodes updates when passive
-clients are.
+**Encode once.** A bulk set, a partial update or a take is encoded into
+messages that the active client's queue and the passive entries share, so a
+passive client costs no second copy and no extra time under the state's lock.
+The message container on the active path therefore becomes one that can also
+hold shared bytes; single-client mode never creates shared ones, and the
+benchmarks must show it as neutral. With no active client connected the
+server still encodes these changes when passive clients are.
 
 **No rate cap** in the first version. A passive client that keeps up receives
 every change; one that does not skips by itself through the fallback.
@@ -224,21 +239,27 @@ server.on_connect(func: Callable[[ClientInfo], Any])
 server.on_disconnect(func: Callable[[ClientInfo], Any])
 server.on_connect_request(func: Callable[[ConnectRequest], bool])
 # ConnectRequest: address, role (the one asked for), description, is_pending()
+server.on_client_message(func: Callable[[ClientInfo, str], Any])
 ```
 
 `on_connect` and `on_disconnect` run for every client and now take a
 `ClientInfo`, which breaks existing callbacks. A handler that stops work when
-the operator leaves must check `client.role`.
+the operator leaves must check `client.role`. `on_connect` runs for a passive
+client when it is admitted, not when its first synchronization has been sent.
+`on_client_message` also says which client sent the report.
 
 Everything that waits for "the client" means the active client: `wait=True`,
 `is_idle`, a blocking take, `Query.ask`, `Download.send`.
 
 ## Protocol
 
-One protocol for both modes, version 9. The format of the state messages
-does not change.
+One protocol for both modes. The format of the state messages does not
+change. The version stays 8: the latest release has 7, and 8 already stands
+for the incompatible changes made since.
 
-- The client's handshake gains the wanted role and the description.
+- The client sends the wanted role and the description in a new message
+  right after its handshake, in the same frame. The handshake message keeps
+  its layout, so a client of another protocol version is still told so.
 - The server sends a `Role` message on every connection, before the
   synchronization.
 - Close code 4008, "full".
@@ -282,12 +303,7 @@ The last two cases need new benches.
 
 ## Open points
 
-- The count limit of the update queue and the length of the take queue, to be
-  chosen from the benchmarks.
-- Whether the base step tracks keyed states (`DataMulti`, `ImageMulti`,
-  `MapState`) per key or as a whole.
-- How a change marks the passive entries at the lowest cost to the producer,
-  and when it wakes a passive thread.
-- Whether `on_client_message` should say which client sent the report.
-- Whether `on_connect` for a passive client runs when it is admitted or when
-  its first synchronization is sent.
+- The count limit of the update queue and the limits of the take queue are
+  set from the new benches; the plan gives the starting values.
+- The provisional performance limits above are revisited with the first
+  numbers of the new benches.
