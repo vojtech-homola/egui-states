@@ -215,6 +215,7 @@ mod tests {
     use super::*;
     use crate::protocol::data::{DataType, HeaderBytes, HeaderUpdate, TransportType};
     use crate::protocol::image::{ImageMultiHeader, ImageUpdateHeader};
+    use crate::server_core::net::sender::SenderData;
     use crate::server_core::states::data::pack_data_chunked;
     use crate::server_core::states::data_take::pack_data_take_chunked;
     use crate::server_core::states::header::WireHeader;
@@ -223,14 +224,31 @@ mod tests {
 
     type Messages = Vec<(Vec<u8>, bool)>;
 
-    fn contents(message: &FastVec<32>) -> Vec<u8> {
-        match message {
-            FastVec::Heap(data) => data.clone(),
-            FastVec::Stack(data) => data.as_ref().to_vec(),
+    /// A message of the frozen reference or of the live packers.
+    trait Contents {
+        fn contents(&self) -> Vec<u8>;
+    }
+
+    impl Contents for FastVec<32> {
+        fn contents(&self) -> Vec<u8> {
+            match self {
+                FastVec::Heap(data) => data.clone(),
+                FastVec::Stack(data) => data.as_ref().to_vec(),
+            }
         }
     }
 
-    fn plain<'a>(messages: impl IntoIterator<Item = &'a (FastVec<32>, bool)>) -> Messages {
+    impl Contents for SenderData {
+        fn contents(&self) -> Vec<u8> {
+            self.to_vec()
+        }
+    }
+
+    fn contents(message: &impl Contents) -> Vec<u8> {
+        message.contents()
+    }
+
+    fn plain<'a, M: Contents + 'a>(messages: impl IntoIterator<Item = &'a (M, bool)>) -> Messages {
         messages
             .into_iter()
             .map(|(message, send_now)| (contents(message), *send_now))
@@ -315,7 +333,7 @@ mod tests {
     }
 
     /// The image header and payload of a packed image message.
-    fn image_message(message: &FastVec<32>) -> (ImageHeader, Vec<u8>) {
+    fn image_message(message: &SenderData) -> (ImageHeader, Vec<u8>) {
         let bytes = contents(message);
         let (header, payload) = postcard::take_from_bytes::<ServerHeader>(&bytes).unwrap();
         let (header, len) = match header {
@@ -331,8 +349,8 @@ mod tests {
     /// height]`) is the message of a set of the same rows, with an update
     /// header in place of the set header.
     fn assert_update_chunk(
-        update: &(FastVec<32>, bool),
-        set: &(FastVec<32>, bool),
+        update: &(SenderData, bool),
+        set: &(SenderData, bool),
         part: [u32; 4],
         context: &str,
     ) {

@@ -4,14 +4,14 @@ use std::sync::atomic::AtomicBool;
 use parking_lot::RwLock;
 
 use crate::hashing::NoHashMap;
+use crate::protocol::TRANSFER_CHUNK_SIZE;
 use crate::protocol::data::{DataHeader, DataType, MultiDataHeader, TransportType};
-use crate::protocol::{FastVec, TRANSFER_CHUNK_SIZE};
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
 use crate::server_core::states::scheduler::Scheduler;
-use crate::server_core::transfer::{Chunk, chunk_transfer};
+use crate::server_core::transfer::{Chunk, Messages, chunk_transfer};
 
 /// The input of a Data operation, as the front-ends hand it to the cores,
 /// which copy what they keep: native-endian elements and, optionally, a new
@@ -266,7 +266,7 @@ impl Data {
                 .serialize(self.scheduler.id, false)
         })?;
         self.scheduler
-            .send_set(lock, vec![(message, false)], wait, generation);
+            .send_set(lock, vec![(message.into(), false)], wait, generation);
         Ok(())
     }
 
@@ -404,7 +404,7 @@ impl SyncTrait for Data {
                     .serialize(self.scheduler.id, false)
                     .map_err(|_| ())?;
                 self.scheduler
-                    .begin_sync(&lock, vec![(message, false)], &[]);
+                    .begin_sync(&lock, vec![(message.into(), false)], &[]);
             }
             Some(value) => {
                 let count = value.count as u64;
@@ -672,7 +672,7 @@ impl DataMulti {
             MultiDataHeader::serialize_modify(self.scheduler.id, index, header)
         })?;
         self.scheduler
-            .send_set(lock, vec![(message, false)], wait, generation);
+            .send_set(lock, vec![(message.into(), false)], wait, generation);
         Ok(())
     }
 
@@ -816,7 +816,7 @@ impl SyncTrait for DataMulti {
         let message = MultiDataHeader::Reset.serialize(self.scheduler.id)?;
         let keys = w.values.keys().copied().collect::<Vec<_>>();
         self.scheduler
-            .begin_sync(&lock, vec![(message, false)], &keys);
+            .begin_sync(&lock, vec![(message.into(), false)], &keys);
         for (index, value) in w.values.iter() {
             let messages = pack_data(
                 self.scheduler.id,
@@ -887,7 +887,7 @@ pub(crate) fn pack_data(
     data_type: DataType,
     multi_data: Option<u32>,
     header: WireHeader,
-) -> Result<Vec<(FastVec<32>, bool)>, String> {
+) -> Result<Messages, String> {
     pack_data_chunked(
         id,
         data,
@@ -912,7 +912,7 @@ pub(in crate::server_core) fn pack_data_chunked(
     multi_data: Option<u32>,
     header: WireHeader,
     chunk_limit: usize,
-) -> Result<Vec<(FastVec<32>, bool)>, String> {
+) -> Result<Messages, String> {
     chunk_transfer(
         data.len(),
         data_type.item_size(),
@@ -950,16 +950,14 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::server_core::net::sender::SenderData;
 
     fn holder(values: &[u16]) -> DataSlice<'_> {
         u16_slice(values)
     }
 
-    fn contents(message: &FastVec<32>) -> Vec<u8> {
-        match message {
-            FastVec::Heap(data) => data.clone(),
-            FastVec::Stack(data) => data.as_ref().to_vec(),
-        }
+    fn contents(message: &SenderData) -> Vec<u8> {
+        message.to_vec()
     }
 
     /// Every message queued so far, as plain bytes.
@@ -971,7 +969,7 @@ mod tests {
         messages
     }
 
-    fn packed(messages: Vec<(FastVec<32>, bool)>) -> Vec<Vec<u8>> {
+    fn packed(messages: Messages) -> Vec<Vec<u8>> {
         messages
             .iter()
             .map(|(message, _)| contents(message))
@@ -1198,7 +1196,7 @@ mod tests {
         );
         let reset = MultiDataHeader::Reset.serialize(5).unwrap();
         let mut expected = packed(expected.unwrap());
-        expected.insert(0, contents(&reset));
+        expected.insert(0, contents(&reset.into()));
         assert_eq!(queued(&mut receiver), expected);
     }
 
@@ -1360,7 +1358,7 @@ mod tests {
             WireHeader::KEEP,
         );
         let mut expected = packed(key.unwrap());
-        expected.insert(0, contents(&reset));
+        expected.insert(0, contents(&reset.into()));
         assert_eq!(queued(&mut receiver), expected);
     }
 

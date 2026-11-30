@@ -1276,7 +1276,7 @@ impl DataReceiver {
                         self.send_next = Some((next_msg, send_now));
                         break;
                     }
-                    msg.extend_from_data(&next_msg);
+                    msg.extend_from(&next_msg);
                     counter += 1;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -1300,12 +1300,13 @@ mod tests {
 
     use super::{DataReceiver, MERGE_LIMIT};
     use crate::protocol::{FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT};
+    use crate::server_core::net::sender::SenderData;
 
-    fn data(size: usize) -> FastVec<32> {
-        FastVec::Heap((0..size).map(|i| (i % 251) as u8).collect())
+    fn data(size: usize) -> SenderData {
+        SenderData::Owned(FastVec::Heap((0..size).map(|i| (i % 251) as u8).collect()))
     }
 
-    async fn frames(messages: Vec<(FastVec<32>, bool)>) -> Vec<Vec<u8>> {
+    async fn frames(messages: Vec<(SenderData, bool)>) -> Vec<Vec<u8>> {
         let (tx, rx) = unbounded_channel();
         for message in messages {
             tx.send(Some(message)).unwrap();
@@ -1393,12 +1394,85 @@ mod tests {
         assert!(receiver.next().await.is_none());
     }
 
+    fn shared(size: usize) -> SenderData {
+        SenderData::Shared(data(size).into_bytes())
+    }
+
+    /// The same messages, once all owned and once with every other one
+    /// shared, give the same frames: a shared message merges like an owned
+    /// one, before or after it.
+    #[tokio::test]
+    async fn data_receiver_merges_shared_messages_like_owned_ones() {
+        let sizes = [10, 20, 5, 40, MERGE_LIMIT, 7, 3, 11];
+        let owned = sizes.iter().map(|size| (data(*size), false)).collect();
+        let mixed = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| match index % 2 {
+                0 => (shared(*size), false),
+                _ => (data(*size), false),
+            })
+            .collect();
+        let owned = frames(owned).await;
+        assert_eq!(owned, [joined(&sizes)]);
+        assert_eq!(frames(mixed).await, owned);
+    }
+
+    #[tokio::test]
+    async fn data_receiver_merges_an_owned_message_after_a_shared_one() {
+        let frames = frames(vec![(shared(10), false), (data(5), false)]).await;
+        assert_eq!(frames, [joined(&[10, 5])]);
+    }
+
+    #[tokio::test]
+    async fn data_receiver_merges_a_shared_message_after_an_owned_one() {
+        let frames = frames(vec![(data(10), false), (shared(5), false)]).await;
+        assert_eq!(frames, [joined(&[10, 5])]);
+    }
+
+    /// A shared message above the merge limit goes alone and is not copied:
+    /// the frame holds the very bytes the other holders keep.
+    #[tokio::test]
+    async fn data_receiver_sends_a_large_shared_message_alone_without_a_copy() {
+        let large = data(MERGE_LIMIT + 1).into_bytes();
+        let (tx, rx) = unbounded_channel();
+        tx.send(Some((data(5), false))).unwrap();
+        tx.send(Some((SenderData::Shared(large.clone()), false)))
+            .unwrap();
+        tx.send(Some((data(6), false))).unwrap();
+        drop(tx);
+
+        let mut receiver = DataReceiver::new(rx);
+        assert_eq!(receiver.next().await.unwrap().into_bytes(), bytes(5));
+        let frame = receiver.next().await.unwrap().into_bytes();
+        assert_eq!(frame.as_ptr(), large.as_ptr());
+        assert_eq!(frame, large);
+        assert_eq!(receiver.next().await.unwrap().into_bytes(), bytes(6));
+        assert!(receiver.next().await.is_none());
+    }
+
+    /// A shared message that a merge extends is copied, never written to.
+    #[tokio::test]
+    async fn data_receiver_leaves_a_merged_shared_message_untouched() {
+        let first = data(10).into_bytes();
+        let (tx, rx) = unbounded_channel();
+        tx.send(Some((SenderData::Shared(first.clone()), false)))
+            .unwrap();
+        tx.send(Some((data(5), false))).unwrap();
+        drop(tx);
+
+        let mut receiver = DataReceiver::new(rx);
+        let frame = receiver.next().await.unwrap().into_bytes();
+        assert_eq!(frame.as_ref(), joined(&[10, 5]));
+        assert_eq!(first, bytes(10));
+    }
+
     #[tokio::test]
     async fn data_receiver_respects_message_count_limit() {
         let marker = |index: usize| (index % 251) as u8;
         let (tx, rx) = unbounded_channel();
         for index in 0..MAX_MSG_COUNT + 2 {
-            tx.send(Some((FastVec::Heap(vec![marker(index)]), false)))
+            tx.send(Some((FastVec::Heap(vec![marker(index)]).into(), false)))
                 .unwrap();
         }
         drop(tx);
@@ -1763,7 +1837,7 @@ mod run_tests {
     const LARGE: usize = MERGE_LIMIT + 1;
 
     fn message(marker: u8, len: usize) -> SenderData {
-        FastVec::Heap(vec![marker; len])
+        FastVec::Heap(vec![marker; len]).into()
     }
 
     /// Normal messages go first. The low-priority lane then sends while its

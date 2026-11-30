@@ -372,7 +372,7 @@ fn pack_fill_data(
     checked_image_shape([size[0] as usize, size[1] as usize])?;
     let fill = ImageHeader::Fill(size, rgba, wire.update);
     let message = wire.message(|| serialize_image_multi_header(id, index, fill, 0))?;
-    Ok(vec![(message, false)])
+    Ok(vec![(message.into(), false)])
 }
 
 fn pack_set_data(

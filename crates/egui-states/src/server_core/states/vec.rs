@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 
 use crate::protocol::collections::{VecHeader, serialize_replacement};
-use crate::protocol::{ServerHeader, check_value_size, serialize};
-use crate::server_core::net::sender::{MessageSender, SenderData};
+use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
+use crate::server_core::net::sender::MessageSender;
 use crate::server_core::server::SyncTrait;
 
 /// An index into a list. It is resolved against the length of the list under
@@ -84,7 +84,7 @@ impl ValueList {
     }
 
     /// Serializes a whole-list replacement, split into frame-sized messages.
-    fn serialize_all(&self, vec: &[Bytes]) -> Result<Vec<SenderData>, &'static str> {
+    fn serialize_all(&self, vec: &[Bytes]) -> Result<Vec<FastVec<32>>, &'static str> {
         serialize_replacement(
             vec.iter(),
             |item| item.len(),
@@ -95,7 +95,7 @@ impl ValueList {
         )
     }
 
-    fn send_all(&self, messages: Vec<SenderData>) {
+    fn send_all(&self, messages: Vec<FastVec<32>>) {
         for message in messages {
             self.sender.send(message);
         }

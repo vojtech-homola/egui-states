@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 
 use crate::protocol::collections::{MapHeader, serialize_replacement};
-use crate::protocol::{ServerHeader, check_value_size, serialize};
-use crate::server_core::net::sender::{MessageSender, SenderData};
+use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
+use crate::server_core::net::sender::MessageSender;
 use crate::server_core::server::SyncTrait;
 
 pub(crate) struct ValueMap {
@@ -39,7 +39,7 @@ impl ValueMap {
     }
 
     /// Serializes a whole-map replacement, split into frame-sized messages.
-    fn serialize_all(&self, map: &HashMap<Bytes, Bytes>) -> Result<Vec<SenderData>, &'static str> {
+    fn serialize_all(&self, map: &HashMap<Bytes, Bytes>) -> Result<Vec<FastVec<32>>, &'static str> {
         serialize_replacement(
             map.iter(),
             |(key, value)| key.len() + value.len(),
@@ -53,7 +53,7 @@ impl ValueMap {
         )
     }
 
-    fn send_all(&self, messages: Vec<SenderData>) {
+    fn send_all(&self, messages: Vec<FastVec<32>>) {
         for message in messages {
             self.sender.send(message);
         }

@@ -308,7 +308,7 @@ impl SyncTrait for Image {
             let reset = ServerHeader::Image(self.scheduler.id, ImageHeader::Reset, 0);
             let message = crate::protocol::serialize_heap(&reset)?;
             self.scheduler
-                .begin_sync(&lock, vec![(message, false)], &[]);
+                .begin_sync(&lock, vec![(message.into(), false)], &[]);
             return Ok(());
         };
 
@@ -346,7 +346,7 @@ fn pack_fill_data(
     checked_image_shape([size[0] as usize, size[1] as usize])?;
     let header = ServerHeader::Image(id, ImageHeader::Fill(size, rgba, wire.update), 0);
     let message = wire.message(|| crate::protocol::serialize_heap(&header))?;
-    Ok(vec![(message, false)])
+    Ok(vec![(message.into(), false)])
 }
 
 pub(crate) fn pack_set_data(
@@ -418,7 +418,7 @@ mod tests {
     #[cfg(feature = "client")]
     use crate::protocol::data::HeaderUpdate;
     use crate::protocol::image::ImageType;
-    use crate::server_core::net::sender::MessageReceiver;
+    use crate::server_core::net::sender::{MessageReceiver, SenderData};
 
     fn new_image(is_connected: bool) -> (Arc<Image>, Arc<AtomicBool>, MessageReceiver) {
         let connected = Arc::new(AtomicBool::new(is_connected));
@@ -850,11 +850,8 @@ mod tests {
         }
     }
 
-    fn bytes(message: &FastVec<32>) -> Vec<u8> {
-        match message {
-            FastVec::Heap(data) => data.clone(),
-            FastVec::Stack(data) => data.as_ref().to_vec(),
-        }
+    fn bytes(message: &SenderData) -> Vec<u8> {
+        message.to_vec()
     }
 
     fn assert_sent(receiver: &mut MessageReceiver, expected: &Messages) {

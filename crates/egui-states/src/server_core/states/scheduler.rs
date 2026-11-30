@@ -11,8 +11,7 @@ use parking_lot::{Mutex, RawMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::event::Event;
 use crate::hashing::NoHashMap;
-use crate::protocol::FastVec;
-use crate::server_core::net::sender::MessageSender;
+use crate::server_core::net::sender::{MessageSender, SenderData};
 use crate::server_core::transfer::Messages;
 
 /// Connection bookkeeping a state keeps under its storage lock.
@@ -426,7 +425,12 @@ impl Scheduler {
 
     /// Drops the waiting parts of the locked key, then queues `message`,
     /// which the client does not acknowledge, once the key is idle.
-    pub(super) fn send_control(&self, lock: KeyLock<'_>, message: FastVec<32>, generation: u64) {
+    pub(super) fn send_control(
+        &self,
+        lock: KeyLock<'_>,
+        message: impl Into<SenderData>,
+        generation: u64,
+    ) {
         self.state.lock().waiting.remove(&lock.key);
         lock.slot.event.wait();
         let state = self.state.lock();
@@ -438,7 +442,12 @@ impl Scheduler {
 
     /// Queues `message`, which the client does not acknowledge, once the
     /// locked key is idle: after its waiting parts, which it keeps.
-    pub(super) fn send_after(&self, lock: KeyLock<'_>, message: FastVec<32>, generation: u64) {
+    pub(super) fn send_after(
+        &self,
+        lock: KeyLock<'_>,
+        message: impl Into<SenderData>,
+        generation: u64,
+    ) {
         lock.slot.event.wait();
         let state = self.state.lock();
         if state.sync.generation() != generation || !self.is_connected() {
@@ -453,7 +462,7 @@ impl Scheduler {
     pub(super) fn send_control_all(
         &self,
         lock: AllLock<'_>,
-        message: FastVec<32>,
+        message: impl Into<SenderData>,
         generation: u64,
     ) {
         self.state.lock().waiting.clear();
@@ -475,7 +484,12 @@ impl Scheduler {
     /// wire without waiting for their acknowledgement. Only for states that
     /// never leave split parts waiting, which it would overtake; others use
     /// [`send_control`](Self::send_control).
-    pub(super) fn send_unacked(&self, lock: impl Held, message: FastVec<32>, generation: u64) {
+    pub(super) fn send_unacked(
+        &self,
+        lock: impl Held,
+        message: impl Into<SenderData>,
+        generation: u64,
+    ) {
         let state = self.state.lock();
         debug_assert!(
             match lock.key() {
@@ -498,7 +512,7 @@ impl Scheduler {
     /// without any lock: for the controls of take states, which must not wait
     /// for a blocking value the UI has not taken. Take states never leave
     /// split parts waiting.
-    pub(super) fn send_now(&self, message: FastVec<32>, generation: u64) {
+    pub(super) fn send_now(&self, message: impl Into<SenderData>, generation: u64) {
         let state = self.state.lock();
         if state.sync.generation() == generation && self.is_connected() {
             self.sender.send(message);
@@ -610,6 +624,7 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
+    use crate::protocol::FastVec;
     use crate::server_core::net::sender::MessageReceiver;
 
     const RECT: [usize; 4] = [0, 0, 4, 4];
@@ -629,7 +644,7 @@ mod tests {
     }
 
     fn part(value: u8) -> Messages {
-        vec![(marker(value), false)]
+        vec![(marker(value).into(), false)]
     }
 
     fn assert_marker(receiver: &mut MessageReceiver, expected: u8) {

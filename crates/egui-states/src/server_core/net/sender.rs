@@ -2,9 +2,95 @@
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use bytes::Bytes;
+
 use crate::protocol::FastVec;
 
-pub(crate) type SenderData = FastVec<32>;
+/// One queued message.
+///
+/// A message is either built for this queue alone, or frozen into [`Bytes`]
+/// that other holders keep too, so one encoding can be sent to several
+/// connections without a copy.
+pub(crate) enum SenderData {
+    /// A message only this queue holds.
+    Owned(FastVec<32>),
+    /// A message whose bytes are shared with other holders.
+    Shared(Bytes),
+}
+
+impl SenderData {
+    /// The length of the message in bytes.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Owned(data) => data.len(),
+            Self::Shared(data) => data.len(),
+        }
+    }
+
+    /// The message as bytes for the socket, without a copy.
+    #[inline]
+    pub(crate) fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Owned(data) => data.into_bytes(),
+            Self::Shared(data) => data,
+        }
+    }
+
+    /// A copy of the message's bytes.
+    #[cfg(test)]
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        match self {
+            Self::Owned(FastVec::Heap(data)) => data.clone(),
+            Self::Owned(FastVec::Stack(data)) => data.as_ref().to_vec(),
+            Self::Shared(data) => data.to_vec(),
+        }
+    }
+
+    /// Appends `other` to this message, for merging small messages into one
+    /// frame.
+    ///
+    /// A shared message is never written to: it is first copied into a new
+    /// owned buffer that also holds `other`.
+    pub(crate) fn extend_from(&mut self, other: &SenderData) {
+        match self {
+            Self::Owned(data) => match other {
+                Self::Owned(other) => data.extend_from_data(other),
+                Self::Shared(other) => data.extend_from_slice(other),
+            },
+            Self::Shared(shared) => {
+                let mut data = Vec::with_capacity(shared.len() + other.len());
+                data.extend_from_slice(shared);
+                match other {
+                    Self::Owned(other) => {
+                        let mut owned = FastVec::Heap(data);
+                        owned.extend_from_data(other);
+                        *self = Self::Owned(owned);
+                    }
+                    Self::Shared(other) => {
+                        data.extend_from_slice(other);
+                        *self = Self::Owned(FastVec::Heap(data));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl From<FastVec<32>> for SenderData {
+    #[inline]
+    fn from(data: FastVec<32>) -> Self {
+        Self::Owned(data)
+    }
+}
+
+impl From<Bytes> for SenderData {
+    #[inline]
+    fn from(data: Bytes) -> Self {
+        Self::Shared(data)
+    }
+}
+
 /// A queued message and whether it must go in a frame of its own; `None`
 /// closes the connection.
 pub(crate) type QueuedMessage = Option<(SenderData, bool)>;
@@ -66,18 +152,100 @@ impl MessageSender {
         }
     }
 
+    /// Queues `msg`, which may be merged with the messages queued after it.
     #[inline]
-    pub(crate) fn send(&self, msg: SenderData) {
-        let _ = self.internal_sender.send(Some((msg, false)));
+    pub(crate) fn send(&self, msg: impl Into<SenderData>) {
+        let _ = self.internal_sender.send(Some((msg.into(), false)));
     }
 
+    /// Queues `msg`; with `single` it goes out in a frame of its own.
     #[inline]
-    pub(crate) fn send_set(&self, msg: SenderData, single: bool) {
-        let _ = self.internal_sender.send(Some((msg, single)));
+    pub(crate) fn send_set(&self, msg: impl Into<SenderData>, single: bool) {
+        let _ = self.internal_sender.send(Some((msg.into(), single)));
     }
 
     #[inline]
     pub(crate) fn close(&self) {
         let _ = self.internal_sender.send(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use postcard::ser_flavors::Flavor;
+
+    use super::*;
+
+    /// A deterministic xorshift generator, so the model test needs no dependency.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.next(256) as u8).collect()
+        }
+
+        /// A message holding `bytes`: on the stack, on the heap or shared.
+        fn message(&mut self, bytes: &[u8]) -> SenderData {
+            match self.next(3) {
+                0 if bytes.len() <= 32 => {
+                    let mut data = FastVec::new();
+                    data.try_extend(bytes).unwrap();
+                    SenderData::Owned(data)
+                }
+                1 => SenderData::Owned(FastVec::Heap(bytes.to_vec())),
+                _ => SenderData::Shared(Bytes::copy_from_slice(bytes)),
+            }
+        }
+    }
+
+    /// Merging any mix of owned and shared messages must behave like
+    /// `Vec::extend`, and must never change the bytes of a shared message.
+    #[test]
+    fn sender_data_appends_match_a_vec_model_for_owned_and_shared_messages() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..500 {
+            let len = random.next(48);
+            let first = random.bytes(len);
+            let mut data = random.message(&first);
+            let first_shared = match &data {
+                SenderData::Shared(bytes) => Some(bytes.clone()),
+                SenderData::Owned(_) => None,
+            };
+            let mut model = first.clone();
+            let mut others = Vec::new();
+            for _ in 0..6 {
+                let len = random.next(48);
+                let bytes = random.bytes(len);
+                let other = random.message(&bytes);
+                data.extend_from(&other);
+                model.extend(&bytes);
+                assert_eq!(data.to_vec(), model);
+                assert_eq!(data.len(), model.len());
+                others.push((other, bytes));
+            }
+            if let Some(shared) = first_shared {
+                assert_eq!(shared.as_ref(), first.as_slice());
+            }
+            for (other, bytes) in others {
+                assert_eq!(other.to_vec(), bytes);
+            }
+            assert_eq!(data.into_bytes().as_ref(), model.as_slice());
+        }
+    }
+
+    #[test]
+    fn a_shared_message_is_sent_without_a_copy() {
+        let bytes = Bytes::from(vec![1, 2, 3]);
+        let data = SenderData::from(bytes.clone());
+        assert_eq!(data.len(), 3);
+        let sent = data.into_bytes();
+        assert_eq!(sent.as_ptr(), bytes.as_ptr());
     }
 }

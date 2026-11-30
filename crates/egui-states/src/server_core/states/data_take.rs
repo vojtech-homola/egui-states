@@ -12,7 +12,7 @@ use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::data::{DataSlice, check_data_type};
 use crate::server_core::states::header::HeaderType;
 use crate::server_core::states::scheduler::Scheduler;
-use crate::server_core::transfer::{Chunk, chunk_transfer};
+use crate::server_core::transfer::{Chunk, Messages, chunk_transfer};
 
 // DataTake --------------------------------------------------
 /// A cached transfer: its elements, their count and its encoded header.
@@ -293,7 +293,7 @@ impl SyncTrait for DataMultiTake {
         let message = DataMultiTakeHeader::Reset.serialize(self.scheduler.id)?;
         let keys = cache.keys().copied().collect::<Vec<_>>();
         self.scheduler
-            .begin_sync(&lock, vec![(message, false)], &keys);
+            .begin_sync(&lock, vec![(message.into(), false)], &keys);
         for (index, (data, count, header)) in cache.iter() {
             let messages = pack_data_multi_take(
                 self.scheduler.id,
@@ -332,7 +332,7 @@ fn pack_data_take(
     data_type: DataType,
     blocking: bool,
     header: TakeHeader,
-) -> Result<Vec<(FastVec<32>, bool)>, String> {
+) -> Result<Messages, String> {
     pack_data_take_chunked(
         id,
         data,
@@ -354,7 +354,7 @@ fn pack_take(
     header: TakeHeader,
     chunk_limit: usize,
     wrap: impl Fn(DataTakeHeader) -> Result<FastVec<32>, String>,
-) -> Result<Vec<(FastVec<32>, bool)>, String> {
+) -> Result<Messages, String> {
     let (description, header_bytes) = match header {
         Some((description, bytes)) => (Some(description), bytes),
         None => (None, &[][..]),
@@ -395,7 +395,7 @@ pub(in crate::server_core) fn pack_data_take_chunked(
     blocking: bool,
     header: TakeHeader,
     chunk_limit: usize,
-) -> Result<Vec<(FastVec<32>, bool)>, String> {
+) -> Result<Messages, String> {
     pack_take(data, data_count, data_type, header, chunk_limit, |header| {
         header
             .serialize(id, blocking, true)
@@ -412,7 +412,7 @@ fn pack_data_multi_take(
     data_type: DataType,
     blocking: bool,
     header: TakeHeader,
-) -> Result<Vec<(FastVec<32>, bool)>, String> {
+) -> Result<Messages, String> {
     pack_data_multi_take_chunked(
         id,
         index,
@@ -435,7 +435,7 @@ pub(in crate::server_core) fn pack_data_multi_take_chunked(
     blocking: bool,
     header: TakeHeader,
     chunk_limit: usize,
-) -> Result<Vec<(FastVec<32>, bool)>, String> {
+) -> Result<Messages, String> {
     pack_take(data, data_count, data_type, header, chunk_limit, |header| {
         DataMultiTakeHeader::serialize_modify(id, index, header, blocking)
             .map_err(|_| "Failed to serialize DataMultiTake header".to_string())
