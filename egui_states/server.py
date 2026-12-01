@@ -591,6 +591,13 @@ class StateServerBase[T: StatesBase]:
         client's connect callback has returned before its
         :meth:`on_disconnect` callback starts.
 
+        One stream serves every client, so a callback that takes long holds
+        up the connect and disconnect callbacks of all other clients: a slow
+        connect callback of a passive client delays the disconnect callback
+        of the active client, which is where an application stops work when
+        the operator leaves. Keep these callbacks short, and hand long work
+        to another thread.
+
         Args:
             func (Callable[[ClientInfo], Any] | None): Callback receiving the
                 client, or ``None`` to unregister the current callback.
@@ -607,7 +614,10 @@ class StateServerBase[T: StatesBase]:
         """Replace the callback invoked when a client disconnects.
 
         It runs for the active client and for passive ones, after the
-        client's :meth:`on_connect` callback has returned.
+        client's :meth:`on_connect` callback has returned and after every
+        connect and disconnect callback of other clients queued before it,
+        one at a time: a slow callback of any client delays it. Keep these
+        callbacks short, and hand long work to another thread.
 
         Args:
             func (Callable[[ClientInfo], Any] | None): Callback receiving the

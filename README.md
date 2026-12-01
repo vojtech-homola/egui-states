@@ -707,6 +707,14 @@ def disconnected(client: ClientInfo) -> None:
 In Rust the callbacks are `StateServer::on_connect` and `on_disconnect`, taking
 a `Fn(ClientInfo)`, and `disconnect_client` takes an `Option<&ClientInfo>`.
 
+The connect and disconnect callbacks of all clients run one at a time, in the
+order the clients came and went, so a client's `on_disconnect` never runs
+before its `on_connect` has returned. The price is that a slow callback holds
+up every other client's: a viewer's `on_connect` that takes seconds delays the
+active client's `on_disconnect` by as much, which is where an application
+usually stops work when the operator leaves. Keep these callbacks short, and
+hand long work to another thread.
+
 To decide per client, register a connect-request callback. The server then asks
 it for every client that passed the handshake, instead of applying the policy:
 

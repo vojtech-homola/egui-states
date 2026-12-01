@@ -390,6 +390,13 @@ impl StateServer {
     /// client's connect callback has returned before its
     /// [`Self::on_disconnect`] callback starts.
     ///
+    /// One stream serves every client, so a callback that takes long holds
+    /// up the connect and disconnect callbacks of all other clients: a slow
+    /// connect callback of a passive client delays the disconnect callback
+    /// of the active client, which is where an application stops work when
+    /// the operator leaves. Keep these callbacks short, and hand long work to
+    /// another thread.
+    ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
     pub fn on_connect<R: CallbackResult>(
@@ -402,8 +409,11 @@ impl StateServer {
     /// Registers a callback receiving the client that disconnected, active or
     /// passive.
     ///
-    /// It runs after the client's [`Self::on_connect`] callback has returned;
-    /// see there.
+    /// It runs after the client's [`Self::on_connect`] callback has returned,
+    /// and after every connect and disconnect callback of other clients that
+    /// was queued before it, one at a time: a slow callback of any client
+    /// delays it. Keep these callbacks short, and hand long work to another
+    /// thread; see [`Self::on_connect`].
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
