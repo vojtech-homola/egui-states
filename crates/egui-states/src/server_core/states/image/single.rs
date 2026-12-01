@@ -302,21 +302,30 @@ impl SyncTrait for Image {
             return Ok(());
         }
 
-        let Some(stored) = w.as_ref() else {
-            // The client may hold the image of an earlier connection, to
-            // another server process for example; it is told there is none.
+        let messages = self.sync_messages(w.as_ref())?;
+        let keys: &[u32] = match w.as_ref() {
+            Some(_) => &[KEY],
+            None => &[],
+        };
+        self.scheduler.begin_sync(&lock, messages, keys);
+        Ok(())
+    }
+}
+
+impl Image {
+    /// The synchronization of `stored`, the image under the storage lock: its
+    /// set in the stored format, which the client expands to RGBA, or a
+    /// `Reset` when no image is set. The client may hold the image of an
+    /// earlier connection, to another server process for example, so it is
+    /// told when there is none. It touches no connection bookkeeping.
+    fn sync_messages(&self, stored: Option<&StoredImage>) -> Result<Messages, ()> {
+        let Some(stored) = stored else {
             let reset = ServerHeader::Image(self.scheduler.id, ImageHeader::Reset, 0);
             let message = crate::protocol::serialize_heap(&reset)?;
-            self.scheduler
-                .begin_sync(&lock, vec![(message.into(), false)], &[]);
-            return Ok(());
+            return Ok(vec![(message.into(), false)]);
         };
-
-        // Sent in the stored format; the client expands it to RGBA.
         let wire = self.header_type.change(Some(stored.header()));
-        let data = pack_set_data(self.scheduler.id, &stored.image_data(), wire).map_err(|_| ())?;
-        self.scheduler.begin_sync(&lock, data, &[KEY]);
-        Ok(())
+        pack_set_data(self.scheduler.id, &stored.image_data(), wire).map_err(|_| ())
     }
 }
 
@@ -418,7 +427,7 @@ mod tests {
     #[cfg(feature = "client")]
     use crate::protocol::data::HeaderUpdate;
     use crate::protocol::image::ImageType;
-    use crate::server_core::net::sender::{MessageReceiver, SenderData};
+    use crate::server_core::net::sender::{MessageReceiver, SenderData, plain};
 
     fn new_image(is_connected: bool) -> (Arc<Image>, Arc<AtomicBool>, MessageReceiver) {
         let connected = Arc::new(AtomicBool::new(is_connected));
@@ -1115,6 +1124,38 @@ mod tests {
         assert_message(&mut receiver);
         image.acknowledge();
         assert!(image.is_idle());
+    }
+
+    /// Without an image the synchronization is a `Reset`; with one it is the
+    /// stored image's set. `sync` queues exactly the builder's output.
+    #[test]
+    fn an_image_synchronization_queues_the_builder_output() {
+        let (image, connected, mut receiver) = new_image(false);
+        connected.store(true, Ordering::Release);
+        let reset = crate::protocol::serialize_heap(&ServerHeader::Image(1, ImageHeader::Reset, 0))
+            .unwrap();
+        let expected = vec![(SenderData::from(reset).to_vec(), false)];
+        assert_eq!(plain(&image.sync_messages(None).unwrap()), expected);
+        image.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
+
+        let (image, connected, mut receiver) = new_image(false);
+        let pixels = [1, 2, 3, 4, 5, 6];
+        image
+            .set_image(image_data(&pixels, [2, 3], ImageType::Gray), None, false)
+            .unwrap();
+        connected.store(true, Ordering::Release);
+        let expected = pack_set_data(
+            1,
+            &image_data(&pixels, [2, 3], ImageType::Gray),
+            WireHeader::KEEP,
+        )
+        .unwrap();
+        let expected = plain(&expected);
+        let built = image.get_image(|stored| plain(&image.sync_messages(stored).unwrap()));
+        assert_eq!(built, expected);
+        image.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
     }
 }
 

@@ -9,6 +9,7 @@ use crate::protocol::{ServerHeader, check_value_size};
 use crate::server_core::net::sender::MessageSender;
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::signals::SignalsManager;
+use crate::server_core::transfer::Messages;
 
 // Value --------------------------------------------------
 /// What a [`ValueCore`] keeps under its lock.
@@ -136,18 +137,26 @@ impl Acknowledge for ValueCore {
     }
 }
 
+impl ValueCore {
+    /// The synchronization of `value`: the one message that gives a client
+    /// the stored value. It touches no connection bookkeeping.
+    fn sync_messages(&self, value: &Bytes) -> Result<Messages, ()> {
+        let data = ServerHeader::serialize_value(self.id, self.type_id, value).map_err(|_| ())?;
+        Ok(vec![(data.into(), false)])
+    }
+}
+
 impl SyncTrait for ValueCore {
     fn sync(&self) -> Result<(), ()> {
         let mut w = self.value.write();
-        let data =
-            ServerHeader::serialize_value(self.id, self.type_id, &w.value).map_err(|_| ())?;
+        let messages = self.sync_messages(&w.value)?;
         // Set, not added: this is the only message of the connection so far,
         // whatever an earlier connection left behind.
         w.pending = 1;
         w.synced = true;
         // Sent under the lock, as `set` does: a set made meanwhile follows
         // this value on the wire instead of being overtaken by it.
-        self.sender.send(data);
+        self.sender.send_all(messages);
         Ok(())
     }
 }
@@ -272,12 +281,21 @@ impl ValueStaticCore {
     }
 }
 
+impl ValueStaticCore {
+    /// The synchronization of `value`: the one message that gives a client
+    /// the stored value.
+    fn sync_messages(&self, value: &Bytes) -> Result<Messages, ()> {
+        let data = ServerHeader::serialize_static(self.id, self.type_id, value).map_err(|_| ())?;
+        Ok(vec![(data.into(), false)])
+    }
+}
+
 impl SyncTrait for ValueStaticCore {
     fn sync(&self) -> Result<(), ()> {
         let w = self.value.read();
-        let data = ServerHeader::serialize_static(self.id, self.type_id, &w).map_err(|_| ())?;
+        let messages = self.sync_messages(&w)?;
         // Sent under the lock; see `ValueCore::sync`.
-        self.sender.send(data);
+        self.sender.send_all(messages);
         Ok(())
     }
 }
@@ -318,7 +336,7 @@ impl SignalCore {
 mod tests {
     use super::*;
     use crate::protocol::VALUE_MAX_SIZE;
-    use crate::server_core::net::sender::MessageReceiver;
+    use crate::server_core::net::sender::{MessageReceiver, SenderData, plain};
 
     const ID: u64 = 40;
     const TYPE_ID: u32 = 7;
@@ -590,5 +608,38 @@ mod tests {
             next_message(&mut receiver),
             (ServerHeader::Static(42, TYPE_ID, 6), payload) if payload == b"latest"
         ));
+    }
+
+    /// The synchronization of a value is the builder's output, which is the
+    /// value's message as `set` sends it.
+    #[test]
+    fn a_value_synchronization_queues_the_builder_output() {
+        let (value, _, mut receiver) = value(true);
+        let expected = ServerHeader::serialize_value::<32>(ID, TYPE_ID, b"initial").unwrap();
+        let expected = vec![(SenderData::from(expected).to_vec(), false)];
+        assert_eq!(
+            plain(&value.sync_messages(&b("initial")).unwrap()),
+            expected
+        );
+        value.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
+    }
+
+    #[test]
+    fn a_static_synchronization_queues_the_builder_output() {
+        let (sender, mut receiver) = MessageSender::new();
+        let value = ValueStaticCore::new(
+            "root.static".into(),
+            ID,
+            TYPE_ID,
+            b("stored"),
+            sender,
+            Arc::new(AtomicBool::new(true)),
+        );
+        let expected = ServerHeader::serialize_static::<32>(ID, TYPE_ID, b"stored").unwrap();
+        let expected = vec![(SenderData::from(expected).to_vec(), false)];
+        assert_eq!(plain(&value.sync_messages(&b("stored")).unwrap()), expected);
+        value.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
     }
 }

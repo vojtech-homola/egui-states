@@ -395,34 +395,40 @@ impl SyncTrait for Data {
         let lock = self.scheduler.lock_all();
         let w = self.storage.write();
 
-        // The client keeps its data across a disconnect, so a synchronization
-        // always says what the data is: not set, or a set of its elements,
-        // also when there are none, with the stored header.
-        match &w.value {
-            None => {
-                let message = DataHeader::Reset
-                    .serialize(self.scheduler.id, false)
-                    .map_err(|_| ())?;
-                self.scheduler
-                    .begin_sync(&lock, vec![(message.into(), false)], &[]);
-            }
-            Some(value) => {
-                let count = value.count as u64;
-                let messages = pack_data(
-                    self.scheduler.id,
-                    &value.bytes,
-                    TransportType::Set(count),
-                    count,
-                    self.data_type,
-                    None,
-                    self.header_type.change(Some(&value.header)),
-                )
-                .map_err(|_| ())?;
-                self.scheduler.begin_sync(&lock, messages, &[KEY]);
-            }
-        }
-
+        let messages = self.sync_messages(w.value.as_ref())?;
+        let keys: &[u32] = match w.value {
+            Some(_) => &[KEY],
+            None => &[],
+        };
+        self.scheduler.begin_sync(&lock, messages, keys);
         Ok(())
+    }
+}
+
+impl Data {
+    /// The synchronization of `value`, the stored data under the storage
+    /// lock. The client keeps its data across a disconnect, so it always
+    /// says what the data is: a `Reset` when it is not set, otherwise a set
+    /// of its elements, also when there are none, with the stored header.
+    /// It touches no connection bookkeeping.
+    fn sync_messages(&self, value: Option<&Stored>) -> Result<Messages, ()> {
+        let Some(value) = value else {
+            let message = DataHeader::Reset
+                .serialize(self.scheduler.id, false)
+                .map_err(|_| ())?;
+            return Ok(vec![(message.into(), false)]);
+        };
+        let count = value.count as u64;
+        pack_data(
+            self.scheduler.id,
+            &value.bytes,
+            TransportType::Set(count),
+            count,
+            self.data_type,
+            None,
+            self.header_type.change(Some(&value.header)),
+        )
+        .map_err(|_| ())
     }
 }
 
@@ -813,22 +819,12 @@ impl SyncTrait for DataMulti {
         // meanwhile before sending the current keys. Each key is packed and
         // queued on its own, so the whole collection is never copied at once;
         // no acknowledgement can arrive before its key is queued.
-        let message = MultiDataHeader::Reset.serialize(self.scheduler.id)?;
         let keys = w.values.keys().copied().collect::<Vec<_>>();
         self.scheduler
-            .begin_sync(&lock, vec![(message.into(), false)], &keys);
-        for (index, value) in w.values.iter() {
-            let messages = pack_data(
-                self.scheduler.id,
-                &value.bytes,
-                TransportType::Set(value.count as u64),
-                value.count as u64,
-                self.data_type,
-                Some(*index),
-                self.header_type.change(Some(&value.header)),
-            )
-            .map_err(|_| ())?;
-            self.scheduler.send_synced(&lock, messages);
+            .begin_sync(&lock, self.reset_messages()?, &keys);
+        for &index in &keys {
+            self.scheduler
+                .send_synced(&lock, self.key_messages(&w, index)?);
 
             if !self.scheduler.is_connected() {
                 return Ok(());
@@ -836,6 +832,35 @@ impl SyncTrait for DataMulti {
         }
 
         Ok(())
+    }
+}
+
+impl DataMulti {
+    /// The `Reset` that drops every key a client holds.
+    fn reset_messages(&self) -> Result<Messages, ()> {
+        let message = MultiDataHeader::Reset.serialize(self.scheduler.id)?;
+        Ok(vec![(message.into(), false)])
+    }
+
+    /// The synchronization of key `index` in `storage`, the storage under its
+    /// lock: a set of its elements with its header, or a `Remove` when
+    /// `storage` holds no such key. It touches no connection bookkeeping.
+    fn key_messages(&self, storage: &MultiStorage, index: u32) -> Result<Messages, ()> {
+        let Some(value) = storage.values.get(&index) else {
+            let message = MultiDataHeader::Remove(index).serialize(self.scheduler.id)?;
+            return Ok(vec![(message.into(), false)]);
+        };
+        let count = value.count as u64;
+        pack_data(
+            self.scheduler.id,
+            &value.bytes,
+            TransportType::Set(count),
+            count,
+            self.data_type,
+            Some(index),
+            self.header_type.change(Some(&value.header)),
+        )
+        .map_err(|_| ())
     }
 }
 
@@ -950,7 +975,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::server_core::net::sender::SenderData;
+    use crate::server_core::net::sender::{SenderData, plain};
 
     fn holder(values: &[u16]) -> DataSlice<'_> {
         u16_slice(values)
@@ -1408,6 +1433,126 @@ mod tests {
             .unwrap();
         waiter.join().unwrap();
         data.get(1, |v| assert_eq!(v, Some(&[5, 0, 6, 0][..])));
+    }
+
+    /// Without data the synchronization is a `Reset`; with data it is a set
+    /// of the stored elements. `sync` queues exactly the builder's output.
+    #[test]
+    fn a_data_synchronization_queues_the_builder_output() {
+        let new = || {
+            let (sender, receiver) = MessageSender::new();
+            let connected = Arc::new(AtomicBool::new(false));
+            let data = Data::new(
+                "root.data".into(),
+                5,
+                DataType::U16,
+                None,
+                sender,
+                connected.clone(),
+            );
+            (data, connected, receiver)
+        };
+
+        let (data, connected, mut receiver) = new();
+        connected.store(true, Ordering::Release);
+        let reset = DataHeader::Reset.serialize(5, false).unwrap();
+        let expected = vec![(SenderData::from(reset).to_vec(), false)];
+        assert_eq!(plain(&data.sync_messages(None).unwrap()), expected);
+        data.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
+
+        let (data, connected, mut receiver) = new();
+        data.set(holder(&[1, 2, 3]), false).unwrap();
+        connected.store(true, Ordering::Release);
+        let bytes = u16_bytes(&[1, 2, 3]);
+        let expected = pack_data(
+            5,
+            &bytes,
+            TransportType::Set(3),
+            3,
+            DataType::U16,
+            None,
+            WireHeader::KEEP,
+        )
+        .unwrap();
+        let expected = plain(&expected);
+        let built = plain(
+            &data
+                .sync_messages(data.storage.read().value.as_ref())
+                .unwrap(),
+        );
+        assert_eq!(built, expected);
+        data.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
+    }
+
+    /// The synchronization is a `Reset` followed by every key's set; a key
+    /// the storage does not hold is a `Remove`.
+    #[test]
+    fn a_data_multi_synchronization_queues_the_builder_output() {
+        let (sender, mut receiver) = MessageSender::new();
+        let connected = Arc::new(AtomicBool::new(false));
+        let data = DataMulti::new(
+            "root.data".into(),
+            5,
+            DataType::U16,
+            None,
+            sender,
+            connected.clone(),
+        );
+        data.set(4, holder(&[1, 2]), false).unwrap();
+        data.set(2, holder(&[3]), false).unwrap();
+        connected.store(true, Ordering::Release);
+
+        let message = |header: MultiDataHeader| {
+            let message = header.serialize(5).unwrap();
+            (SenderData::from(message).to_vec(), false)
+        };
+        let set = |index, values: &[u16]| {
+            let bytes = u16_bytes(values);
+            let count = values.len() as u64;
+            let messages = pack_data(
+                5,
+                &bytes,
+                TransportType::Set(count),
+                count,
+                DataType::U16,
+                Some(index),
+                WireHeader::KEEP,
+            );
+            plain(&messages.unwrap())
+        };
+
+        let storage = data.storage.read();
+        let keys = storage.values.keys().copied().collect::<Vec<_>>();
+        assert_eq!(
+            plain(&data.reset_messages().unwrap()),
+            [message(MultiDataHeader::Reset)]
+        );
+        assert_eq!(
+            plain(&data.key_messages(&storage, 4).unwrap()),
+            set(4, &[1, 2])
+        );
+        assert_eq!(
+            plain(&data.key_messages(&storage, 2).unwrap()),
+            set(2, &[3])
+        );
+        assert_eq!(
+            plain(&data.key_messages(&storage, 9).unwrap()),
+            [message(MultiDataHeader::Remove(9))]
+        );
+        drop(storage);
+
+        // Keys go in the storage's order, as before the builders existed.
+        let mut expected = vec![message(MultiDataHeader::Reset)];
+        for key in keys {
+            expected.extend(match key {
+                4 => set(4, &[1, 2]),
+                _ => set(2, &[3]),
+            });
+        }
+        data.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
     }
 }
 

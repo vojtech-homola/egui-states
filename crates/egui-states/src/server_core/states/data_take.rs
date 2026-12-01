@@ -117,22 +117,33 @@ impl SyncTrait for DataTake {
         // See `Data::sync` for why every key is locked.
         let lock = self.scheduler.lock_all();
         let cache = self.cache.lock();
-        match &*cache {
-            Some((data, count, header)) => {
-                let messages = pack_data_take(
-                    self.scheduler.id,
-                    data,
-                    *count as u64,
-                    self.data_type,
-                    false,
-                    take_header(&self.header_type, header.as_deref()),
-                )
-                .map_err(|_| ())?;
-                self.scheduler.begin_sync(&lock, messages, &[KEY]);
-            }
-            None => self.scheduler.begin_sync(&lock, Vec::new(), &[]),
-        }
+        let messages = self.sync_messages(cache.as_ref())?;
+        let keys: &[u32] = match &*cache {
+            Some(_) => &[KEY],
+            None => &[],
+        };
+        self.scheduler.begin_sync(&lock, messages, keys);
         Ok(())
+    }
+}
+
+impl DataTake {
+    /// The synchronization of `cached`, the cache under its lock: the cached
+    /// transfer as a non-blocking take, or nothing when none is cached. It
+    /// touches no connection bookkeeping.
+    fn sync_messages(&self, cached: Option<&Cached>) -> Result<Messages, ()> {
+        let Some((data, count, header)) = cached else {
+            return Ok(Vec::new());
+        };
+        pack_data_take(
+            self.scheduler.id,
+            data,
+            *count as u64,
+            self.data_type,
+            false,
+            take_header(&self.header_type, header.as_deref()),
+        )
+        .map_err(|_| ())
     }
 }
 
@@ -290,28 +301,45 @@ impl SyncTrait for DataMultiTake {
         // The client dropped its untaken values when the connection was
         // accepted; the reset says so on the wire as well, as for a
         // DataMulti. Each cached key is packed and queued on its own.
-        let message = DataMultiTakeHeader::Reset.serialize(self.scheduler.id)?;
         let keys = cache.keys().copied().collect::<Vec<_>>();
         self.scheduler
-            .begin_sync(&lock, vec![(message.into(), false)], &keys);
-        for (index, (data, count, header)) in cache.iter() {
-            let messages = pack_data_multi_take(
-                self.scheduler.id,
-                *index,
-                data,
-                *count as u64,
-                self.data_type,
-                false,
-                take_header(&self.header_type, header.as_deref()),
-            )
-            .map_err(|_| ())?;
-            self.scheduler.send_synced(&lock, messages);
+            .begin_sync(&lock, self.reset_messages()?, &keys);
+        for &index in &keys {
+            self.scheduler
+                .send_synced(&lock, self.key_messages(&cache, index)?);
 
             if !self.scheduler.is_connected() {
                 return Ok(());
             }
         }
         Ok(())
+    }
+}
+
+impl DataMultiTake {
+    /// The `Reset` that drops every untaken value a client holds.
+    fn reset_messages(&self) -> Result<Messages, ()> {
+        let message = DataMultiTakeHeader::Reset.serialize(self.scheduler.id)?;
+        Ok(vec![(message.into(), false)])
+    }
+
+    /// The synchronization of key `index` in `cache`, the cache under its
+    /// lock: its cached transfer as a non-blocking take, or nothing when
+    /// `index` has none. It touches no connection bookkeeping.
+    fn key_messages(&self, cache: &NoHashMap<u32, Cached>, index: u32) -> Result<Messages, ()> {
+        let Some((data, count, header)) = cache.get(&index) else {
+            return Ok(Vec::new());
+        };
+        pack_data_multi_take(
+            self.scheduler.id,
+            index,
+            data,
+            *count as u64,
+            self.data_type,
+            false,
+            take_header(&self.header_type, header.as_deref()),
+        )
+        .map_err(|_| ())
     }
 }
 
@@ -448,6 +476,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::server_core::net::sender::{SenderData, plain};
 
     fn holder(data: &[u8]) -> DataSlice<'_> {
         DataSlice {
@@ -780,6 +809,83 @@ mod tests {
         }
         count(&mut receiver);
         assert_eq!(take.scheduler.slot_count(), 0);
+    }
+
+    /// Without a cached take the synchronization is empty; with one it is
+    /// the cached take, not blocking. `sync` queues exactly the builder's
+    /// output.
+    #[test]
+    fn a_take_synchronization_queues_the_builder_output() {
+        let (state, connected, mut receiver) = take(false);
+        connected.store(true, Ordering::Release);
+        assert!(state.sync_messages(None).unwrap().is_empty());
+        state.sync().unwrap();
+        assert!(receiver.drain().is_empty());
+
+        let (state, connected, mut receiver) = take(false);
+        state.set(holder(&[1, 2, 3]), true, true, false).unwrap();
+        connected.store(true, Ordering::Release);
+        let expected = pack_data_take(5, &[1, 2, 3], 3, DataType::U8, false, None).unwrap();
+        let expected = plain(&expected);
+        let built = plain(&state.sync_messages(state.cache.lock().as_ref()).unwrap());
+        assert_eq!(built, expected);
+        state.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
+    }
+
+    /// The synchronization is a `Reset` followed by every cached key; a key
+    /// without a cached take adds nothing.
+    #[test]
+    fn a_multi_take_synchronization_queues_the_builder_output() {
+        let (sender, mut receiver) = MessageSender::new();
+        let connected = Arc::new(AtomicBool::new(false));
+        let state = DataMultiTake::new(
+            "root.takes".into(),
+            5,
+            DataType::U8,
+            None,
+            sender,
+            connected.clone(),
+        );
+        state.set(7, holder(&[1, 2]), false, true, false).unwrap();
+        state.set(3, holder(&[4]), true, true, false).unwrap();
+        state.set(8, holder(&[5]), false, false, false).unwrap();
+        connected.store(true, Ordering::Release);
+
+        let reset = DataMultiTakeHeader::Reset.serialize(5).unwrap();
+        let reset = (SenderData::from(reset).to_vec(), false);
+        let cached = |index, data: &[u8]| {
+            let messages =
+                pack_data_multi_take(5, index, data, data.len() as u64, DataType::U8, false, None);
+            plain(&messages.unwrap())
+        };
+
+        let cache = state.cache.lock();
+        let keys = cache.keys().copied().collect::<Vec<_>>();
+        assert_eq!(
+            plain(&state.reset_messages().unwrap()),
+            std::slice::from_ref(&reset)
+        );
+        assert_eq!(
+            plain(&state.key_messages(&cache, 7).unwrap()),
+            cached(7, &[1, 2])
+        );
+        assert_eq!(
+            plain(&state.key_messages(&cache, 3).unwrap()),
+            cached(3, &[4])
+        );
+        assert!(state.key_messages(&cache, 8).unwrap().is_empty());
+        drop(cache);
+
+        let mut expected = vec![reset];
+        for key in keys {
+            expected.extend(match key {
+                7 => cached(7, &[1, 2]),
+                _ => cached(3, &[4]),
+            });
+        }
+        state.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
     }
 }
 

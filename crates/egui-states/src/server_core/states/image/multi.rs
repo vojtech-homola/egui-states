@@ -340,25 +340,41 @@ impl SyncTrait for ImageMulti {
             return Ok(());
         }
 
-        let reset = ImageMultiHeader::Reset
-            .serialize(self.transfer.id)
-            .map_err(|_| ())?;
-        self.transfer.sender.send(reset);
-
+        // The client keeps its images across a disconnect; the `Reset` drops
+        // them before the current ones are sent, in ascending key order.
+        let mut messages = self.reset_messages()?;
         let mut indices = inner.images.keys().copied().collect::<Vec<_>>();
         indices.sort_unstable();
-        let mut messages = Vec::new();
         for &index in &indices {
-            let image = inner.images.get(&index).ok_or(())?;
-            // Sent in the stored format; the client expands it to RGBA.
-            let wire = self.header_type.change(Some(image.header()));
-            messages.extend(
-                pack_set_data(self.transfer.id, index, &image.image_data(), wire)
-                    .map_err(|_| ())?,
-            );
+            messages.extend(self.key_messages(&inner, index)?);
         }
         self.transfer.begin_sync(&lock, messages, &indices);
         Ok(())
+    }
+}
+
+impl ImageMulti {
+    /// The `Reset` that drops every image a client holds.
+    fn reset_messages(&self) -> Result<Messages, ()> {
+        let reset = ImageMultiHeader::Reset
+            .serialize(self.transfer.id)
+            .map_err(|_| ())?;
+        Ok(vec![(reset.into(), false)])
+    }
+
+    /// The synchronization of the image at `index` in `inner`, the storage
+    /// under its lock: its set in the stored format, which the client
+    /// expands to RGBA, or a `Remove` when `inner` holds no such key. It
+    /// touches no connection bookkeeping.
+    fn key_messages(&self, inner: &ImageMultiInner, index: u32) -> Result<Messages, ()> {
+        let Some(image) = inner.images.get(&index) else {
+            let remove = ImageMultiHeader::Remove(index)
+                .serialize(self.transfer.id)
+                .map_err(|_| ())?;
+            return Ok(vec![(remove.into(), false)]);
+        };
+        let wire = self.header_type.change(Some(image.header()));
+        pack_set_data(self.transfer.id, index, &image.image_data(), wire).map_err(|_| ())
     }
 }
 
@@ -453,7 +469,7 @@ mod tests {
     use crate::protocol::image::ImageType;
     #[cfg(feature = "client")]
     use crate::protocol::image::{ImageHeader, ImageSetHeader, ImageUpdateHeader};
-    use crate::server_core::net::sender::MessageReceiver;
+    use crate::server_core::net::sender::{MessageReceiver, SenderData, plain};
 
     fn new_image_multi(is_connected: bool) -> (Arc<ImageMulti>, Arc<AtomicBool>, MessageReceiver) {
         let connected = Arc::new(AtomicBool::new(is_connected));
@@ -1063,6 +1079,55 @@ mod tests {
         assert_no_message(&mut receiver);
         images.acknowledge_key(1);
         assert!(images.is_idle());
+    }
+
+    /// The synchronization is a `Reset` followed by every image's set in
+    /// ascending key order; a key the storage does not hold is a `Remove`.
+    #[test]
+    fn an_image_multi_synchronization_queues_the_builder_output() {
+        let (images, connected, mut receiver) = new_image_multi(false);
+        let (one, three) = ([1, 2, 3, 4], [9, 8]);
+        images
+            .set_image(3, image_data(&three, [1, 2], ImageType::Gray), None, false)
+            .unwrap();
+        images
+            .set_image(1, image_data(&one, [2, 2], ImageType::Gray), None, false)
+            .unwrap();
+        connected.store(true, Ordering::Release);
+
+        let message = |header: ImageMultiHeader| {
+            let message = header.serialize(1).unwrap();
+            (SenderData::from(message).to_vec(), false)
+        };
+        let set = |index, data: &[u8], size| {
+            let image = image_data(data, size, ImageType::Gray);
+            plain(&pack_set_data(1, index, &image, WireHeader::KEEP).unwrap())
+        };
+        let mut expected = vec![message(ImageMultiHeader::Reset)];
+        expected.extend(set(1, &one, [2, 2]));
+        expected.extend(set(3, &three, [1, 2]));
+
+        let inner = images.inner.read();
+        assert_eq!(
+            plain(&images.reset_messages().unwrap()),
+            [message(ImageMultiHeader::Reset)]
+        );
+        assert_eq!(
+            plain(&images.key_messages(&inner, 1).unwrap()),
+            set(1, &one, [2, 2])
+        );
+        assert_eq!(
+            plain(&images.key_messages(&inner, 3).unwrap()),
+            set(3, &three, [1, 2])
+        );
+        assert_eq!(
+            plain(&images.key_messages(&inner, 5).unwrap()),
+            [message(ImageMultiHeader::Remove(5))]
+        );
+        drop(inner);
+
+        images.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
     }
 }
 

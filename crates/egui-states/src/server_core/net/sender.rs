@@ -5,6 +5,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use bytes::Bytes;
 
 use crate::protocol::FastVec;
+use crate::server_core::transfer::Messages;
 
 /// One queued message.
 ///
@@ -77,6 +78,15 @@ impl SenderData {
     }
 }
 
+/// `messages` as their bytes and whether each goes in a frame of its own.
+#[cfg(test)]
+pub(crate) fn plain(messages: &Messages) -> Vec<(Vec<u8>, bool)> {
+    messages
+        .iter()
+        .map(|(message, single)| (message.to_vec(), *single))
+        .collect()
+}
+
 impl From<FastVec<32>> for SenderData {
     #[inline]
     fn from(data: FastVec<32>) -> Self {
@@ -112,6 +122,17 @@ impl MessageReceiver {
     #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Result<QueuedMessage, TryRecvError> {
         self.normal.try_recv()
+    }
+
+    /// Takes every message the normal lane holds, as its bytes and whether
+    /// it goes in a frame of its own.
+    #[cfg(test)]
+    pub(crate) fn drain(&mut self) -> Vec<(Vec<u8>, bool)> {
+        let mut messages = Vec::new();
+        while let Ok(Some((message, single))) = self.normal.try_recv() {
+            messages.push((message.to_vec(), single));
+        }
+        messages
     }
 
     /// Drops every message both lanes hold.
@@ -162,6 +183,13 @@ impl MessageSender {
     #[inline]
     pub(crate) fn send_set(&self, msg: impl Into<SenderData>, single: bool) {
         let _ = self.internal_sender.send(Some((msg.into(), single)));
+    }
+
+    /// Queues `messages` in their order, each with its own framing flag.
+    pub(crate) fn send_all(&self, messages: Messages) {
+        for (message, single) in messages {
+            self.send_set(message, single);
+        }
     }
 
     #[inline]
