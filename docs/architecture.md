@@ -616,7 +616,15 @@ of a keyed state, or one take with the removals before it, with
 low-priority states taking a turn when they have waited too long), and a
 pending repaint. While data waits, a ping waits for one frame after the
 previous ping, so a viewer whose link lets through little still gets its
-states. The frames follow the rules of the active
+states. After a turn that had work the thread does not wait for a wake-up:
+it waits 2 ms (`LINGER`), raced against the stop request and the ping as
+every other wait of the loop, and then looks at its dirty bits. Producers
+that mark it meanwhile find no waiter and pay for no wake-up, and the
+changes of those 2 ms go out in one turn; only a turn without work sends
+the thread back to waiting for the wake-up, so the first change after a
+quiet time goes out at once. A viewer thus gets a state at most about 500
+times a second and up to about 2 ms later; takes are queued, so none is
+lost. The frames follow the rules of the active
 connection's writer. A stop between two frames sends the close frame and
 drops the connection if the frame has not gone out within a second; a stop
 while a frame is being written drops the connection at once, without a close

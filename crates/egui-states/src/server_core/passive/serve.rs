@@ -34,6 +34,22 @@ use crate::server_core::signals::SignalsManager;
 /// send its close frame before the socket is dropped.
 pub(crate) const PASSIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long the thread of a passive connection that just had work waits
+/// before it looks for more, instead of waiting for a wake-up.
+///
+/// During a burst a viewer that keeps up drains its entries between two
+/// changes, so without it every change would find the thread waiting and
+/// pay for waking it, and the thread would build and write a frame per
+/// change. Lingering, the thread is not waiting for the wake-up, so the
+/// producers' marks cost no wake, and the changes of the last two
+/// milliseconds go out in one turn. A thread whose last turn had no work
+/// waits for the wake-up, so the first change after a quiet time goes out
+/// at once.
+///
+/// Two milliseconds, the timer's resolution being one: with one, the
+/// active client's bursts with three viewers kept up only in some runs.
+const LINGER: Duration = Duration::from_millis(2);
+
 /// Faults a test injects into a passive thread.
 #[cfg(test)]
 #[derive(Default)]
@@ -235,6 +251,9 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
     // next ping, so a viewer that reads slowly still gets its states.
     let mut pinged = false;
     let mut turns = Turns::default();
+    // The last turn had work: look again after `LINGER` before waiting for
+    // a wake-up.
+    let mut linger = false;
     let mut pings = heartbeat::pings(heartbeat);
     activity.touch();
 
@@ -243,7 +262,8 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
         // The stop request and a due ping go first, before every frame; a
         // ping waits for one frame after the previous ping when there is
         // work, and the heartbeat watches every send meanwhile. The wake-up
-        // only ends a wait for work.
+        // only ends a wait for work; after a turn with work the thread
+        // lingers instead (`LINGER`), raced against the same stop and ping.
         tokio::select! {
             biased;
             () = conn.stop.wait_async() => break Ending::Between,
@@ -272,7 +292,11 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
                 }
             }
             () = std::future::ready(()), if work => {}
-            () = conn.woken() => continue,
+            () = tokio::time::sleep(LINGER), if linger => {
+                linger = false;
+                continue;
+            }
+            () = conn.woken(), if !linger => continue,
         }
 
         if pending.is_empty() {
@@ -285,6 +309,7 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
                     #[cfg(any(test, feature = "bench"))]
                     hub.stats
                         .in_flight(frames.iter().map(Bytes::len).sum::<usize>());
+                    linger = !frames.is_empty();
                     pending = frames;
                 }
                 Err(()) => {

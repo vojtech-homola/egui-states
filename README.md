@@ -664,8 +664,11 @@ ui.add_enabled_ui(client.role() == Role::Active, |ui| {
 ```
 
 A viewer receives every state the active client receives: values, statics,
-collections, data, images and takes. On a link that keeps up it sees every
-change, as the active client does; the server encodes each change once and
+collections, data, images and takes. On a link that keeps up it follows the
+active client up to about 2 ms behind: it gets every change made more than
+2 ms after the previous one, and of a faster burst the newest content every
+2 ms, always ending on the final one; every take arrives. The server
+encodes each change once and
 shares the bytes between the active client and the viewers (a single-item
 change of a collection is copied once for the viewers). When the server
 changes a state faster than a viewer reads, the viewer skips to the newest

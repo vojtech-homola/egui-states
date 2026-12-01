@@ -212,6 +212,14 @@ What follows from this:
 small states before bulk ones and in turn, so a state that changes constantly
 cannot starve the others, and writes to its own socket. Passive work never
 runs on the server runtime's two workers, which serve the active client.
+After a turn that had work the thread does not wait for a wake-up but looks
+again 2 ms later; only after a turn without work does it wait to be woken.
+During a burst the producers then pay no wake-up per change, and the
+changes of those 2 ms go out in one turn. A viewer therefore gets a state at
+most about 500 times a second, up to about 2 ms later than without the
+pause; in a faster burst it sees fewer intermediate values and still ends on
+the final one. Takes are queued, not merged, so none is lost this way. The
+first change after a quiet time goes out at once.
 
 **Encode once.** A bulk set, a partial update or a take is encoded into
 messages that the active client's queue and the passive
@@ -226,8 +234,9 @@ client's writer a copy when it merges small messages into a frame, so the
 active client keeps its own message and the passive clients get one copy of
 it, made only when one of them queues it.
 
-**No rate cap** in the first version. A passive client that keeps up receives
-every change; one that does not skips by itself through the fallback.
+**No rate cap** in the first version beyond the 2 ms pause above. A passive
+client that keeps up receives every change that is more than 2 ms apart; one
+that does not skips by itself through the fallback.
 
 ## Server API
 
