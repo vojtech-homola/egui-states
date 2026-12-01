@@ -301,7 +301,7 @@ impl PassiveSync for ValueList {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
             entry,
-            || self.list.read(),
+            |wait| self.list.try_read_for(wait),
             |r| {
                 let messages = self.serialize_all(r).map_err(|_| ())?;
                 Ok(messages.into_iter().map(|m| (m.into(), false)).collect())

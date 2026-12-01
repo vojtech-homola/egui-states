@@ -171,7 +171,7 @@ impl PassiveSync for DataTake {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_takes(
             entry,
-            || self.cache.lock(),
+            |wait| self.cache.try_lock_for(wait),
             |cache| Ok((self.sync_messages(cache.as_ref())?, Vec::new())),
             |_, _| Ok(Vec::new()),
             false,
@@ -424,7 +424,7 @@ impl PassiveSync for DataMultiTake {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_takes(
             entry,
-            || self.cache.lock(),
+            |wait| self.cache.try_lock_for(wait),
             |cache| Ok((self.reset_messages()?, cache.keys().copied().collect())),
             |cache, index| self.key_messages(cache, index),
             false,

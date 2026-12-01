@@ -338,7 +338,10 @@ impl Turns {
     /// one bulk state, and a pending repaint.
     fn build(&mut self, conn: &PassiveConn, hub: &Hub) -> Result<VecDeque<Bytes>, ()> {
         let states = hub.states();
-        let mut turn = Turn::default();
+        let mut turn = Turn {
+            stop: Some(conn.stop.clone()),
+            ..Turn::default()
+        };
         for (index, state) in states.iter().enumerate() {
             if state.class == Class::Small {
                 take(conn, states, index, &mut turn)?;

@@ -354,7 +354,7 @@ impl PassiveSync for Image {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
             entry,
-            || self.image.read(),
+            |wait| self.image.try_read_for(wait),
             |w| self.sync_messages(w.as_ref()),
             out,
         )

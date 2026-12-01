@@ -208,7 +208,7 @@ impl PassiveSync for ValueMap {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
             entry,
-            || self.map.read(),
+            |wait| self.map.try_read_for(wait),
             |r| {
                 let messages = self.serialize_all(r).map_err(|_| ())?;
                 Ok(messages.into_iter().map(|m| (m.into(), false)).collect())

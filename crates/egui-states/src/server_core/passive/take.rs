@@ -8,12 +8,24 @@
 //! flag cleared, and the entry released again before the snapshot is built
 //! under the storage lock. The entry mutex, which every producer of every
 //! state touches, is never held during a copy.
+//!
+//! The wait for a storage lock gives up once the connection is stopped, and
+//! the unit stays owed. A reader of the storage, such as a read callback,
+//! may hold it while a producer waits behind it, and this thread behind the
+//! producer; if that reader stops the server, the stop joins this thread.
+
+use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::event::Event;
 use crate::server_core::passive::entry::{Entry, Whole};
 use crate::server_core::passive::{EntryCell, Update, assert_no_entry_lock};
 use crate::server_core::transfer::Messages;
+
+/// How long a passive thread waits for a storage lock before it checks
+/// whether its connection was stopped.
+const LOCK_STEP: Duration = Duration::from_millis(10);
 
 /// The messages of one turn of a passive connection.
 #[derive(Default)]
@@ -22,6 +34,9 @@ pub(crate) struct Turn {
     pub(crate) messages: Vec<(Bytes, bool)>,
     /// The units built from a state's storage.
     pub(crate) snapshots: usize,
+    /// The stop request of the connection; a wait for a storage lock gives
+    /// up once it is set. Without it the wait does not end.
+    pub(crate) stop: Option<Event>,
 }
 
 impl Turn {
@@ -39,14 +54,28 @@ impl Turn {
     pub(crate) fn update(&mut self, update: &Update) {
         self.messages.extend(update.iter().cloned());
     }
+
+    /// Locks a state's storage with `lock`, which tries for at most the
+    /// time it is given; `None` once the connection is stopped.
+    fn storage<G>(&self, mut lock: impl FnMut(Duration) -> Option<G>) -> Option<G> {
+        loop {
+            if let Some(guard) = lock(LOCK_STEP) {
+                return Some(guard);
+            }
+            if self.stop.as_ref().is_some_and(Event::is_set) {
+                return None;
+            }
+        }
+    }
 }
 
 /// [`PassiveSync::take`](super::PassiveSync::take) of a state sent as a
 /// whole: its base and queue, or when it is flagged the snapshot `build`
-/// makes of the storage `lock` locks.
+/// makes of the storage `lock` locks. Returns that the entry is still owed
+/// when the connection was stopped while it waited for the storage.
 pub(crate) fn take_whole<G>(
     entry: &EntryCell,
-    lock: impl FnOnce() -> G,
+    lock: impl FnMut(Duration) -> Option<G>,
     build: impl FnOnce(&G) -> Result<Messages, ()>,
     out: &mut Turn,
 ) -> Result<bool, ()> {
@@ -63,7 +92,9 @@ pub(crate) fn take_whole<G>(
         }
     }
     assert_no_entry_lock();
-    let storage = lock();
+    let Some(storage) = out.storage(lock) else {
+        return Ok(true);
+    };
     {
         let mut guard = entry.lock();
         let Entry::Whole(whole) = &mut *guard else {
@@ -90,7 +121,7 @@ pub(crate) fn take_whole<G>(
 /// flagged the messages `key` builds, its content or its removal.
 pub(crate) fn take_keyed<G>(
     entry: &EntryCell,
-    lock: impl FnOnce() -> G,
+    lock: impl FnMut(Duration) -> Option<G>,
     keys: impl FnOnce(&G) -> Vec<u32>,
     reset: impl FnOnce() -> Result<Messages, ()>,
     key: impl FnOnce(&G, u32) -> Result<Messages, ()>,
@@ -117,7 +148,9 @@ pub(crate) fn take_keyed<G>(
         }
     }
     assert_no_entry_lock();
-    let storage = lock();
+    let Some(storage) = out.storage(lock) else {
+        return Ok(true);
+    };
     let mut guard = entry.lock();
     let Entry::Keyed(keyed) = &mut *guard else {
         return Err(());
@@ -156,7 +189,7 @@ pub(crate) fn take_keyed<G>(
 /// cached.
 pub(crate) fn take_takes<S>(
     entry: &EntryCell,
-    lock: impl FnOnce() -> S,
+    lock: impl FnMut(Duration) -> Option<S>,
     round: impl FnOnce(&S) -> Result<(Messages, Vec<u32>), ()>,
     key: impl FnOnce(&S, u32) -> Result<Messages, ()>,
     all: bool,
@@ -176,7 +209,9 @@ pub(crate) fn take_takes<S>(
         }
     }
     assert_no_entry_lock();
-    let cache = lock();
+    let Some(cache) = out.storage(lock) else {
+        return Ok(true);
+    };
     let mut guard = entry.lock();
     let Entry::Takes(takes) = &mut *guard else {
         return Err(());

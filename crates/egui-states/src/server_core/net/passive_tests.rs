@@ -443,6 +443,63 @@ fn a_departed_passive_client_frees_its_entries_at_once() {
     });
 }
 
+/// A stop returns while a passive thread waits for a storage lock that a
+/// reader holds, with a producer queued for it in between: a read callback
+/// that stops the server would otherwise wait for itself.
+#[test]
+fn stop_returns_while_a_passive_thread_waits_for_a_storage_lock() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    block_on(async {
+        let data = Arc::new(parking_lot::Mutex::new(None));
+        let kept = data.clone();
+        let (server, connector) = PassiveServer::start(1, None, move |hub, sender, c| {
+            let data = data_state(hub, sender, c, 16);
+            *kept.lock() = Some(data.clone());
+            vec![(
+                data as Arc<dyn crate::server_core::passive::PassiveSync>,
+                Class::Bulk,
+            )]
+        });
+        let data = data.lock().clone().unwrap();
+        // The read callback, then a set queued behind it, then a viewer
+        // whose first snapshot queues behind the set.
+        let (reading, done) = (Event::new(), Event::new());
+        let reader = {
+            let (data, reading, done) = (data.clone(), reading.clone(), done.clone());
+            std::thread::spawn(move || {
+                let _storage = data.storage.read();
+                reading.set();
+                done.wait();
+            })
+        };
+        reading.wait_async().await;
+        let producer = {
+            let data = data.clone();
+            std::thread::spawn(move || {
+                let bytes = [5u8; 16];
+                let slice = DataSlice {
+                    bytes: &bytes,
+                    data_type: DataType::U8,
+                    header: None,
+                };
+                data.set(slice, false).unwrap();
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _client = connect_passive(&connector);
+        assert!(until(DEADLINE, || server.hub.count() == 1).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let took = server.stop().await;
+        assert!(took < Duration::from_secs(3), "the stop took {took:?}");
+        done.set();
+        reader.join().unwrap();
+        producer.join().unwrap();
+    });
+}
+
 /// A passive client gets its role first, then the snapshot of every state.
 #[test]
 fn a_passive_client_gets_its_role_and_the_states() {

@@ -417,7 +417,7 @@ impl PassiveSync for ImageMulti {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_keyed(
             entry,
-            || self.inner.read(),
+            |wait| self.inner.try_read_for(wait),
             |inner| {
                 let mut keys = inner.images.keys().copied().collect::<Vec<_>>();
                 keys.sort_unstable();

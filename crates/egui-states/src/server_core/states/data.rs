@@ -68,7 +68,7 @@ impl Stored {
 }
 
 // Data --------------------------------------------------
-struct DataStorage {
+pub(crate) struct DataStorage {
     /// `None` while the data is not set.
     value: Option<Stored>,
 }
@@ -92,7 +92,7 @@ pub(crate) struct Data {
     pub(crate) data_type: DataType,
     item_size: usize,
     header_type: HeaderType,
-    storage: RwLock<DataStorage>,
+    pub(crate) storage: RwLock<DataStorage>,
     scheduler: Scheduler,
     mirror: Mirror,
     /// Pauses `set` in its encoding gap.
@@ -500,7 +500,7 @@ impl PassiveSync for Data {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
             entry,
-            || self.storage.read(),
+            |wait| self.storage.try_read_for(wait),
             |w| self.sync_messages(w.value.as_ref()),
             out,
         )
@@ -1069,7 +1069,7 @@ impl PassiveSync for DataMulti {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_keyed(
             entry,
-            || self.storage.read(),
+            |wait| self.storage.try_read_for(wait),
             |w| w.values.keys().copied().collect(),
             || self.reset_messages(),
             |w, index| self.key_messages(w, index),

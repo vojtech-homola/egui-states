@@ -188,7 +188,7 @@ impl PassiveSync for ValueCore {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
             entry,
-            || self.value.read(),
+            |wait| self.value.try_read_for(wait),
             |w| self.sync_messages(&w.value),
             out,
         )
@@ -318,7 +318,7 @@ impl PassiveSync for ValueTakeCore {
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_takes(
             entry,
-            || (),
+            |_| Some(()),
             |_| Ok((Vec::new(), Vec::new())),
             |_, _| Ok(Vec::new()),
             true,
@@ -435,7 +435,12 @@ impl PassiveSync for ValueStaticCore {
     }
 
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
-        take_whole(entry, || self.value.read(), |w| self.sync_messages(w), out)
+        take_whole(
+            entry,
+            |wait| self.value.try_read_for(wait),
+            |w| self.sync_messages(w),
+            out,
+        )
     }
 }
 
