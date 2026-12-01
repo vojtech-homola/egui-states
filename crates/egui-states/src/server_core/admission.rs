@@ -7,6 +7,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
+use crate::protocol::Role;
+
 /// How long a connect-request callback may take by default.
 pub(crate) const DEFAULT_CONNECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -63,17 +65,26 @@ impl Default for AdmissionSettings {
 /// server as its `ConnectRequest` class.
 pub(crate) struct Request {
     address: String,
+    role: Role,
+    description: String,
     pending: AtomicBool,
     reply: Mutex<Option<oneshot::Sender<bool>>>,
 }
 
 impl Request {
-    /// A pending request for the client at `address`, and the receiver of
-    /// its answer.
-    pub(crate) fn new(address: String) -> (Arc<Self>, oneshot::Receiver<bool>) {
+    /// A pending request for the client at `address`, which asks for `role`
+    /// and describes itself with `description`, and the receiver of its
+    /// answer.
+    pub(crate) fn new(
+        address: String,
+        role: Role,
+        description: String,
+    ) -> (Arc<Self>, oneshot::Receiver<bool>) {
         let (reply, answer) = oneshot::channel();
         let request = Self {
             address,
+            role,
+            description,
             pending: AtomicBool::new(true),
             reply: Mutex::new(Some(reply)),
         };
@@ -83,6 +94,18 @@ impl Request {
     /// The client's address.
     pub(crate) fn address(&self) -> &str {
         &self.address
+    }
+
+    /// The role the client asks for.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn role(&self) -> Role {
+        self.role
+    }
+
+    /// The client's description of itself; empty when it gave none.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn description(&self) -> &str {
+        &self.description
     }
 
     /// Whether the server still waits for the answer.
@@ -113,7 +136,7 @@ mod request_tests {
 
     #[test]
     fn only_the_first_answer_to_a_pending_request_counts() {
-        let (request, mut answer) = Request::new("peer".to_string());
+        let (request, mut answer) = Request::new("peer".to_string(), Role::Active, String::new());
         assert!(request.is_pending());
         assert_eq!(request.address(), "peer");
         request.answer(false);
@@ -121,7 +144,7 @@ mod request_tests {
         assert!(!request.is_pending());
         assert_eq!(answer.try_recv(), Ok(false));
 
-        let (request, mut answer) = Request::new("peer".to_string());
+        let (request, mut answer) = Request::new("peer".to_string(), Role::Active, String::new());
         request.end();
         request.answer(true);
         assert!(!request.is_pending());

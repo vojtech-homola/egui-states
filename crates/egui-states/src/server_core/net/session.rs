@@ -21,7 +21,9 @@ use crate::event::Event;
 use crate::file_transfer::engine::Engine;
 use crate::protocol::close::{self, Close};
 use crate::protocol::request::RequestFailure;
-use crate::protocol::{FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT, ServerHeader, serialize};
+use crate::protocol::{
+    FRAME_FLUSH_SIZE, FastVec, MAX_DESCRIPTION, MAX_MSG_COUNT, Role, ServerHeader, serialize,
+};
 use crate::server_core::admission::{ClientPolicy, Request};
 use crate::server_core::http::origin::OriginPolicy;
 use crate::server_core::http::web::{WebSite, WebSlot};
@@ -67,6 +69,10 @@ struct ClientReady<L: Listener> {
     socket_tx: L::Sink,
     socket_reader: SocketReader<L::Source>,
     peer_addr: String,
+    /// The role the client asked for.
+    role: Role,
+    /// The client's description of itself; empty when it gave none.
+    description: String,
     /// Whether the connect-request callback accepted it, which overrides the
     /// client policy.
     approved: bool,
@@ -228,9 +234,22 @@ pub(crate) async fn run<L: Listener>(
             socket_tx,
             socket_reader,
             peer_addr,
+            role,
             approved,
             _turn,
+            ..
         } = client;
+
+        // No passive client is admitted: the limit of passive clients holds
+        // even for a client the connect-request callback approved.
+        if role == Role::Passive {
+            let reason = "the server admits no passive clients";
+            signals.warning(format_args!(
+                "refused a passive client: {reason} ({peer_addr})"
+            ));
+            close_unread(&mut pending, socket_tx, Close::new(close::FULL, reason));
+            continue;
+        }
 
         // The authoritative check: no other connection can be published
         // between it and the takeover below.
@@ -277,14 +296,17 @@ pub(crate) async fn run<L: Listener>(
             }
         }));
 
-        // The client takes the transfer limits from the first message, before
-        // any transfer frame; nothing else is queued while disconnected.
+        // The granted role is the first message, before the synchronization;
+        // nothing else is queued while disconnected. The client takes the
+        // transfer limits from the next one, before any transfer frame.
+        let granted = serialize(&ServerHeader::Role(Role::Active));
+        let mut announced = granted.map(|data| sender.send(data)).is_ok();
         let limits = transfers.limits();
         let limits = ServerHeader::TransferLimits(
             u32::try_from(limits.window).unwrap_or(u32::MAX),
             limits.chunk as u32,
         );
-        let mut announced = serialize(&limits).map(|data| sender.send(data)).is_ok();
+        announced &= serialize(&limits).map(|data| sender.send(data)).is_ok();
         // The client watches the connection as long as the server does.
         if let Some(heartbeat) = heartbeat {
             let timeout = ServerHeader::Heartbeat(heartbeat.timeout_millis());
@@ -293,7 +315,7 @@ pub(crate) async fn run<L: Listener>(
 
         connected.store(true, Ordering::Release);
         let failure = if !announced {
-            Some("failed to serialize the transfer limits or the heartbeat")
+            Some("failed to serialize the role, the transfer limits or the heartbeat")
         } else if values.sync.iter().any(|v| v.sync().is_err()) {
             Some("failed to sync value after handshake")
         } else {
@@ -521,7 +543,11 @@ async fn decide<L: Listener>(
         }
     }
 
-    let (request, answer) = Request::new(client.peer_addr.clone());
+    let (request, answer) = Request::new(
+        client.peer_addr.clone(),
+        client.role,
+        client.description.clone(),
+    );
     let _end = EndRequest(request.clone());
     let decision = timeout_at(deadline, async {
         // A client that leaves while it waits for its turn is never raised.
@@ -604,10 +630,33 @@ async fn handshake_client<L: Listener>(
                 socket_tx.close(Some(refusal.close)).await;
                 return None;
             }
+            // The role and the description come in the handshake's frame; a
+            // client that sends them later is not waited for.
+            let (role, description) = match socket_reader.next_in_frame() {
+                Some(Ok(ClientMessage::Join(role, description))) => (role, description),
+                Some(Err(error)) => {
+                    signals.warning(error);
+                    return None;
+                }
+                Some(Ok(_)) | None => {
+                    signals.warning("expected the client's role in its handshake frame");
+                    return None;
+                }
+            };
+            let description = match check_description(&description) {
+                Ok(description) => description,
+                Err(refusal) => {
+                    signals.warning(&refusal.log);
+                    socket_tx.close(Some(refusal.close)).await;
+                    return None;
+                }
+            };
             Some(ClientReady {
                 socket_tx,
                 socket_reader,
                 peer_addr,
+                role,
+                description,
                 approved: false,
                 _turn: None,
             })
@@ -616,6 +665,28 @@ async fn handshake_client<L: Listener>(
             signals.warning("expected handshake message from client");
             None
         }
+    }
+}
+
+/// Checks a client's description: UTF-8, of at most [`MAX_DESCRIPTION`]
+/// bytes. A client of this library checks it before it connects; this
+/// refuses one that does not.
+fn check_description(description: &[u8]) -> Result<String, Refusal> {
+    if description.len() > MAX_DESCRIPTION {
+        let told = format!("the client description is longer than {MAX_DESCRIPTION} bytes");
+        let log = format!(
+            "refused a client whose description is {} bytes",
+            description.len()
+        );
+        return Err(Refusal::new(close::REFUSED, &told, log));
+    }
+    match std::str::from_utf8(description) {
+        Ok(description) => Ok(description.to_string()),
+        Err(_) => Err(Refusal::new(
+            close::REFUSED,
+            "the client description is not UTF-8",
+            "refused a client whose description is not UTF-8",
+        )),
     }
 }
 
@@ -793,6 +864,9 @@ async fn reader<S: FrameSource>(
             }
             Ok(ClientMessage::Handshake(_, _, _)) => {
                 signals.error("unexpected handshake message after connection established");
+            }
+            Ok(ClientMessage::Join(..)) => {
+                signals.error("unexpected role message after connection established");
             }
             // The engine never waits here: sinks that block have a worker.
             Ok(ClientMessage::Transfer(endpoint, frame, payload)) => {
@@ -1505,6 +1579,7 @@ mod run_tests {
     use crate::file_transfer::shared::TransferShared;
     use crate::file_transfer::source::Source;
     use crate::file_transfer::{TransferError, TransferProfile};
+    use crate::protocol::Role as ClientRole;
     use crate::protocol::file_transfer::{FileEntry, OfferBody};
     use crate::protocol::{ClientHeader, FastVec};
     use crate::server_core::net::transport::Incoming;
@@ -1535,7 +1610,12 @@ mod run_tests {
     }
 
     fn handshake() -> Vec<u8> {
-        postcard::to_stdvec(&ClientHeader::Handshake(PROTOCOL_VERSION, None, None)).unwrap()
+        handshake_as(ClientRole::Active, "")
+    }
+
+    /// A handshake frame that asks for `role` with `description`.
+    fn handshake_as(role: ClientRole, description: &str) -> Vec<u8> {
+        crate::protocol::handshake_frame(PROTOCOL_VERSION, None, None, role, description)
     }
 
     /// Opens an in-memory connection and sends the protocol handshake.
@@ -2387,14 +2467,15 @@ mod run_tests {
                     headers.push(header);
                 }
             }
+            assert!(matches!(headers[0], ServerHeader::Role(ClientRole::Active)));
             assert!(matches!(
-                headers[0],
+                headers[1],
                 ServerHeader::TransferLimits(window, chunk)
                     if u64::from(window) == limits.window && chunk as usize == limits.chunk
             ));
-            assert!(matches!(headers[1], ServerHeader::Update(_)));
+            assert!(matches!(headers[2], ServerHeader::Update(_)));
             assert!(matches!(
-                headers[2],
+                headers[3],
                 ServerHeader::Transfer(ENDPOINT, TransferFrame::Offer { .. }, _)
             ));
             server.stop().await;
@@ -2555,8 +2636,9 @@ mod run_tests {
             let headers: Vec<_> = received.iter().flat_map(|(_, headers)| headers).collect();
             assert!(
                 matches!(
-                    headers[..2],
+                    headers[..3],
                     [
+                        ServerHeader::Role(ClientRole::Active),
                         ServerHeader::TransferLimits(..),
                         ServerHeader::Heartbeat(400)
                     ]
@@ -2682,6 +2764,178 @@ mod run_tests {
                 "pending states were not released"
             );
             drop(client);
+            server.stop().await;
+        });
+    }
+
+    /// Opens an in-memory connection and sends each of `frames` as a frame.
+    fn connect_frames(connector: &MemoryConnector, frames: &[Vec<u8>]) -> MemoryClient {
+        let client = connector.connect().unwrap();
+        for frame in frames {
+            client
+                .send
+                .send(Incoming::Binary(frame.clone().into()))
+                .unwrap();
+        }
+        client
+    }
+
+    /// The granted role is the first message of an accepted connection,
+    /// before the synchronization.
+    #[test]
+    fn the_first_message_of_an_accepted_connection_is_the_granted_role() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let mut client = connect(&connector);
+            let Some(Outgoing::Binary(bytes)) = frame(&mut client).await else {
+                panic!("the client received no message");
+            };
+            let (header, _) = postcard::take_from_bytes::<ServerHeader>(&bytes).unwrap();
+            assert!(matches!(header, ServerHeader::Role(ClientRole::Active)));
+            server.stop().await;
+        });
+    }
+
+    /// No passive client is admitted yet: a client asking for the passive
+    /// role is refused as full, and an active client still connects.
+    #[test]
+    fn a_passive_client_is_refused_as_full() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let viewer = handshake_as(ClientRole::Passive, "viewer");
+            let mut passive = connect_frames(&connector, &[viewer]);
+            let closed = tokio::time::timeout(DEADLINE, passive.closed())
+                .await
+                .expect("the passive client was not closed");
+            assert_eq!(closed.map(|close| close.code), Some(close::FULL));
+            assert!(!server.connected());
+
+            let mut active = connect(&connector);
+            assert!(matches!(
+                frame(&mut active).await,
+                Some(Outgoing::Binary(_))
+            ));
+            assert!(until(DEADLINE, || server.connected()).await);
+            server.stop().await;
+        });
+    }
+
+    /// The connect-request callback sees the role asked for and the
+    /// description; approval does not lift the limit of passive clients.
+    #[test]
+    fn an_approved_passive_client_is_still_refused_as_full() {
+        block_on(async {
+            let signals = SignalsManager::new();
+            let requests = Requests::new(&signals);
+            let (server, connector) = TestServer::memory_policy(ClientPolicy::Replace, signals);
+            let viewer = handshake_as(ClientRole::Passive, "a viewer 🦀");
+            let mut passive = connect_frames(&connector, &[viewer]);
+            let request = requests.next();
+            assert_eq!(request.role(), ClientRole::Passive);
+            assert_eq!(request.description(), "a viewer 🦀");
+            request.answer(true);
+            let closed = tokio::time::timeout(DEADLINE, passive.closed())
+                .await
+                .expect("the passive client was not closed");
+            assert_eq!(closed.map(|close| close.code), Some(close::FULL));
+            assert!(!server.connected());
+
+            let active = connect(&connector);
+            let request = requests.next();
+            assert_eq!(request.role(), ClientRole::Active);
+            assert_eq!(request.description(), "");
+            request.answer(true);
+            assert!(until(DEADLINE, || server.connected()).await);
+            drop(active);
+            server.stop().await;
+        });
+    }
+
+    /// A client of protocol 7 sends its handshake without a role; it is still
+    /// told that the protocols differ.
+    #[test]
+    fn a_handshake_of_another_protocol_without_a_join_is_told_the_mismatch() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let handshake = postcard::to_stdvec(&ClientHeader::Handshake(7, None, None)).unwrap();
+            let mut old = connect_frames(&connector, &[handshake]);
+            let closed = tokio::time::timeout(DEADLINE, old.closed()).await.unwrap();
+            assert_eq!(
+                closed.map(|close| close.code),
+                Some(close::PROTOCOL_MISMATCH)
+            );
+            server.stop().await;
+        });
+    }
+
+    /// The role must come in the handshake's frame: a handshake alone is
+    /// dropped at once, also when the role follows in a second frame.
+    #[test]
+    fn a_handshake_without_a_join_in_its_frame_is_dropped_at_once() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let handshake =
+                postcard::to_stdvec(&ClientHeader::Handshake(PROTOCOL_VERSION, None, None))
+                    .unwrap();
+            let join = postcard::to_stdvec(&ClientHeader::Join(ClientRole::Active, 0)).unwrap();
+            for frames in [vec![handshake.clone()], vec![handshake, join]] {
+                let start = std::time::Instant::now();
+                let mut client = connect_frames(&connector, &frames);
+                let closed = tokio::time::timeout(DEADLINE, client.closed())
+                    .await
+                    .expect("the client was not dropped");
+                assert!(closed.is_none(), "{closed:?}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "the server waited {:?} for the role",
+                    start.elapsed()
+                );
+                assert!(!server.connected());
+            }
+            server.stop().await;
+        });
+    }
+
+    /// A description of up to 128 bytes is accepted; a longer one, or one
+    /// that is not UTF-8, is refused.
+    #[test]
+    fn a_description_over_the_limit_is_refused() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let long = "x".repeat(MAX_DESCRIPTION + 1);
+            let mut refused =
+                connect_frames(&connector, &[handshake_as(ClientRole::Active, &long)]);
+            let closed = tokio::time::timeout(DEADLINE, refused.closed())
+                .await
+                .unwrap()
+                .expect("the client was refused without a reason");
+            assert_eq!(closed.code, close::REFUSED);
+            assert!(
+                closed.reason.contains("longer than 128 bytes"),
+                "{closed:?}"
+            );
+
+            let mut invalid =
+                postcard::to_stdvec(&ClientHeader::Handshake(PROTOCOL_VERSION, None, None))
+                    .unwrap();
+            invalid
+                .extend(postcard::to_stdvec(&ClientHeader::Join(ClientRole::Active, 2)).unwrap());
+            invalid.extend([0xff, 0xfe]);
+            let mut refused = connect_frames(&connector, &[invalid]);
+            let closed = tokio::time::timeout(DEADLINE, refused.closed())
+                .await
+                .unwrap();
+            assert_eq!(closed.map(|close| close.code), Some(close::REFUSED));
+            assert!(!server.connected());
+
+            let longest = "x".repeat(MAX_DESCRIPTION);
+            let mut accepted =
+                connect_frames(&connector, &[handshake_as(ClientRole::Active, &longest)]);
+            assert!(matches!(
+                frame(&mut accepted).await,
+                Some(Outgoing::Binary(_))
+            ));
+            assert!(until(DEADLINE, || server.connected()).await);
             server.stop().await;
         });
     }

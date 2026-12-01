@@ -1,6 +1,7 @@
 //! Identical client assertions for the generated Python and Rust servers.
 use egui_states::{
-    Client, ClientBuilder, CloseReason, ConnectionState, RequestError, RequestStatus,
+    Client, ClientBuilder, CloseReason, ConnectionState, Reconnect, RequestError, RequestStatus,
+    Role,
 };
 use egui_states_test_schema::{State, integration::IntegrationState};
 use std::time::{Duration, Instant};
@@ -117,6 +118,7 @@ pub fn run(port: u16, scenario: &str) {
         "takeover" => return takeover(port),
         "rejected-client" => return rejected_client(port),
         "busy-client" => return busy_client(port),
+        "client-roles" => return client_roles(port),
         "connect-request" => return connect_request(port),
         _ => {}
     }
@@ -1242,6 +1244,55 @@ fn busy_client(port: u16) {
     let (next_state, _next) =
         connect_client(ClientBuilder::<State>::new(egui::Context::default(), port));
     barrier(&next_state.integration);
+}
+
+/// A client that connects is granted the active role. One that asks for the
+/// passive role is refused as full, since the server admits no passive
+/// clients, and tries again after the busy delay; the active client is not
+/// disturbed.
+fn client_roles(port: u16) {
+    let (state, connection) = connect(port);
+    assert_eq!(connection.0.role(), Role::Active);
+
+    let busy_delay = Duration::from_millis(400);
+    let builder = ClientBuilder::<State>::new(egui::Context::default(), port);
+    let hash = builder.get_version_hash();
+    let (_viewer_state, viewer) = builder
+        .version(hash)
+        .reconnect(Reconnect {
+            busy_delay,
+            ..Reconnect::default()
+        })
+        .build();
+    let viewer = Connection(viewer);
+    viewer.0.connect_as(Role::Passive);
+    assert_eq!(viewer.0.role(), Role::Passive);
+    wait("full refusal", || {
+        (viewer.0.get_state() == ConnectionState::Reconnecting).then_some(())
+    });
+    let refused = Instant::now();
+    assert_eq!(viewer.0.last_reason(), Some(CloseReason::Full));
+
+    // The next attempt starts once the busy delay has passed. The state is
+    // read without sleeping, so the short attempt on loopback is not missed.
+    let deadline = refused + busy_delay + Duration::from_secs(5);
+    while viewer.0.get_state() == ConnectionState::Reconnecting {
+        assert!(Instant::now() < deadline, "the viewer did not try again");
+        std::hint::spin_loop();
+    }
+    let waited = refused.elapsed();
+    assert!(
+        waited >= busy_delay - Duration::from_millis(50),
+        "the viewer tried again after {waited:?}"
+    );
+    wait("second full refusal", || {
+        (viewer.0.get_state() == ConnectionState::Reconnecting).then_some(())
+    });
+    assert_eq!(viewer.0.last_reason(), Some(CloseReason::Full));
+    assert_eq!(viewer.0.role(), Role::Passive);
+
+    barrier(&state.integration);
+    assert_eq!(connection.0.get_state(), ConnectionState::Connected);
 }
 
 /// The server's connect-request callback refuses the first client, which

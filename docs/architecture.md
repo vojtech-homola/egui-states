@@ -58,7 +58,13 @@ as a `CloseReason`.
    application version (4001). The token comes before the application version,
    and the reason sent to the client does not say what the server expects, so a
    client without the token learns nothing about the version. The server's log
-   has the details.
+   has the details. In the same frame as its handshake the client sends a
+   `Join` message with the role it asks for, active or passive, and an optional
+   description of at most 128 bytes. The handshake keeps its layout, so a
+   client of another protocol version is still told so (4000). A handshake
+   without `Join` in its frame is dropped at once, and a description that is
+   longer or not UTF-8 is refused with 4004; the client checks its description
+   itself before it connects and reports `InvalidSettings` instead.
 3. If a connect-request callback is registered, the server sends
    `ConnectPending` with the time the decision may take, and the client reports
    `WaitingForApproval` and waits that long. Requests are decided one at a
@@ -68,11 +74,18 @@ as a `CloseReason`.
    the while: one that leaves ends its request, also while it waits for its
    turn, and a later answer is ignored. A waiting client sends nothing until
    the server's first synchronization message; one that does is refused.
-4. Without a callback, `ClientPolicy::Reject` refuses the client with 4003 while
+4. A client that asks for the passive role is refused with 4008, which it
+   reports as `Full`: the server admits no passive clients. The connect-request
+   callback cannot lift this; its approval means "accepted in the role asked
+   for".
+5. Without a callback, `ClientPolicy::Reject` refuses the client with 4003 while
    another client is connected. The check is made where the run loop publishes
    connections, so no other client can connect in between.
-5. The connected client, if any, is closed with 4005, and the new one is
-   synchronized.
+6. The connected client, if any, is closed with 4005, and the new one is
+   synchronized. The first message of the accepted connection is `Role`, the
+   role the server granted; the transfer limits, the heartbeat timeout and the
+   synchronization follow. The client records the granted role before it
+   applies any state message.
 
 The server also closes with 4006 when it disconnects the client or fails to
 synchronize a new client, and with 4007 when it stops. A client that stops
@@ -84,9 +97,11 @@ answer at all fails with `Timeout` after the client's connect timeout.
 A client built with reconnecting starts a new attempt by itself only after
 causes that can pass: an unreachable server, a timeout, a lost connection or a
 stopped server (4007), with a wait that doubles up to a maximum, and a busy
-server (4003), with a wait of its own. A busy server frees its place once the
-heartbeat drops a client that vanished. The client does not retry 4006: the
-server disconnecting it would otherwise be undone at once.
+server (4003) or one that admits no more passive clients (4008), with a wait
+of its own. A busy server frees its place once the heartbeat drops a client
+that vanished. The client does not retry 4006: the server disconnecting it
+would otherwise be undone at once. An automatic attempt asks for the role of
+the last `connect` or `connect_as` call.
 
 ## State directions
 
@@ -507,8 +522,8 @@ filling memory. The window also caps throughput at about one window per round
 trip, which matters only over long round trips.
 
 **Profiles.** The window and the chunk size come from the server's transfer
-profile, which the server announces as the first message of every connection,
-so both peers use the same:
+profile, which the server announces right after the granted role, before any
+transfer frame, so both peers use the same:
 
 | Profile | Window | Chunk | For |
 | --- | --- | --- | --- |

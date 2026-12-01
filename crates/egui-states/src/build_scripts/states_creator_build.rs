@@ -733,6 +733,7 @@ impl StatesCreator for StatesCreatorBuild {
         let meta = self.meta_type::<M>();
         self.states.push(StateType::Upload(name.to_owned(), meta));
         let view = crate::file_transfer::view::EndpointView::new(None);
-        Upload::new(id, Engine::new(Side::Client, None), view)
+        let role = std::sync::Arc::new(crate::client::role::RoleCell::new());
+        Upload::new(id, Engine::new(Side::Client, None), view, role)
     }
 }

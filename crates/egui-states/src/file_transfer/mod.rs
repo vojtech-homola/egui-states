@@ -234,6 +234,8 @@ pub enum TransferError {
     /// The input of a send is invalid, on the server or the client: a bad
     /// name, a set of files without a name, or too many files.
     InvalidInput(String),
+    /// A passive client cannot send files.
+    Passive,
 }
 
 impl fmt::Display for TransferError {
@@ -264,6 +266,7 @@ impl fmt::Display for TransferError {
             Self::Protocol(message) => write!(f, "protocol error: {message}"),
             Self::Timeout => f.write_str("timed out"),
             Self::InvalidInput(message) => write!(f, "invalid input: {message}"),
+            Self::Passive => f.write_str("a passive client cannot send files"),
         }
     }
 }

@@ -24,6 +24,7 @@ macro_rules! for_each_scenario {
             takeover => "takeover",
             rejected_client => "rejected-client",
             busy_client => "busy-client",
+            client_roles => "client-roles",
             connect_request => "connect-request",
             data_headers => "data-headers",
             image_headers => "image-headers",

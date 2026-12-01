@@ -38,6 +38,9 @@ pub enum RequestStatus {
 pub enum RequestError {
     /// [`Request::send`] was called without a connection.
     NotConnected,
+    /// [`Request::send`] was called on a passive client, which cannot send
+    /// requests.
+    Passive,
     /// The request value is over the value size limit (1 MiB).
     TooLarge,
     /// The connection ended before the answer arrived.
@@ -59,6 +62,7 @@ impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotConnected => f.write_str("not connected to the server"),
+            Self::Passive => f.write_str("a passive client cannot send requests"),
             Self::TooLarge => f.write_str("the request is over the value size limit"),
             Self::Disconnected => f.write_str("the connection ended before the answer"),
             Self::NoHandler => f.write_str("the server has no handler for the request"),
@@ -323,7 +327,8 @@ impl<Req: Serialize, Resp> Request<Req, Resp> {
     /// status belongs to this send; a problem such as a missing connection
     /// shows as [`RequestStatus::Failed`]. A send before the server accepted
     /// the client, while it connects or waits for approval, fails with
-    /// [`RequestError::NotConnected`].
+    /// [`RequestError::NotConnected`]. On a passive client it fails with
+    /// [`RequestError::Passive`].
     ///
     /// The `Into<Req>` parameter accepts values that convert to the request
     /// type, such as `&str` for a `Request<String, _>`.
@@ -339,7 +344,9 @@ impl<Req: Serialize, Resp> Request<Req, Resp> {
             }
             slot.answer = None;
             slot.number = slot.number.wrapping_add(1);
-            if let Err(error) = check_value_size(&self.inner.name, data.len()) {
+            if self.inner.sender.is_passive() {
+                self.inner.set_failed(RequestError::Passive);
+            } else if let Err(error) = check_value_size(&self.inner.name, data.len()) {
                 log::warn!(target: crate::LOG_TARGET, "{error}, the request was not sent");
                 self.inner.set_failed(RequestError::TooLarge);
             } else if !self.inner.connected.load(Ordering::SeqCst) {
@@ -769,5 +776,26 @@ mod tests {
         }
         request.answer(1, 1, &[]).unwrap();
         assert_eq!(request.take(), Some(()));
+    }
+
+    /// A passive client sends no request: the send returns `true` and fails
+    /// at once with `Passive`.
+    #[test]
+    fn a_passive_client_fails_a_request_without_sending_it() {
+        let mut f = fixture();
+        f.request
+            .inner
+            .sender
+            .role()
+            .grant(crate::protocol::Role::Passive);
+        assert!(f.request.send("ask"));
+        assert_eq!(
+            f.request.status(),
+            RequestStatus::Failed(RequestError::Passive)
+        );
+        assert!(
+            f.rx.try_recv().is_err(),
+            "a passive client queued a request"
+        );
     }
 }

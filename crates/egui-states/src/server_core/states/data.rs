@@ -1720,8 +1720,13 @@ mod transfer_tests {
         /// Connects and waits until the run loop has accepted the client.
         fn connect(&mut self) {
             let client = self.connector.connect().unwrap();
-            let handshake = ClientHeader::Handshake(crate::PROTOCOL_VERSION, None, None);
-            let handshake = postcard::to_stdvec(&handshake).unwrap();
+            let handshake = crate::protocol::handshake_frame(
+                crate::PROTOCOL_VERSION,
+                None,
+                None,
+                crate::protocol::Role::Active,
+                "",
+            );
             client
                 .send
                 .send(Incoming::Binary(handshake.into()))
@@ -1767,7 +1772,9 @@ mod transfer_tests {
                 let mut next = Some(first);
                 while let Some((header, payload)) = next {
                     match header {
-                        ServerHeader::Update(_) | ServerHeader::TransferLimits(..) => {}
+                        ServerHeader::Update(_)
+                        | ServerHeader::TransferLimits(..)
+                        | ServerHeader::Role(_) => {}
                         ServerHeader::Data(51, header) => {
                             self.single.update_data((header, payload)).unwrap()
                         }

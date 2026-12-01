@@ -2499,8 +2499,13 @@ mod tests {
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         let (mut socket, _) =
             tungstenite::client(format!("ws://127.0.0.1:{port}"), stream).unwrap();
-        let handshake = ClientHeader::Handshake(crate::PROTOCOL_VERSION, None, None);
-        let bytes = postcard::to_stdvec(&handshake).unwrap();
+        let bytes = crate::protocol::handshake_frame(
+            crate::PROTOCOL_VERSION,
+            None,
+            None,
+            crate::protocol::Role::Active,
+            "",
+        );
         socket.send(Message::Binary(bytes.into())).unwrap();
         socket
     }

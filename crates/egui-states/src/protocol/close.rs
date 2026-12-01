@@ -21,6 +21,8 @@ pub(crate) const REPLACED: u16 = 4005;
 pub(crate) const CLOSED_BY_SERVER: u16 = 4006;
 /// The server stopped.
 pub(crate) const SERVER_STOPPED: u16 = 4007;
+/// The server admits no more passive clients.
+pub(crate) const FULL: u16 = 4008;
 
 #[cfg(any(feature = "server", feature = "python"))]
 /// Longest close reason a WebSocket close frame can carry, in bytes.

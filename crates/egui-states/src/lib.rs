@@ -170,6 +170,7 @@ pub trait State {
 pub use egui_states_macros::typed;
 #[cfg(feature = "client")]
 pub use egui_states_macros::{Atomic, InitialValue, State};
+pub use protocol::role::Role;
 /// Serde re-export used by [`typed`] and generated implementations.
 ///
 /// Generated derives refer to this module, so applications using [`typed`] do

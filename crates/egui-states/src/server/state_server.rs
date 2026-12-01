@@ -2146,10 +2146,12 @@ mod tests {
 #[cfg(all(test, feature = "client"))]
 mod wire_tests {
     use super::*;
-    use crate::protocol::{ClientHeader, ServerHeader};
+    use crate::protocol::{ClientHeader, Role, ServerHeader, handshake_frame};
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
+    /// Sends `header` as a client's first message, followed by the role it
+    /// asks for, as a client sends its handshake.
     async fn peer(port: u16, header: ClientHeader, valid: bool) {
         let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
@@ -2157,11 +2159,9 @@ mod wire_tests {
         let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}"), stream)
             .await
             .unwrap();
-        ws.send(Message::Binary(
-            postcard::to_stdvec(&header).unwrap().into(),
-        ))
-        .await
-        .unwrap();
+        let mut frame = postcard::to_stdvec(&header).unwrap();
+        frame.extend(postcard::to_stdvec(&ClientHeader::Join(Role::Active, 0)).unwrap());
+        ws.send(Message::Binary(frame.into())).await.unwrap();
         let response = ws.next().await;
         if valid {
             let Some(Ok(Message::Binary(mut bytes))) = response else {
@@ -2184,12 +2184,16 @@ mod wire_tests {
                 }
                 before.push(header);
             };
-            // The transfer limits and the heartbeat timeout come first, in
-            // the same frame or alone, and the state follows.
+            // The granted role, the transfer limits and the heartbeat timeout
+            // come first, in the same frame or alone, and the state follows.
             assert!(
                 matches!(
                     before[..],
-                    [ServerHeader::TransferLimits(..), ServerHeader::Heartbeat(_)]
+                    [
+                        ServerHeader::Role(Role::Active),
+                        ServerHeader::TransferLimits(..),
+                        ServerHeader::Heartbeat(_)
+                    ]
                 ),
                 "non-default state missing from sync"
             );
@@ -2317,17 +2321,8 @@ mod wire_tests {
                 tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}"), stream)
                     .await
                     .unwrap();
-            ws.send(Message::Binary(
-                postcard::to_stdvec(&ClientHeader::Handshake(
-                    crate::PROTOCOL_VERSION,
-                    None,
-                    None,
-                ))
-                .unwrap()
-                .into(),
-            ))
-            .await
-            .unwrap();
+            let handshake = handshake_frame(crate::PROTOCOL_VERSION, None, None, Role::Active, "");
+            ws.send(Message::Binary(handshake.into())).await.unwrap();
             assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "connect");
             let payload = postcard::to_stdvec("client diagnostic 🦀").unwrap();
@@ -2359,8 +2354,10 @@ mod connection_tests {
 
     use super::*;
     use crate::protocol::close;
-    use crate::protocol::{ClientHeader, ServerHeader, VALUE_MAX_SIZE, serialize};
-    use crate::{ClientBuilder, CloseReason, ConnectionState};
+    use crate::protocol::{
+        ClientHeader, Role, ServerHeader, VALUE_MAX_SIZE, handshake_frame, serialize,
+    };
+    use crate::{ClientBuilder, CloseReason, ConnectionState, Reconnect};
     use tokio_tungstenite::tungstenite::{self, Message};
 
     struct ClientTestState {
@@ -2457,7 +2454,8 @@ mod connection_tests {
                 | ServerHeader::QueryWithdraw(..)
                 | ServerHeader::TransferLimits(..)
                 | ServerHeader::Heartbeat(_)
-                | ServerHeader::KeepAlive => 0,
+                | ServerHeader::KeepAlive
+                | ServerHeader::Role(_) => 0,
                 _ => panic!("unexpected message kind in a connection test"),
             };
             messages.push((header, rest[size..size + payload].to_vec()));
@@ -2479,9 +2477,9 @@ mod connection_tests {
                 .set_read_timeout(Some(Duration::from_millis(20)))
                 .unwrap();
             let mut peer = Self(socket);
-            let handshake =
-                ClientHeader::Handshake(crate::PROTOCOL_VERSION, None, token.map(str::to_owned));
-            peer.send(handshake, &[]);
+            let token = token.map(str::to_owned);
+            let handshake = handshake_frame(crate::PROTOCOL_VERSION, None, token, Role::Active, "");
+            peer.0.send(Message::Binary(handshake.into())).unwrap();
             peer
         }
 
@@ -2850,8 +2848,9 @@ mod connection_tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 if !is_accepted && accepted.try_recv().is_ok() {
-                    let update = serialize::<_, 32>(&ServerHeader::Update(0.0)).unwrap();
-                    socket.send(Message::Binary(update.into_bytes())).unwrap();
+                    // A server accepts a client with the role it grants.
+                    let granted = serialize::<_, 32>(&ServerHeader::Role(Role::Active)).unwrap();
+                    socket.send(Message::Binary(granted.into_bytes())).unwrap();
                     is_accepted = true;
                 }
                 match socket.read() {
@@ -3152,6 +3151,58 @@ mod connection_tests {
         wait("refused", || second.get_state() == ConnectionState::Failed);
         assert_eq!(second.last_reason(), Some(CloseReason::Refused));
         assert_eq!(first.get_state(), ConnectionState::Connected);
+        server.stop();
+    }
+
+    /// `connect_as` while the client waits for approval or is connected
+    /// changes neither the role asked for nor the granted one, so the
+    /// automatic reconnect after the server went away asks for the active
+    /// role again and gets it.
+    #[test]
+    fn connect_as_during_a_connection_keeps_the_role_across_a_reconnect() {
+        if crate::test_support::isolated() {
+            return;
+        }
+        let (server, _value, port) = server(ServerOptions::new(), None);
+        let (answer, answers) = mpsc::channel::<bool>();
+        let answers = Mutex::new(answers);
+        let decide = server.on_connect_request(move |_| {
+            answers
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or(false)
+        });
+        let (_state, client) =
+            ClientBuilder::<ClientTestState>::new(egui::Context::default(), port)
+                .reconnect(Reconnect {
+                    delay: Duration::from_millis(50),
+                    max_delay: Duration::from_millis(100),
+                    busy_delay: Duration::from_millis(100),
+                })
+                .build();
+        client.connect();
+        wait("waiting for approval", || {
+            client.get_state() == ConnectionState::WaitingForApproval
+        });
+        client.connect_as(Role::Passive);
+        assert_eq!(client.role(), Role::Active);
+        answer.send(true).unwrap();
+        wait("accepted", || {
+            client.get_state() == ConnectionState::Connected
+        });
+        assert_eq!(client.role(), Role::Active);
+        client.connect_as(Role::Passive);
+        assert_eq!(client.role(), Role::Active);
+
+        drop(decide);
+        server.stop();
+        wait("lost", || client.get_state() != ConnectionState::Connected);
+        assert_eq!(client.role(), Role::Active, "the grant was forgotten");
+        server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+        wait("reconnected", || {
+            client.get_state() == ConnectionState::Connected
+        });
+        assert_eq!(client.role(), Role::Active);
         server.stop();
     }
 

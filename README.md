@@ -653,10 +653,21 @@ On the client, `get_state()` reports `Connecting` during an attempt,
 After `Failed`, `Disconnected` or `Reconnecting`, `last_reason()` returns why
 as a `CloseReason`, such as `Unreachable`, `Timeout`, `VersionMismatch`,
 `TokenRejected`, `Busy`, `Refused`, `Replaced`, `ClosedByServer`,
-`ServerStopped`, or `ConnectionLost`, and `last_error()` describes it in words.
-An attempt the server does not answer fails after the client builder's
-`connect_timeout` (10 s by default). The server sends its reasons in the
-WebSocket close frame, so browser clients receive them too.
+`ServerStopped`, `ConnectionLost`, `Full` or `InvalidSettings`, and
+`last_error()` describes it in words. An attempt the server does not answer
+fails after the client builder's `connect_timeout` (10 s by default). The
+server sends its reasons in the WebSocket close frame, so browser clients
+receive them too.
+
+Every connection has a role, which the server grants when it accepts the
+client: `Role::Active` for the client it serves, which is every client the
+server accepts so far. `client.connect()` asks for it;
+`client.connect_as(Role::Passive)` asks for a viewer's role instead, which
+the server refuses as `Full`, since it admits no passive clients.
+`client.role()` returns the granted role, or before any grant the one asked
+for. A client can describe itself with `ClientBuilder::description`, a label
+of at most 128 bytes sent with every handshake; a longer one fails every
+attempt with `InvalidSettings` before a connection is opened.
 
 ## Logging
 
