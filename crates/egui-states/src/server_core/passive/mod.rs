@@ -68,7 +68,7 @@ use crate::server_core::net::sender::SenderData;
 use crate::server_core::transfer::Messages;
 
 pub(crate) use entry::{Entry, Fallback, KeyChange, KeyedSize, Kind, TakeControl, sized};
-pub(crate) use take::{Turn, take_keyed, take_takes, take_whole};
+pub(crate) use take::{Turn, take_keyed, take_takes, take_whole, take_whole_captured};
 
 /// Keys a keyed entry may track beyond twice the keys of its state before
 /// it is reset to asking for every key: a sliding window of keys would

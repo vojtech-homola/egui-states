@@ -428,6 +428,28 @@ fn a_dropped_client_write_does_not_flag() {
     );
 }
 
+/// A captured snapshot is encoded after the storage lock is released: the
+/// producers of the state wait only for the capture.
+#[test]
+fn a_captured_snapshot_is_encoded_after_the_storage_lock() {
+    let storage = parking_lot::RwLock::new(Bytes::from_static(&[1]));
+    let cell = EntryCell::new(Kind::Whole);
+    let mut out = Turn::default();
+    take_whole_captured(
+        &cell,
+        |wait| storage.try_read_for(wait),
+        |value| Bytes::clone(value),
+        |value| {
+            assert!(storage.try_write().is_some(), "the storage is still locked");
+            Ok(vec![(SenderData::Shared(value), false)])
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.snapshots, 1);
+    assert!(!cell.lock().is_full());
+}
+
 /// A change of one key flags only that key; a removed key is sent as its
 /// removal.
 #[test]

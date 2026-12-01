@@ -8,7 +8,7 @@ use crate::event::Event;
 use crate::protocol::{ServerHeader, check_value_size};
 use crate::server_core::net::sender::{MessageSender, SenderData};
 use crate::server_core::passive::{
-    EntryCell, Kind, Mirror, PassiveSync, Turn, share, take_takes, take_whole,
+    EntryCell, Kind, Mirror, PassiveSync, Turn, share, take_takes, take_whole_captured,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::signals::SignalsManager;
@@ -186,10 +186,13 @@ impl PassiveSync for ValueCore {
     }
 
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
-        take_whole(
+        // The value is cloned under its lock and encoded after it, so a
+        // set waits for no encoding of a passive client.
+        take_whole_captured(
             entry,
             |wait| self.value.try_read_for(wait),
-            |w| self.sync_messages(&w.value),
+            |w| w.value.clone(),
+            |value| self.sync_messages(&value),
             out,
         )
     }
@@ -439,10 +442,12 @@ impl PassiveSync for ValueStaticCore {
     }
 
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
-        take_whole(
+        // Cloned under the lock and encoded after it, as for a value.
+        take_whole_captured(
             entry,
             |wait| self.value.try_read_for(wait),
-            |w| self.sync_messages(w),
+            |w| Bytes::clone(w),
+            |value| self.sync_messages(&value),
             out,
         )
     }

@@ -79,6 +79,21 @@ pub(crate) fn take_whole<G>(
     build: impl FnOnce(&G) -> Result<Messages, ()>,
     out: &mut Turn,
 ) -> Result<bool, ()> {
+    take_whole_captured(entry, lock, build, |messages| messages, out)
+}
+
+/// Like [`take_whole`], for a state whose content `capture` takes out of
+/// the storage cheaply, such as a value's `Bytes`: only the capture runs
+/// under the storage lock, and `build` makes the snapshot of it after the
+/// lock is released, so the producers of the state wait for the clone, not
+/// for the encoding.
+pub(crate) fn take_whole_captured<G, C>(
+    entry: &EntryCell,
+    lock: impl FnMut(Duration) -> Option<G>,
+    capture: impl FnOnce(&G) -> C,
+    build: impl FnOnce(C) -> Result<Messages, ()>,
+    out: &mut Turn,
+) -> Result<bool, ()> {
     {
         let mut guard = entry.lock();
         let Entry::Whole(whole) = &mut *guard else {
@@ -110,7 +125,9 @@ pub(crate) fn take_whole<G>(
     }
     // The entry is released before the copy: producers of every state lock
     // entries, while this storage lock only keeps out this state's.
-    out.snapshot(build(&storage)?);
+    let captured = capture(&storage);
+    drop(storage);
+    out.snapshot(build(captured)?);
     Ok(false)
 }
 
