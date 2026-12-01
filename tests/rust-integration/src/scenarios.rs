@@ -28,6 +28,21 @@ pub fn wait_within<T>(
     }
 }
 
+/// The description of every client of the run, set once by `client-probe`.
+static DESCRIPTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Describes every client of the run with `description`.
+pub fn set_description(description: String) {
+    DESCRIPTION
+        .set(description)
+        .expect("the description was set twice");
+}
+
+/// The description of the run's clients; empty unless one was set.
+fn description() -> String {
+    DESCRIPTION.get().cloned().unwrap_or_default()
+}
+
 pub struct Connection(pub Client);
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -40,7 +55,12 @@ impl Drop for Connection {
 }
 
 fn connect(port: u16) -> (State, Connection) {
-    connect_client(ClientBuilder::<State>::new(egui::Context::default(), port))
+    connect_client(builder(port))
+}
+
+/// A client builder of the run, with its description.
+fn builder(port: u16) -> ClientBuilder<State> {
+    ClientBuilder::<State>::new(egui::Context::default(), port).description(description())
 }
 
 /// Connects a client from `builder`, using the layout hash as its version.
@@ -61,7 +81,7 @@ fn connect_client(builder: ClientBuilder<State>) -> (State, Connection) {
 /// Connects a client to a server that runs no scenario, so its states keep
 /// their initial values.
 fn connect_unconfigured(port: u16) -> (State, Connection) {
-    let builder = ClientBuilder::<State>::new(egui::Context::default(), port);
+    let builder = builder(port);
     let hash = builder.get_version_hash();
     let (state, client) = builder.version(hash).build();
     let connection = Connection(client);

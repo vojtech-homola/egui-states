@@ -613,7 +613,11 @@ def _run_scenario(probe, scenario, errors, warnings, client_policy):
 
         def decide(request):
             # Refuses the first client and accepts every later one.
+            from egui_states import Role
+
             assert request.is_pending()
+            assert request.role is Role.Active
+            assert not request.description
             asked.append(request.address)
             return len(asked) > 1
 

@@ -31,7 +31,8 @@ mod values;
 pub use crate::file_transfer::{
     TransferError, TransferHandle, TransferMeta, TransferProfile, TransferProgress, TransferStatus,
 };
-pub use crate::server_core::admission::ClientPolicy;
+pub use crate::protocol::role::Role;
+pub use crate::server_core::admission::{ClientInfo, ClientPolicy};
 pub use admission::ConnectRequest;
 pub use callbacks::CallbackHandle;
 pub use callbacks::CallbackResult;

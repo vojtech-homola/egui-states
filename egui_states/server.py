@@ -8,7 +8,7 @@ from os import PathLike
 from pathlib import Path
 from typing import Any
 
-from egui_states._core import PyObjectType, StateServerCore, _ConnectRequest
+from egui_states._core import PyObjectType, StateServerCore, _ClientInfo, _ConnectRequest
 from egui_states._log import forward_logs
 from egui_states.signals import CallbackError, SignalsManager
 from egui_states.structures import ISubStates, _CallbackBase, _StaticBase
@@ -34,6 +34,79 @@ class ClientPolicy(Enum):
     Reject = 1
 
 
+class Role(Enum):
+    """What a client may do on its connection.
+
+    A client asks for a role when it connects, and the server grants one.
+    """
+
+    #: The client the server serves: it changes states, sends signals,
+    #: requests and transfers, and its acknowledgements pace the server.
+    Active = 0
+    #: A client that only watches: it receives the states, and its writes
+    #: change nothing.
+    Passive = 1
+
+
+class ClientInfo:
+    """A client connection, as the server's callbacks and its client list see it.
+
+    It is read-only. Two infos are equal when they describe the same
+    connection: a client that connects again is a new connection with a new
+    info, even from the same address.
+    """
+
+    __slots__ = ("_info",)
+
+    def __init__(self, info: _ClientInfo) -> None:
+        self._info = info
+
+    @property
+    def address(self) -> str:
+        """The client's address, as ``ip:port``."""
+        return self._info.address()
+
+    @property
+    def role(self) -> Role:
+        """The role the server granted the client."""
+        return Role(self._info.role())
+
+    @property
+    def description(self) -> str:
+        """The client's description of itself; empty when it gave none.
+
+        It is a label the client chose, not an identity.
+        """
+        return self._info.description()
+
+    def __eq__(self, other: object) -> bool:
+        """Return whether ``other`` describes the same connection.
+
+        Args:
+            other (object): Object to compare with.
+
+        Returns:
+            bool: Whether both describe the same connection.
+        """
+        return isinstance(other, ClientInfo) and self._info.serial() == other._info.serial()
+
+    def __hash__(self) -> int:
+        """Return a hash of the connection.
+
+        Returns:
+            int: Hash of the connection's number.
+        """
+        return hash(self._info.serial())
+
+    def __repr__(self) -> str:
+        """Return the client's address, role and description.
+
+        Returns:
+            str: Readable description of the client.
+        """
+        return f"ClientInfo(address={self.address!r}, role={self.role}, description={self.description!r})"
+
+
 class ConnectRequest:
     """A client that passed the handshake and asks to connect.
 
@@ -50,6 +123,16 @@ class ConnectRequest:
     def address(self) -> str:
         """The client's address, as ``ip:port``."""
         return self._request.address()
+
+    @property
+    def role(self) -> Role:
+        """The role the client asks for; accepting it accepts the client in this role."""
+        return Role(self._request.role())
+
+    @property
+    def description(self) -> str:
+        """The client's description of itself; empty when it gave none."""
+        return self._request.description()
 
     def is_pending(self) -> bool:
         """Return whether the server still waits for the answer.
@@ -71,7 +154,10 @@ class ConnectRequest:
         Returns:
             str: Readable description of the request.
         """
-        return f"ConnectRequest(address={self.address!r}, pending={self.is_pending()})"
+        return (
+            f"ConnectRequest(address={self.address!r}, role={self.role}, "
+            f"description={self.description!r}, pending={self.is_pending()})"
+        )
 
 
 def _initialize(
@@ -274,9 +360,9 @@ class StateServerBase[T: StatesBase]:
             (_ON_CONNECT_REQUEST_ID, "on_connect_request"),
         ):
             self._signals_manager._name_state(event_id, "server event", event)
-        self._on_connect: Callable[[str], Any] | None = None
-        self._on_disconnect: Callable[[], Any] | None = None
-        self._on_client_message: Callable[[str], Any] | None = None
+        self._on_connect: Callable[[ClientInfo], Any] | None = None
+        self._on_disconnect: Callable[[ClientInfo], Any] | None = None
+        self._on_client_message: Callable[[ClientInfo, str], Any] | None = None
         self._on_connect_request: Callable[[ConnectRequest], bool] | None = None
 
     @property
@@ -330,9 +416,25 @@ class StateServerBase[T: StatesBase]:
         """Stop the state server."""
         self._server.stop()
 
-    def disconnect_client(self) -> None:
-        """Disconnect the current client while leaving the server running."""
-        self._server.disconnect_client()
+    def disconnect_client(self, client: ClientInfo | None = None) -> None:
+        """Disconnect a client while leaving the server running.
+
+        Args:
+            client (ClientInfo | None, optional): The client to disconnect if
+                it is still connected, or ``None`` for the connected client. A
+                client that has left already, also one from before a
+                :meth:`stop`, is ignored.
+        """
+        self._server.disconnect_client(None if client is None else client._info.serial())
+
+    def clients(self) -> list[ClientInfo]:
+        """Return the connected clients.
+
+        Returns:
+            list[ClientInfo]: The connected client while :meth:`is_connected`
+            is ``True``, otherwise an empty list.
+        """
+        return [ClientInfo(info) for info in self._server.clients()]
 
     def is_running(self) -> bool:
         """Return whether the server is listening.
@@ -458,39 +560,78 @@ class StateServerBase[T: StatesBase]:
         """
         self._signals_manager.set_error_handler(error_handler)
 
-    def on_connect[F: Callable[[str], Any] | None](self, func: F) -> F:
+    def on_connect[F: Callable[[ClientInfo], Any] | None](self, func: F) -> F:
         """Replace the callback invoked when a client connects.
 
+        It runs once the client's initial synchronization is queued, not when
+        it has arrived, and before the matching :meth:`on_disconnect`.
+
         Args:
-            func (Callable[[str], Any] | None): Callback receiving the client
-                address, or ``None`` to unregister the current callback.
+            func (Callable[[ClientInfo], Any] | None): Callback receiving the
+                client, or ``None`` to unregister the current callback.
 
         Returns:
-            Callable[[str], Any] | None: ``func``, so the method also works as a
-                decorator.
+            Callable[[ClientInfo], Any] | None: ``func``, so the method also
+                works as a decorator.
         """
         self._on_connect = func
-        self._signals_manager.clear_callbacks(_ON_CONNECT_ID)
-        if func is not None:
-            self._signals_manager.add_callback(_ON_CONNECT_ID, func)
+        self._set_dispatcher(_ON_CONNECT_ID, func, self._dispatch_connect)
         return func
 
-    def on_disconnect[F: Callable[[], Any] | None](self, func: F) -> F:
+    def on_disconnect[F: Callable[[ClientInfo], Any] | None](self, func: F) -> F:
         """Replace the callback invoked when a client disconnects.
 
         Args:
-            func (Callable[[], Any] | None): Callback to invoke, or ``None`` to
-                unregister the current callback.
+            func (Callable[[ClientInfo], Any] | None): Callback receiving the
+                client, or ``None`` to unregister the current callback.
 
         Returns:
-            Callable[[], Any] | None: ``func``, so the method also works as a
-                decorator.
+            Callable[[ClientInfo], Any] | None: ``func``, so the method also
+                works as a decorator.
         """
         self._on_disconnect = func
-        self._signals_manager.clear_callbacks(_ON_DISCONNECT_ID)
-        if func is not None:
-            self._signals_manager.add_callback(_ON_DISCONNECT_ID, func)
+        self._set_dispatcher(_ON_DISCONNECT_ID, func, self._dispatch_disconnect)
         return func
+
+    def _set_dispatcher(self, event_id: int, func: Callable[..., Any] | None, dispatcher: Callable[..., None]) -> None:
+        """Register ``dispatcher`` for a client event while ``func`` is set.
+
+        Args:
+            event_id (int): Native id of the server event.
+            func (Callable[..., Any] | None): The application's callback.
+            dispatcher (Callable[..., None]): Calls ``func`` with the client.
+        """
+        self._signals_manager.clear_callbacks(event_id)
+        if func is not None:
+            self._signals_manager.add_callback(event_id, dispatcher)
+
+    def _dispatch_client_event(self, event_id: int, func: Callable[..., Any] | None, *args: Any) -> None:
+        """Call ``func`` with the client of the event being delivered.
+
+        Args:
+            event_id (int): Native id of the server event.
+            func (Callable[..., Any] | None): The application's callback.
+            *args (Any): Arguments that follow the client.
+        """
+        info = self._server.client_event(event_id)
+        if func is not None and info is not None:
+            self._signals_manager._invoke(event_id, func, ClientInfo(info), *args)
+
+    def _dispatch_connect(self) -> None:
+        """Call the connect callback with the client that connected."""
+        self._dispatch_client_event(_ON_CONNECT_ID, self._on_connect)
+
+    def _dispatch_disconnect(self) -> None:
+        """Call the disconnect callback with the client that disconnected."""
+        self._dispatch_client_event(_ON_DISCONNECT_ID, self._on_disconnect)
+
+    def _dispatch_client_message(self, message: str) -> None:
+        """Call the client-message callback with the sender and the text.
+
+        Args:
+            message (str): The text the client reported.
+        """
+        self._dispatch_client_event(_CLIENT_MESSAGE_ID, self._on_client_message, message)
 
     def on_connect_request[F: Callable[[ConnectRequest], bool] | None](self, func: F) -> F:
         """Replace the callback that decides whether a client may connect.
@@ -556,24 +697,22 @@ class StateServerBase[T: StatesBase]:
         if failure is not None:
             self._signals_manager._report(failure)
 
-    def on_client_message[F: Callable[[str], Any] | None](self, func: F) -> F:
-        """Replace the callback for diagnostic messages from the client.
+    def on_client_message[F: Callable[[ClientInfo, str], Any] | None](self, func: F) -> F:
+        """Replace the callback for diagnostic messages from clients.
 
         A client reports its own errors this way, such as a value it could not
-        send. Without a callback, the server logs each message as a warning,
-        cut to 300 characters.
+        send. Without a callback, the server logs each message as a warning
+        that names the client's address and role, cut to 300 characters.
 
         Args:
-            func (Callable[[str], Any] | None): Callback receiving the
-                diagnostic message, or ``None`` to unregister the current
-                callback.
+            func (Callable[[ClientInfo, str], Any] | None): Callback receiving
+                the client and the diagnostic message, or ``None`` to
+                unregister the current callback.
 
         Returns:
-            Callable[[str], Any] | None: ``func``, so the method also works as a
-                decorator.
+            Callable[[ClientInfo, str], Any] | None: ``func``, so the method
+                also works as a decorator.
         """
         self._on_client_message = func
-        self._signals_manager.clear_callbacks(_CLIENT_MESSAGE_ID)
-        if func is not None:
-            self._signals_manager.add_callback(_CLIENT_MESSAGE_ID, func)
+        self._set_dispatcher(_CLIENT_MESSAGE_ID, func, self._dispatch_client_message)
         return func

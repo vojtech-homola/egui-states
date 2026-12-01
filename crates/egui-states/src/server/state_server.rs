@@ -15,7 +15,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{deserialize_value, serialize};
-use crate::server_core::admission::{AdmissionSettings, Request};
+use crate::server_core::admission::{AdmissionSettings, ClientInfo, Request};
 use crate::server_core::http::web::WebSite;
 use crate::server_core::net::heartbeat::Heartbeat;
 use crate::server_core::server::{Server as CoreServer, ServerConfig, TlsSettings};
@@ -240,9 +240,23 @@ impl StateServer {
         self.inner.server.read().stop();
     }
 
-    /// Disconnects the current client while leaving the server running.
-    pub fn disconnect_client(&self) {
-        self.inner.server.read().disconnect_client();
+    /// Disconnects a client while leaving the server running.
+    ///
+    /// `None` disconnects the connected client. `Some(client)` disconnects
+    /// that client if it is still connected; a client that has left already,
+    /// also one kept from before a [`Self::stop`], is ignored. The client
+    /// reports `CloseReason::ClosedByServer`.
+    pub fn disconnect_client(&self, client: Option<&ClientInfo>) {
+        self.inner
+            .server
+            .read()
+            .disconnect_client(client.map(ClientInfo::serial));
+    }
+
+    /// Returns the connected clients: the one client while
+    /// [`Self::is_connected`] is `true`, none otherwise.
+    pub fn clients(&self) -> Vec<ClientInfo> {
+        self.inner.server.read().clients()
     }
 
     /// Returns whether the server is listening.
@@ -349,27 +363,45 @@ impl StateServer {
             .map_err(|_| ServerError::new("failed to send update"))
     }
 
-    /// Registers a callback receiving the remote address after a client connects.
+    /// Registers a callback receiving the client that connected.
+    ///
+    /// It runs once the client's initial synchronization is queued, not when
+    /// it has arrived, and before the matching [`Self::on_disconnect`].
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
     pub fn on_connect<R: CallbackResult>(
         &self,
-        callback: impl Fn(String) -> R + Send + Sync + 'static,
+        callback: impl Fn(ClientInfo) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.add_typed_callback(ON_CONNECT_ID, Location::caller(), callback)
+        self.add_client_callback(ON_CONNECT_ID, Location::caller(), callback)
     }
 
-    /// Registers a callback invoked when the client disconnects.
+    /// Registers a callback receiving the client that disconnected.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
     pub fn on_disconnect<R: CallbackResult>(
         &self,
-        callback: impl Fn() -> R + Send + Sync + 'static,
+        callback: impl Fn(ClientInfo) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.add_raw_callback(ON_DISCONNECT_ID, Location::caller(), move |_, _| {
-            returned(callback())
+        self.add_client_callback(ON_DISCONNECT_ID, Location::caller(), callback)
+    }
+
+    /// Registers `callback` for a server event that carries the client it is
+    /// about.
+    fn add_client_callback<R: CallbackResult>(
+        &self,
+        event_id: u64,
+        location: &'static Location<'static>,
+        callback: impl Fn(ClientInfo) -> R + Send + Sync + 'static,
+    ) -> CallbackHandle {
+        let signals = self.inner.signals.clone();
+        self.add_raw_callback(event_id, location, move |_, _| {
+            match client_of(&signals, event_id) {
+                Some(client) => returned(callback(client)),
+                None => Ok(()),
+            }
         })
     }
 
@@ -427,19 +459,32 @@ impl StateServer {
         })
     }
 
-    /// Registers a callback for diagnostic text messages sent by the client.
+    /// Registers a callback for diagnostic text messages sent by a client;
+    /// it receives the client and the text.
     ///
     /// A client reports its own errors this way, such as a value it could not
-    /// send. Without a callback, the server logs each message as a warning,
-    /// cut to 300 characters.
+    /// send. Without a callback, the server logs each message as a warning
+    /// that names the client's address and role, cut to 300 characters.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
     pub fn on_client_message<R: CallbackResult>(
         &self,
-        callback: impl Fn(String) -> R + Send + Sync + 'static,
+        callback: impl Fn(ClientInfo, String) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.add_typed_callback(CLIENT_MESSAGE_ID, Location::caller(), callback)
+        let signals = self.inner.signals.clone();
+        self.add_callback_inner(
+            CLIENT_MESSAGE_ID,
+            Location::caller(),
+            move |data, _previous| {
+                let Some(client) = client_of(&signals, CLIENT_MESSAGE_ID) else {
+                    return Ok(());
+                };
+                let text = deserialize_bytes::<String>(&data).map_err(CallbackFailure::Decode)?;
+                returned(callback(client, text))
+            },
+            Argument::Value,
+        )
     }
 
     /// Records what the state `id` is and how it describes its value, for
@@ -1051,6 +1096,14 @@ fn report_failure(
 pub(super) type RawResult = std::result::Result<(), CallbackFailure>;
 
 /// What the application's callback returned, for its worker.
+/// The client of the event `event_id` whose callbacks are running.
+fn client_of(signals: &CoreSignalsManager, event_id: u64) -> Option<ClientInfo> {
+    signals
+        .attachment(event_id)
+        .and_then(|attachment| attachment.downcast::<ClientInfo>().ok())
+        .map(|client| (*client).clone())
+}
+
 pub(super) fn returned(result: impl CallbackResult) -> RawResult {
     result.into_result().map_err(CallbackFailure::Returned)
 }
@@ -2295,18 +2348,17 @@ mod wire_tests {
         drop(listener);
         let server = StateServer::new().unwrap();
         server.finalize().unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<(&str, ClientInfo, String)>();
         let connect = tx.clone();
-        let _on_connect = server.on_connect(move |address| {
-            assert!(address.starts_with("127.0.0.1:"));
-            connect.send("connect".to_string()).unwrap();
+        let _on_connect = server.on_connect(move |client: ClientInfo| {
+            connect.send(("connect", client, String::new())).unwrap();
         });
         let message = tx.clone();
-        let _on_message = server.on_client_message(move |value| {
-            message.send(value).unwrap();
+        let _on_message = server.on_client_message(move |client, text| {
+            message.send(("message", client, text)).unwrap();
         });
-        let _on_disconnect = server.on_disconnect(move || {
-            tx.send("disconnect".into()).unwrap();
+        let _on_disconnect = server.on_disconnect(move |client| {
+            tx.send(("disconnect", client, String::new())).unwrap();
         });
         server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2321,25 +2373,35 @@ mod wire_tests {
                 tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}"), stream)
                     .await
                     .unwrap();
-            let handshake = handshake_frame(crate::PROTOCOL_VERSION, None, None, Role::Active, "");
+            let handshake = handshake_frame(
+                crate::PROTOCOL_VERSION,
+                None,
+                None,
+                Role::Active,
+                "a test peer",
+            );
             ws.send(Message::Binary(handshake.into())).await.unwrap();
             assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
-            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "connect");
+            let (event, client, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(event, "connect");
+            assert!(client.address().starts_with("127.0.0.1:"), "{client:?}");
+            assert_eq!(client.role(), Role::Active);
+            assert_eq!(client.description(), "a test peer");
+            assert_eq!(server.clients(), std::slice::from_ref(&client));
             let payload = postcard::to_stdvec("client diagnostic 🦀").unwrap();
             let mut bytes =
                 postcard::to_stdvec(&ClientHeader::Message(payload.len() as u32)).unwrap();
             bytes.extend(payload);
             ws.send(Message::Binary(bytes.into())).await.unwrap();
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                "client diagnostic 🦀"
-            );
+            let (event, sender, text) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!((event, text.as_str()), ("message", "client diagnostic 🦀"));
+            assert_eq!(sender, client);
             ws.close(None).await.unwrap();
+            let (event, left, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(event, "disconnect");
+            assert_eq!(left, client);
+            assert_eq!(left.description(), "a test peer");
         });
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            "disconnect"
-        );
         assert!(rx.try_recv().is_err());
         server.stop();
     }
@@ -2631,11 +2693,14 @@ mod connection_tests {
         let mut first = Peer::connect(port, None);
         first.wait_for_value(731);
 
-        server.disconnect_client();
+        server.disconnect_client(None);
         assert!(matches!(
             first.next(Duration::from_secs(5)),
             Event::Closed(Some(close::CLOSED_BY_SERVER))
         ));
+        // `clients` agrees with `is_connected` from the moment it is false.
+        assert!(!server.is_connected());
+        assert!(server.clients().is_empty());
         wait("disconnect", || !server.is_connected());
         assert!(server.is_running());
 
@@ -3154,6 +3219,71 @@ mod connection_tests {
         server.stop();
     }
 
+    /// `clients` lists the connected client exactly while it is connected,
+    /// and a kept `ClientInfo` disconnects only its own connection, also
+    /// after a stop and a start of the server.
+    #[test]
+    fn clients_follow_the_connection_and_a_stale_info_disconnects_nothing() {
+        if crate::test_support::isolated() {
+            return;
+        }
+        let (server, _value, port) = server(ServerOptions::new(), None);
+        let (sender, events) = mpsc::channel::<(&str, ClientInfo)>();
+        let connect = sender.clone();
+        let _on_connect = server.on_connect(move |client| {
+            connect.send(("connect", client)).unwrap();
+        });
+        let _on_disconnect = server.on_disconnect(move |client| {
+            sender.send(("disconnect", client)).unwrap();
+        });
+        let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(server.clients().is_empty());
+
+        let (_state, client) =
+            ClientBuilder::<ClientTestState>::new(egui::Context::default(), port)
+                .description("operator")
+                .build();
+        client.connect();
+        wait("connected", || {
+            client.get_state() == ConnectionState::Connected
+        });
+        let (event, first) = next();
+        assert_eq!(event, "connect");
+        assert_eq!(first.role(), Role::Active);
+        assert_eq!(first.description(), "operator");
+        assert_eq!(server.clients(), std::slice::from_ref(&first));
+
+        server.stop();
+        assert_eq!(next(), ("disconnect", first.clone()));
+        assert!(server.clients().is_empty());
+        server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+        wait("disconnected", || {
+            client.get_state() != ConnectionState::Connected
+        });
+        client.connect();
+        wait("connected again", || {
+            client.get_state() == ConnectionState::Connected
+        });
+        let (event, second) = next();
+        assert_eq!(event, "connect");
+        assert_ne!(second, first, "a new connection kept the old info");
+        assert_eq!(second.address().split(':').next(), Some("127.0.0.1"));
+
+        server.disconnect_client(Some(&first));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(client.get_state(), ConnectionState::Connected);
+        assert_eq!(server.clients(), std::slice::from_ref(&second));
+
+        server.disconnect_client(Some(&second));
+        wait("disconnected by the server", || {
+            client.get_state() == ConnectionState::Disconnected
+        });
+        assert_eq!(client.last_reason(), Some(CloseReason::ClosedByServer));
+        assert!(server.clients().is_empty());
+        assert_eq!(next(), ("disconnect", second));
+        server.stop();
+    }
+
     /// `connect_as` while the client waits for approval or is connected
     /// changes neither the role asked for nor the granted one, so the
     /// automatic reconnect after the server went away asks for the active
@@ -3269,7 +3399,7 @@ mod connection_tests {
         assert_eq!(first.last_reason(), Some(CloseReason::Replaced));
         assert!(first.last_error().is_some());
 
-        server.disconnect_client();
+        server.disconnect_client(None);
         wait("disconnected by the server", || {
             second.get_state() == ConnectionState::Disconnected
         });
@@ -3336,7 +3466,7 @@ mod connection_tests {
             client.get_state() == ConnectionState::Connected
         });
 
-        server.disconnect_client();
+        server.disconnect_client(None);
         wait("disconnected by the server", || {
             client.get_state() == ConnectionState::Disconnected
         });
@@ -4733,7 +4863,7 @@ mod connection_tests {
             let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
             let (sender, busy) = mpsc::channel();
             let watched = query.clone();
-            let _on_disconnect = server.on_disconnect(move || {
+            let _on_disconnect = server.on_disconnect(move |_| {
                 let _ = sender.send(watched.is_busy());
                 watched.cancel();
             });

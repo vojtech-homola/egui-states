@@ -40,6 +40,78 @@ impl ClientPolicy {
     }
 }
 
+/// A client connection, as the server's callbacks and its list of clients
+/// see it.
+///
+/// Two infos are equal when they describe the same connection: a client
+/// that connects again is a new connection with a new info, even from the
+/// same address.
+#[derive(Clone)]
+pub struct ClientInfo {
+    /// Numbers the connections of a server, which never repeats, also across
+    /// a stop and a start.
+    serial: u64,
+    address: String,
+    role: Role,
+    description: String,
+}
+
+impl ClientInfo {
+    pub(crate) fn new(serial: u64, address: String, role: Role, description: String) -> Self {
+        Self {
+            serial,
+            address,
+            role,
+            description,
+        }
+    }
+
+    /// The number of the connection.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Returns the client's address, as `ip:port`.
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Returns the role the server granted the client.
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// Returns the client's description of itself; empty when it gave none.
+    /// It is a label the client chose, not an identity.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+}
+
+impl PartialEq for ClientInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.serial == other.serial
+    }
+}
+
+impl Eq for ClientInfo {}
+
+impl std::hash::Hash for ClientInfo {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.serial.hash(state);
+    }
+}
+
+impl std::fmt::Debug for ClientInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientInfo")
+            .field("address", &self.address)
+            .field("role", &self.role)
+            .field("description", &self.description)
+            .finish()
+    }
+}
+
 /// Who the server lets in while another client is connected.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AdmissionSettings {
@@ -97,13 +169,11 @@ impl Request {
     }
 
     /// The role the client asks for.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn role(&self) -> Role {
         self.role
     }
 
     /// The client's description of itself; empty when it gave none.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn description(&self) -> &str {
         &self.description
     }

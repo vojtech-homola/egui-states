@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use crate::protocol::request::RequestFailure;
 use crate::protocol::{
     FRAME_FLUSH_SIZE, FastVec, MAX_DESCRIPTION, MAX_MSG_COUNT, Role, ServerHeader, serialize,
 };
-use crate::server_core::admission::{ClientPolicy, Request};
+use crate::server_core::admission::{ClientInfo, ClientPolicy, Request};
 use crate::server_core::http::origin::OriginPolicy;
 use crate::server_core::http::web::{WebSite, WebSlot};
 use crate::server_core::net::heartbeat::{Activity, Heartbeat};
@@ -105,6 +105,21 @@ enum Accepted<L: Listener> {
 /// `connected`. The writer sends it in its close frame.
 pub(crate) type CloseSlot = Arc<Mutex<Option<Close>>>;
 
+/// The connected client. The run loop writes it right before `connected`
+/// turns `true`, and the connection's end clears it right after `connected`
+/// turned `false`, so it holds the client whenever `connected` is `true`.
+pub(crate) type Seat = Arc<Mutex<Option<ClientInfo>>>;
+
+/// The connected clients: the client in `seat` while `connected` is `true`,
+/// so the list agrees with `connected` at every moment.
+pub(crate) fn seated(seat: &Seat, connected: &AtomicBool) -> Vec<ClientInfo> {
+    let seat = seat.lock();
+    match seat.as_ref() {
+        Some(client) if connected.load(Ordering::Acquire) => vec![client.clone()],
+        _ => Vec::new(),
+    }
+}
+
 /// Bounds how long sending a close frame to a refused client may take, so a
 /// client that does not read cannot hold its task.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,6 +131,10 @@ pub(crate) struct Session {
     pub(crate) connected: Arc<AtomicBool>,
     /// Why the server ends the current connection.
     pub(crate) close: CloseSlot,
+    /// The connected client.
+    pub(crate) seat: Seat,
+    /// Numbers the connections, across every start of the server.
+    pub(crate) serials: Arc<AtomicU64>,
     /// What happens to a client that connects while another is connected.
     pub(crate) policy: ClientPolicy,
     /// How long the connect-request callback may take to decide.
@@ -154,6 +173,8 @@ pub(crate) async fn run<L: Listener>(
         sender,
         connected,
         close: close_slot,
+        seat,
+        serials,
         policy,
         request_timeout,
         values,
@@ -235,9 +256,9 @@ pub(crate) async fn run<L: Listener>(
             socket_reader,
             peer_addr,
             role,
+            description,
             approved,
             _turn,
-            ..
         } = client;
 
         // No passive client is admitted: the limit of passive clients holds
@@ -313,6 +334,13 @@ pub(crate) async fn run<L: Listener>(
             announced &= serialize(&timeout).map(|data| sender.send(data)).is_ok();
         }
 
+        let client = ClientInfo::new(
+            serials.fetch_add(1, Ordering::Relaxed),
+            peer_addr.clone(),
+            Role::Active,
+            description,
+        );
+        *seat.lock() = Some(client.clone());
         connected.store(true, Ordering::Release);
         let failure = if !announced {
             Some("failed to serialize the role, the transfer limits or the heartbeat")
@@ -339,6 +367,7 @@ pub(crate) async fn run<L: Listener>(
             // client's acknowledgements, so release them.
             signals.error(error);
             connected.store(false, Ordering::Release);
+            *seat.lock() = None;
             transfers.detach(generation);
             for v in values.ack.values() {
                 v.reset();
@@ -398,11 +427,16 @@ pub(crate) async fn run<L: Listener>(
 
         // After the transfers are attached, so a connect callback can send.
         signals.info(format_args!("client connected ({peer_addr})"));
-        signals.on_connect(peer_addr);
+        signals.on_connect(&client);
 
         let activity = socket_reader.activity();
         let answers = Arc::new(LaneAnswers::default());
-        let reader_handler = tokio::spawn(reader(socket_reader, session.clone(), answers.clone()));
+        let reader_handler = tokio::spawn(reader(
+            socket_reader,
+            session.clone(),
+            answers.clone(),
+            client.clone(),
+        ));
         let handler = tokio::spawn(writer(
             rx,
             socket_tx,
@@ -411,6 +445,7 @@ pub(crate) async fn run<L: Listener>(
             session.clone(),
             lane,
             answers,
+            client,
         ));
 
         holder = ChannelHolder::Transfer(handler);
@@ -800,6 +835,7 @@ async fn reader<S: FrameSource>(
     mut socket_rx: SocketReader<S>,
     session: Session,
     answers: Arc<LaneAnswers>,
+    client: ClientInfo,
 ) {
     let Session {
         sender,
@@ -860,7 +896,7 @@ async fn reader<S: FrameSource>(
                 None => signals.error(format_args!("value with id {} not found", id)),
             },
             Ok(ClientMessage::Message(data)) => {
-                signals.client_message(data);
+                signals.client_message(&client, data);
             }
             Ok(ClientMessage::Handshake(_, _, _)) => {
                 signals.error("unexpected handshake message after connection established");
@@ -1044,10 +1080,12 @@ async fn writer<K: FrameSink>(
     session: Session,
     lane: DataLane,
     answers: Arc<LaneAnswers>,
+    client: ClientInfo,
 ) -> MessageReceiver {
     let Session {
         connected,
         close: close_slot,
+        seat,
         values,
         signals,
         heartbeat,
@@ -1225,12 +1263,20 @@ async fn writer<K: FrameSink>(
 
     signals.info("client disconnected");
     connected.store(false, Ordering::Release);
+    {
+        // The next client is published only after this writer has ended, so
+        // the seat still holds this one; checked all the same.
+        let mut seat = seat.lock();
+        if seat.as_ref() == Some(&client) {
+            *seat = None;
+        }
+    }
     // The reader is gone, so no answer slips in; every question fails
     // before `on_disconnect` runs, so it sees no busy query.
     for query in values.queries.values() {
         query.reset();
     }
-    signals.on_disconnect();
+    signals.on_disconnect(&client);
 
     // reset all pendings values
     for v in values.ack.values() {
@@ -1661,6 +1707,7 @@ mod run_tests {
     struct TestServer {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
+        seat: Seat,
         stop_event: Event,
         probe: Arc<ResetProbe>,
         transfers: Engine,
@@ -1736,6 +1783,7 @@ mod run_tests {
             };
             values.ack.insert(1, probe.clone());
             let transfers = Engine::new(crate::file_transfer::engine::Side::Server, None);
+            let seat = Seat::default();
             let handle = tokio::spawn(run(
                 listener,
                 rx,
@@ -1750,6 +1798,8 @@ mod run_tests {
                     sender: sender.clone(),
                     connected: connected.clone(),
                     close: CloseSlot::default(),
+                    seat: seat.clone(),
+                    serials: Arc::default(),
                     policy,
                     request_timeout,
                     values,
@@ -1762,6 +1812,7 @@ mod run_tests {
             Self {
                 sender,
                 connected,
+                seat,
                 stop_event,
                 probe,
                 transfers,
@@ -1771,6 +1822,11 @@ mod run_tests {
 
         fn connected(&self) -> bool {
             self.connected.load(Ordering::Acquire)
+        }
+
+        /// The connected clients, as `Server::clients` lists them.
+        fn clients(&self) -> Vec<ClientInfo> {
+            seated(&self.seat, &self.connected)
         }
 
         /// Offers one byte on [`ENDPOINT`].
@@ -1852,6 +1908,8 @@ mod run_tests {
                 sender: sender.clone(),
                 connected: Arc::new(AtomicBool::new(true)),
                 close: CloseSlot::default(),
+                seat: Seat::default(),
+                serials: Arc::default(),
                 policy: ClientPolicy::default(),
                 request_timeout: Duration::from_secs(5),
                 values: Default::default(),
@@ -1873,6 +1931,7 @@ mod run_tests {
                     session,
                     lane,
                     writer_answers,
+                    ClientInfo::new(0, "test".into(), ClientRole::Active, String::new()),
                 )
                 .await
             });
@@ -2023,6 +2082,9 @@ mod run_tests {
             );
             assert!(server.released(), "pending states were not reset");
             assert!(!server.connected());
+            // The failed client is not listed, and its seat is free.
+            assert!(server.clients().is_empty());
+            assert!(server.seat.lock().is_none());
             // Its transfers are detached with it.
             assert_eq!(
                 server.send_transfer().err(),
@@ -2035,6 +2097,9 @@ mod run_tests {
                 .expect("the next client was not synchronized");
             assert!(matches!(update, Some(Outgoing::Binary(_))));
             assert!(server.connected());
+            let clients = server.clients();
+            assert_eq!(clients.len(), 1);
+            assert_eq!(clients[0].role(), ClientRole::Active);
             server.stop().await;
         });
     }

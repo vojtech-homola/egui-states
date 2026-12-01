@@ -100,10 +100,18 @@ def test_connect_request_callback_is_not_asked_about_an_ended_request():
         def __init__(self, pending, address):
             self.pending = pending
             self.name = address
+            self.asked_role = 1
+            self.label = "a viewer"
             self.answers = []
 
         def address(self):
             return self.name
+
+        def role(self):
+            return self.asked_role
+
+        def description(self):
+            return self.label
 
         def is_pending(self):
             return self.pending
@@ -115,6 +123,10 @@ def test_connect_request_callback_is_not_asked_about_an_ended_request():
     asked = []
 
     def decide(request):
+        from egui_states import Role
+
+        assert request.role is Role.Passive
+        assert request.description == "a viewer"
         asked.append(request.address)
         return True
 

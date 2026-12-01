@@ -2,7 +2,7 @@ use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::Duration;
@@ -19,13 +19,13 @@ use crate::hashing::{MAX_RESERVED_ID, NoHashMap, generate_value_id};
 use crate::protocol::close::{self, Close};
 use crate::protocol::data::DataType;
 use crate::protocol::{ServerHeader, check_value_size, serialize};
-use crate::server_core::admission::AdmissionSettings;
+use crate::server_core::admission::{AdmissionSettings, ClientInfo};
 use crate::server_core::file_transfer::{TransferEndpoint, record_event};
 use crate::server_core::http::origin::OriginPolicy;
 use crate::server_core::http::web::{LoadError, WebSite, WebSlot};
 use crate::server_core::net::heartbeat::Heartbeat;
 use crate::server_core::net::sender::{MessageReceiver, MessageSender};
-use crate::server_core::net::session::{self, CloseSlot};
+use crate::server_core::net::session::{self, CloseSlot, Seat};
 use crate::server_core::net::transport::SocketListener;
 use crate::server_core::signals::SignalsManager;
 use crate::server_core::states::data::{Data, DataMulti};
@@ -408,6 +408,13 @@ pub(crate) struct Server {
     connected: Arc<AtomicBool>,
     /// Why the server ends the current connection.
     close: CloseSlot,
+    /// The connected client: written before `connected` turns `true` and
+    /// cleared after it turned `false`, so it holds the client whenever
+    /// `connected` is `true`.
+    seat: Seat,
+    /// Numbers the connections. It lives as long as the server, so a
+    /// `ClientInfo` kept from before a stop never equals a later client's.
+    serials: Arc<AtomicU64>,
     stop_event: Event,
     sender: MessageSender,
     states: StatesList,
@@ -477,6 +484,8 @@ impl Server {
         Self {
             connected,
             close: CloseSlot::default(),
+            seat: Seat::default(),
+            serials: Arc::default(),
             stop_event: Event::new(),
             sender,
             states: StatesList::default(),
@@ -545,6 +554,8 @@ impl Server {
                 let sender = self.sender.clone();
                 let connected = self.connected.clone();
                 let close = self.close.clone();
+                let seat = self.seat.clone();
+                let serials = self.serials.clone();
                 let stop_event = self.stop_event.clone();
                 let values = states_server.clone();
                 let signals = self.signals.clone();
@@ -576,6 +587,8 @@ impl Server {
                             sender,
                             connected,
                             close,
+                            seat,
+                            serials,
                             policy,
                             request_timeout,
                             values,
@@ -639,7 +652,16 @@ impl Server {
         }
     }
 
-    pub(crate) fn disconnect_client(&self) {
+    /// Disconnects the connected client: any with `None`, otherwise only the
+    /// client of the connection numbered `serial`. A client that has left
+    /// already is ignored.
+    pub(crate) fn disconnect_client(&self, serial: Option<u64>) {
+        // Held while closing, so a client taking over meanwhile is not the
+        // one disconnected.
+        let seat = self.seat.lock();
+        if serial.is_some() && seat.as_ref().map(ClientInfo::serial) != serial {
+            return;
+        }
         if self.connected.load(Ordering::Acquire) {
             self.close_with(
                 close::CLOSED_BY_SERVER,
@@ -648,6 +670,12 @@ impl Server {
             self.connected.store(false, Ordering::Release);
             self.sender.close();
         }
+    }
+
+    /// The connected clients. It lists a client exactly while
+    /// [`Self::is_connected`] holds.
+    pub(crate) fn clients(&self) -> Vec<ClientInfo> {
+        session::seated(&self.seat, &self.connected)
     }
 
     /// Records why the server ends the current connection, if a client is
@@ -1147,7 +1175,8 @@ mod tests {
         thread::spawn(move || {
             caller.update(None).unwrap();
             caller.is_connected();
-            caller.disconnect_client();
+            caller.clients();
+            caller.disconnect_client(None);
             let _ = done.send(());
         });
         assert!(

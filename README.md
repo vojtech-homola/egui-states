@@ -626,6 +626,30 @@ vanished without closing its connection, such as a sleeping laptop, then keeps
 its place until the heartbeat drops it, 20 s by default; with the heartbeat
 disabled, call `disconnect_client` to free the place.
 
+The server describes each client with a `ClientInfo`: its `address`
+(`ip:port`), the `role` it was granted and the `description` it gave. The
+connect and disconnect callbacks receive it, `clients()` lists the connected
+client, and `disconnect_client(client)` disconnects that client if it is
+still connected; without an argument it disconnects the connected client.
+Two infos are equal when they describe the same connection:
+
+```python
+from egui_states import ClientInfo
+
+
+@server.on_connect
+def connected(client: ClientInfo) -> None:
+    print("connected:", client.address, client.role, client.description)
+
+
+@server.on_disconnect
+def disconnected(client: ClientInfo) -> None:
+    print("left:", client.address)
+```
+
+In Rust the callbacks are `StateServer::on_connect` and `on_disconnect`, taking
+a `Fn(ClientInfo)`, and `disconnect_client` takes an `Option<&ClientInfo>`.
+
 To decide per client, register a connect-request callback. The server then asks
 it for every client that passed the handshake, instead of applying the policy:
 
@@ -639,6 +663,9 @@ def decide(request: ConnectRequest) -> bool:
 
 server.on_connect_request(decide)
 ```
+
+The request also tells the `role` the client asks for and its
+`description`.
 
 The callback may block, for example while the user of the connected client
 answers a prompt, for up to `connect_request_timeout` (5 s by default); a
@@ -714,8 +741,10 @@ attempts of a reconnecting client are debug messages. `last_error()` holds the
 same description for the UI.
 
 The client also reports its own errors to the server, such as a value it
-could not send. They arrive through `on_client_message`, or are logged as
-warnings, cut to 300 characters, when no callback is registered.
+could not send. They arrive through `on_client_message`, whose callback
+receives the client's `ClientInfo` and the text, or are logged as warnings
+that name the client's address and role, cut to 300 characters, when no
+callback is registered.
 
 ## Examples
 

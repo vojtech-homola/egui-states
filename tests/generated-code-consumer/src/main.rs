@@ -161,6 +161,8 @@ mod tests {
         let _: awkward_bindings::String = shadows.group_9.clone();
         let _: Option<String> = server.tls_fingerprint();
         let _: Option<std::net::SocketAddrV4> = server.address();
-        let _handle = server.on_connect(|_address: String| ());
+        let _handle = server.on_connect(|_client: egui_states::server::ClientInfo| ());
+        let _: Vec<egui_states::server::ClientInfo> = server.clients();
+        server.disconnect_client(None);
     }
 }

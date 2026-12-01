@@ -1,5 +1,12 @@
 fn main() {
-    let args: Vec<_> = std::env::args().collect();
+    let mut args: Vec<_> = std::env::args().collect();
+    // `--description TEXT` before the other arguments describes every client
+    // of the run.
+    if args.get(1).map(String::as_str) == Some("--description") {
+        assert!(args.len() > 2, "--description needs a text");
+        egui_states_test_support::scenarios::set_description(args.remove(2));
+        args.remove(1);
+    }
     if args.len() == 2 && args[1] == "--list-scenarios" {
         for scenario in egui_states_test_support::scenarios::SCENARIOS {
             println!("{scenario}");
@@ -9,7 +16,7 @@ fn main() {
     assert_eq!(
         args.len(),
         3,
-        "Usage: client-probe PORT SCENARIO | hold-query PORT | answer-notice PORT | --list-scenarios"
+        "Usage: client-probe [--description TEXT] PORT SCENARIO | hold-query PORT | answer-notice PORT | --list-scenarios"
     );
     // Also bounds the executable when invoked directly by Cargo integration tests.
     std::thread::spawn(|| {

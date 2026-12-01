@@ -11,11 +11,16 @@ use parking_lot::Mutex;
 use crate::LOG_TARGET;
 use crate::event::{Event, WaitOutcome};
 use crate::hashing::{MAX_RESERVED_ID, NoHashMap, NoHashSet};
-use crate::protocol::{FastVec, serialize, serialize_to_data};
+use crate::protocol::{FastVec, Role, serialize_to_data};
+use crate::server_core::admission::ClientInfo;
 
 pub(crate) const LOGGING_ID: u64 = 0;
+/// A client connected; the change carries its `ClientInfo` as attachment.
 pub(crate) const ON_CONNECT_ID: u64 = 1;
+/// A client disconnected; the change carries its `ClientInfo` as attachment.
 pub(crate) const ON_DISCONNECT_ID: u64 = 2;
+/// A client reported a message, the change's value; the change carries the
+/// client's `ClientInfo` as attachment.
 pub(crate) const CLIENT_MESSAGE_ID: u64 = 3;
 /// A client asks to connect; the change carries the request as attachment.
 pub(crate) const ON_CONNECT_REQUEST_ID: u64 = 4;
@@ -393,37 +398,45 @@ impl SignalsManager {
         self.log(log::Level::Error, &message);
     }
 
+    /// Tells the callbacks that `client` connected.
     #[inline]
-    pub(crate) fn on_connect(&self, peer_addr: String) {
-        if let Ok(result) = serialize::<String, 32>(&peer_addr) {
-            self.set(ON_CONNECT_ID, result.into_bytes());
-        }
+    pub(crate) fn on_connect(&self, client: &ClientInfo) {
+        self.set_attached(ON_CONNECT_ID, Bytes::new(), Arc::new(client.clone()));
     }
 
+    /// Tells the callbacks that `client` disconnected.
     #[inline]
-    pub(crate) fn on_disconnect(&self) {
-        self.set(ON_DISCONNECT_ID, Bytes::new());
+    pub(crate) fn on_disconnect(&self, client: &ClientInfo) {
+        self.set_attached(ON_DISCONNECT_ID, Bytes::new(), Arc::new(client.clone()));
     }
 
-    /// Passes a diagnostic message of the client to the application's
+    /// Passes a diagnostic message of `client` to the application's
     /// callback. Without one it is logged as a warning: the message is how a
     /// client reports its errors, and they must not get lost.
-    pub(crate) fn client_message(&self, message: Bytes) {
+    pub(crate) fn client_message(&self, client: &ClientInfo, message: Bytes) {
+        let attachment: Attachment = Arc::new(client.clone());
         // Checked and stored under one lock: a callback unregistered in
         // between would drop the message without a warning.
-        let Some(message) =
-            self.values
-                .lock()
-                .set(CLIENT_MESSAGE_ID, message, None, None, &self.event)
-        else {
+        let Some(message) = self.values.lock().set(
+            CLIENT_MESSAGE_ID,
+            message,
+            None,
+            Some(attachment),
+            &self.event,
+        ) else {
             return;
+        };
+        let role = match client.role() {
+            Role::Active => "active",
+            Role::Passive => "passive",
         };
         // Read only when it is logged, and shown cut: the text comes from the
         // client, which may send a whole WebSocket frame of it.
         self.warning(fmt::from_fn(|f| {
+            write!(f, "the client {} ({role}) ", client.address())?;
             match postcard::take_from_bytes::<&str>(&message) {
                 Ok((text, _)) => {
-                    f.write_str("the client reported: ")?;
+                    f.write_str("reported: ")?;
                     // A longer text shows the ellipsis in place of its last
                     // character that fits.
                     let mut chars = text.char_indices();
@@ -432,7 +445,7 @@ impl SignalsManager {
                         None => f.write_str(text),
                     }
                 }
-                Err(_) => f.write_str("the client sent a message that cannot be read"),
+                Err(_) => f.write_str("sent a message that cannot be read"),
             }
         }));
     }
@@ -552,7 +565,12 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::protocol::deserialize_value;
+    use crate::protocol::{deserialize_value, serialize};
+
+    /// The client of the message tests.
+    fn client() -> ClientInfo {
+        ClientInfo::new(7, "127.0.0.1:5000".into(), Role::Active, String::new())
+    }
 
     /// A caller that fails before passing an id back to `claim` must not
     /// strand it: `release` is what keeps signals queued behind it reachable.
@@ -796,7 +814,7 @@ mod tests {
 
         manager.set(22, b("pending"));
         manager.error("logged");
-        manager.on_disconnect();
+        manager.on_disconnect(&client());
         manager.reset();
 
         let mut claimed = Vec::new();
@@ -852,7 +870,7 @@ mod tests {
             .unwrap()
             .into_bytes();
 
-        manager.client_message(report.clone());
+        manager.client_message(&client(), report.clone());
         let (id, logged, _) = next(&manager, None);
         assert_eq!(id, LOGGING_ID);
         let (level, used) = deserialize_value::<u8>(&logged).unwrap();
@@ -860,18 +878,24 @@ mod tests {
         // 2 is the level id of a warning.
         assert_eq!(
             (level, text.as_str()),
-            (2, "the client reported: too large")
+            (2, "the client 127.0.0.1:5000 (active) reported: too large")
         );
 
+        // The callback receives the text and, as attachment, the sender.
         manager.set_register(CLIENT_MESSAGE_ID, true, false);
-        manager.client_message(report.clone());
+        manager.client_message(&client(), report.clone());
         let (id, delivered, _) = next(&manager, Some(LOGGING_ID));
         assert_eq!((id, delivered), (CLIENT_MESSAGE_ID, report.clone()));
+        let sender = manager
+            .attachment(CLIENT_MESSAGE_ID)
+            .and_then(|attachment| attachment.downcast::<ClientInfo>().ok())
+            .expect("the message came without its client");
+        assert_eq!(*sender, client());
         assert!(manager.try_claim(Some(CLIENT_MESSAGE_ID)).is_none());
 
         // Once the callback is gone, the messages are logged again.
         manager.set_register(CLIENT_MESSAGE_ID, false, false);
-        manager.client_message(report);
+        manager.client_message(&client(), report);
         let (id, _, _) = next(&manager, None);
         assert_eq!(id, LOGGING_ID);
         assert!(manager.try_claim(Some(LOGGING_ID)).is_none());
@@ -885,13 +909,13 @@ mod tests {
         manager.set_register(LOGGING_ID, true, false);
         let logged = |text: &str| {
             let report = serialize::<String, 32>(&text.to_string()).unwrap();
-            manager.client_message(report.into_bytes());
+            manager.client_message(&client(), report.into_bytes());
             let (id, logged, _) = next(&manager, None);
             assert_eq!(id, LOGGING_ID);
             let (_, used) = deserialize_value::<u8>(&logged).unwrap();
             let (text, _) = deserialize_value::<String>(&logged[used..]).unwrap();
             manager.release(LOGGING_ID);
-            text.strip_prefix("the client reported: ")
+            text.strip_prefix("the client 127.0.0.1:5000 (active) reported: ")
                 .unwrap()
                 .to_owned()
         };
@@ -906,7 +930,7 @@ mod tests {
 
         manager.set_register(CLIENT_MESSAGE_ID, true, false);
         let report = serialize::<String, 32>(&long).unwrap().into_bytes();
-        manager.client_message(report.clone());
+        manager.client_message(&client(), report.clone());
         let (id, delivered, _) = next(&manager, None);
         assert_eq!((id, delivered), (CLIENT_MESSAGE_ID, report));
     }

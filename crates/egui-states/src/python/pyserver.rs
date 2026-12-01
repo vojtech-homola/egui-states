@@ -25,7 +25,7 @@ use crate::file_transfer::engine::Engine;
 use crate::protocol::cut_failure_message;
 use crate::protocol::data::header_type_id;
 use crate::protocol::request::RequestFailure;
-use crate::python::pyadmission::PyConnectRequest;
+use crate::python::pyadmission::{PyClientInfo, PyConnectRequest};
 use crate::python::value_parsing::{ValueCreator, ValueParser};
 use crate::python::{
     pydata::{contiguous_bytes, data_buffer, data_slice},
@@ -35,7 +35,7 @@ use crate::python::{
     pytypes::{PyObjectClass, PyObjectType},
 };
 use crate::server_core::admission::{
-    AdmissionSettings, ClientPolicy, DEFAULT_CONNECT_REQUEST_TIMEOUT, Request,
+    AdmissionSettings, ClientInfo, ClientPolicy, DEFAULT_CONNECT_REQUEST_TIMEOUT, Request,
 };
 use crate::server_core::file_transfer::{TransferEndpoint, finished_transfer};
 use crate::server_core::http::web::{LoadError, WebSite};
@@ -422,7 +422,8 @@ impl StateServerCore {
         // register reserved signal types
         let logging_object_type = PyObjectType::Tuple(vec![PyObjectType::U8, PyObjectType::String]);
         types.insert(signals::LOGGING_ID, logging_object_type);
-        types.insert(signals::ON_CONNECT_ID, PyObjectType::String);
+        // The client of these events comes as attachment; see `client_event`.
+        types.insert(signals::ON_CONNECT_ID, PyObjectType::Empty);
         types.insert(signals::ON_DISCONNECT_ID, PyObjectType::Empty);
         types.insert(signals::CLIENT_MESSAGE_ID, PyObjectType::String);
         types.insert(signals::ON_CONNECT_REQUEST_ID, PyObjectType::Empty);
@@ -585,8 +586,21 @@ impl StateServerCore {
         self.server.read().is_connected()
     }
 
-    fn disconnect_client(&self) {
-        self.server.read().disconnect_client();
+    /// Disconnects the connected client, or with `serial` only the client
+    /// of that connection, if it is still connected.
+    #[pyo3(signature = (serial=None))]
+    fn disconnect_client(&self, serial: Option<u64>) {
+        self.server.read().disconnect_client(serial);
+    }
+
+    /// The connected clients.
+    fn clients(&self) -> Vec<PyClientInfo> {
+        self.server
+            .read()
+            .clients()
+            .into_iter()
+            .map(PyClientInfo::new)
+            .collect()
     }
 
     fn start_web(&self, py: Python) -> PyResult<()> {
@@ -2324,6 +2338,15 @@ impl StateServerCore {
         let (engine, _) = self.transfer_endpoint(value_id, false)?;
         engine.set_receiver(value_id, present);
         Ok(())
+    }
+
+    /// The client of the server event `id` whose callbacks are running:
+    /// a connect, a disconnect or a client message; `None` outside of them.
+    fn client_event(&self, id: u64) -> Option<PyClientInfo> {
+        self.signals
+            .attachment(id)
+            .and_then(|attachment| attachment.downcast::<ClientInfo>().ok())
+            .map(|client| PyClientInfo::new((*client).clone()))
     }
 
     /// The connect request the connect-request callbacks are running for;

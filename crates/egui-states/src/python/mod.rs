@@ -19,6 +19,7 @@ pub fn init_module(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<pytransfer::PyTransferHandle>()?;
     m.add_class::<pytransfer::PyTransferOffer>()?;
     m.add_class::<pyadmission::PyConnectRequest>()?;
+    m.add_class::<pyadmission::PyClientInfo>()?;
 
     m.add("u8", pytypes::U8)?;
     m.add("u16", pytypes::U16)?;
