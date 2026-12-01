@@ -1,5 +1,53 @@
 //! Failure containment for tests of potentially blocking native operations.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::event::Event;
+
+/// A pause a test arms at a point of the code under test, to run something
+/// of its own at exactly that point.
+pub(crate) struct Pause {
+    armed: AtomicBool,
+    /// Set when the code reached the pause.
+    pub(crate) reached: Event,
+    /// The code goes on once it is set.
+    pub(crate) release: Event,
+}
+
+impl Default for Pause {
+    fn default() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            reached: Event::new(),
+            release: Event::new(),
+        }
+    }
+}
+
+impl Pause {
+    /// Makes the next pass pause.
+    pub(crate) fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Pauses once while armed.
+    pub(crate) fn pause(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.reached.set();
+            self.release.wait();
+        }
+    }
+
+    /// Pauses a task once while armed.
+    #[cfg(any(feature = "server", feature = "python"))]
+    pub(crate) async fn pause_async(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.reached.set();
+            self.release.wait_async().await;
+        }
+    }
+}
+
 pub(crate) fn isolated() -> bool {
     let name = std::thread::current().name().unwrap().to_owned();
     if std::env::var("EGUI_TEST_CHILD").as_deref() == Ok(&name) {

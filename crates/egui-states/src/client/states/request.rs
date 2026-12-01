@@ -103,6 +103,9 @@ struct Inner<Resp> {
     /// The error of the `Failed` status, set before the status is stored and
     /// cleared after the status left `Failed`.
     error: Mutex<Option<RequestError>>,
+    /// Pauses a send between its reads of the role and of the connection.
+    #[cfg(test)]
+    gap: crate::test_support::Pause,
 }
 
 impl<Resp> Inner<Resp> {
@@ -188,6 +191,8 @@ impl<Req, Resp> Request<Req, Resp> {
                     number: 0,
                 }),
                 error: Mutex::new(None),
+                #[cfg(test)]
+                gap: Default::default(),
             }),
             phantom: PhantomData,
         }
@@ -344,12 +349,21 @@ impl<Req: Serialize, Resp> Request<Req, Resp> {
             }
             slot.answer = None;
             slot.number = slot.number.wrapping_add(1);
-            if self.inner.sender.is_passive() {
+            // The connection first: the connection task publishes one only
+            // after it recorded the role the server granted for it, so a
+            // send that sees a connection reads that connection's role. Read
+            // the other way round, an active role of an earlier connection
+            // could pair with a passive one, which drops the message.
+            let connected = self.inner.connected.load(Ordering::SeqCst);
+            #[cfg(test)]
+            self.inner.gap.pause();
+            let passive = self.inner.sender.is_passive();
+            if passive {
                 self.inner.set_failed(RequestError::Passive);
             } else if let Err(error) = check_value_size(&self.inner.name, data.len()) {
                 log::warn!(target: crate::LOG_TARGET, "{error}, the request was not sent");
                 self.inner.set_failed(RequestError::TooLarge);
-            } else if !self.inner.connected.load(Ordering::SeqCst) {
+            } else if !connected {
                 self.inner.set_failed(RequestError::NotConnected);
             } else {
                 self.inner.sender.send(ChannelMessage::Request(
@@ -797,5 +811,39 @@ mod tests {
             f.rx.try_recv().is_err(),
             "a passive client queued a request"
         );
+    }
+
+    /// A send that read the role of an earlier, active connection must not
+    /// go out on a passive connection that was granted meanwhile: the
+    /// passive client drops the message, and the request would stay pending
+    /// until the connection ends.
+    #[test]
+    fn a_send_racing_a_passive_grant_is_not_left_pending() {
+        let (sender, mut rx) = MessageSender::new();
+        sender.role().grant(crate::protocol::Role::Active);
+        let connected = Arc::new(AtomicBool::new(false));
+        let request: Request<String, u32> = Request::new(
+            "root.request".into(),
+            40,
+            7,
+            9,
+            sender.clone(),
+            connected.clone(),
+            egui::Context::default(),
+        );
+        request.inner.gap.arm();
+        let sending = {
+            let request = request.clone();
+            std::thread::spawn(move || request.send("question"))
+        };
+        request.inner.gap.reached.wait();
+        // The next connection is passive: its grant comes before it is
+        // published.
+        sender.role().grant(crate::protocol::Role::Passive);
+        connected.store(true, Ordering::SeqCst);
+        request.inner.gap.release.set();
+        assert!(sending.join().unwrap());
+        assert_ne!(request.status(), RequestStatus::Pending);
+        assert!(rx.try_recv().is_err(), "the request was queued");
     }
 }

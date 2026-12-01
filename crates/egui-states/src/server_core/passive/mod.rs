@@ -98,48 +98,7 @@ pub(crate) const TAKE_CONTROL_LIMIT: usize = 4096;
 /// A pause a test arms in a producer, between its check whether a passive
 /// connection is registered and its storage lock: the encoding gap.
 #[cfg(test)]
-pub(crate) struct GapHook {
-    armed: AtomicBool,
-    /// Set when the producer reached the pause.
-    pub(crate) reached: Event,
-    /// The producer goes on once it is set.
-    pub(crate) release: Event,
-}
-
-#[cfg(test)]
-impl Default for GapHook {
-    fn default() -> Self {
-        Self {
-            armed: AtomicBool::new(false),
-            reached: Event::new(),
-            release: Event::new(),
-        }
-    }
-}
-
-#[cfg(test)]
-impl GapHook {
-    /// Makes the next producer pause.
-    pub(crate) fn arm(&self) {
-        self.armed.store(true, Ordering::Release);
-    }
-
-    /// Pauses once while armed.
-    pub(crate) fn pause(&self) {
-        if self.armed.swap(false, Ordering::AcqRel) {
-            self.reached.set();
-            self.release.wait();
-        }
-    }
-
-    /// Pauses a task once while armed.
-    pub(crate) async fn pause_async(&self) {
-        if self.armed.swap(false, Ordering::AcqRel) {
-            self.reached.set();
-            self.release.wait_async().await;
-        }
-    }
-}
+pub(crate) use crate::test_support::Pause as GapHook;
 
 /// How the thread of a passive connection serves a state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

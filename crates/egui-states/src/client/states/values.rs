@@ -182,6 +182,9 @@ struct Shared<V> {
     type_id: u32,
     value: V,
     sender: MessageSender,
+    /// Pauses a write right before it takes the value's lock.
+    #[cfg(test)]
+    gap: crate::test_support::Pause,
 }
 
 impl<V> Shared<V> {
@@ -192,6 +195,8 @@ impl<V> Shared<V> {
             type_id,
             value,
             sender,
+            #[cfg(test)]
+            gap: Default::default(),
         })
     }
 }
@@ -280,7 +285,18 @@ where
         if self.shared.sender.is_passive() {
             return f(&mut self.get());
         }
+        #[cfg(test)]
+        self.shared.gap.pause();
         let mut w = self.shared.value.write();
+        // Checked again under the lock: the connection task records a
+        // passive grant before it stores the server's value under this
+        // lock, so a write that gets the lock after that store sees the
+        // grant, and one that got it before is overwritten by the store.
+        if self.shared.sender.is_passive() {
+            let mut copy = w.clone();
+            drop(w);
+            return f(&mut copy);
+        }
         let result = f(&mut w);
         if result.changed() {
             self.write_inner(&*w, signal);
@@ -348,7 +364,13 @@ where
             return;
         }
 
+        #[cfg(test)]
+        self.shared.gap.pause();
         let mut w = self.shared.value.write();
+        // Checked again under the lock; see `Self::write_with`.
+        if self.shared.sender.is_passive() {
+            return;
+        }
         self.shared.sender.send(ChannelMessage::Value(
             self.shared.id,
             self.shared.type_id,
@@ -497,9 +519,17 @@ where
         }
 
         let message = ChannelMessage::Value(self.shared.id, self.shared.type_id, signal, data);
-        self.shared
-            .value
-            .update(value, || self.shared.sender.send(message));
+        #[cfg(test)]
+        self.shared.gap.pause();
+        // The role is checked again under the update's lock, which orders
+        // this write against the server's values; see `Value::write_with`.
+        self.shared.value.update_if(value, || {
+            let active = !self.shared.sender.is_passive();
+            if active {
+                self.shared.sender.send(message);
+            }
+            active
+        });
     }
 
     /// Atomically replaces the value and sends it without signaling.
@@ -1304,6 +1334,51 @@ mod tests {
 
         signal.emit(12);
         assert!(rx.try_recv().is_err(), "a passive client queued a message");
+    }
+
+    /// A write that started while the client still asked for the active
+    /// role must not land after the passive grant and the server's value:
+    /// the viewer would show a value the server never had.
+    #[test]
+    fn a_write_racing_the_passive_grant_changes_nothing() {
+        type Write = fn(&Value<i32>, &ValueAtomic<i32>);
+        let writes: [(&str, Write); 4] = [
+            ("set", |value, _| value.set(5)),
+            ("write", |value, _| {
+                value.write(|v| {
+                    *v = 5;
+                    true
+                });
+            }),
+            ("edit", |value, _| {
+                value.edit(|v| *v = 5);
+            }),
+            ("atomic set", |_, atomic| atomic.set(5)),
+        ];
+        for (name, write) in writes {
+            let (sender, _rx) = MessageSender::new();
+            let value: Value<i32> = Value::new("value".into(), 31, 7, 0, sender.clone());
+            let atomic = ValueAtomic::new("atomic".into(), 32, 7, 0i32, sender.clone());
+            let gap = match name {
+                "atomic set" => &atomic.shared.gap,
+                _ => &value.shared.gap,
+            };
+            gap.arm();
+            let writer = {
+                let (value, atomic) = (value.clone(), atomic.clone());
+                std::thread::spawn(move || write(&value, &atomic))
+            };
+            gap.reached.wait();
+            // The grant, then the synchronization, as the receive task
+            // applies them.
+            sender.role().grant(crate::protocol::Role::Passive);
+            let synced = postcard::to_stdvec(&1i32).unwrap();
+            value.update_value(7, &synced).unwrap();
+            atomic.update_value(7, &synced).unwrap();
+            gap.release.set();
+            writer.join().unwrap();
+            assert_eq!((value.get(), atomic.get()), (1, 1), "{name}");
+        }
     }
 }
 
