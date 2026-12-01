@@ -133,8 +133,8 @@ viewer's screen with nothing to correct it.
 
 Dropped writes are silent on the client. The server enforces the role by
 itself: it drops a write that arrives on a passive connection and logs a
-warning for the first one of each kind on a connection, the later ones at
-debug level. Disabling the widgets is the application's job, one check of
+warning for the first one of each kind on a connection; the later ones are
+counted and their number is logged once, when the connection ends. Disabling the widgets is the application's job, one check of
 `client.role()` at the top of the UI; without it the widgets snap back.
 
 ## How passive clients are synchronized

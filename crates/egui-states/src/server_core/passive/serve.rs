@@ -95,6 +95,13 @@ struct Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         self.hub.leave(&self.conn);
+        let dropped = self.conn.dropped();
+        if dropped > 0 {
+            self.signals.warning(format_args!(
+                "dropped {dropped} more messages a passive client may not send from the passive client {}",
+                self.conn.info().address()
+            ));
+        }
         if self.conn.announced.load(Ordering::Acquire) {
             let info = self.conn.info();
             self.signals.info(format_args!(
@@ -420,7 +427,10 @@ async fn read<S: FrameSource>(
 }
 
 /// Reports a message a passive client must not send: the first of each
-/// kind on a connection as a warning, later ones at debug level.
+/// kind on a connection as a warning. Later ones are only counted and
+/// reported once, when the connection ends: one frame can hold millions of
+/// small messages, and a log record each would flood the log and the
+/// queue of its consumer.
 fn dropped(conn: &PassiveConn, signals: &SignalsManager, message: &ClientMessage) {
     let (kind, name) = match message {
         ClientMessage::Value(..) => (0, "a value change"),
@@ -435,13 +445,10 @@ fn dropped(conn: &PassiveConn, signals: &SignalsManager, message: &ClientMessage
         ClientMessage::Handshake(..) | ClientMessage::Join(..) => (7, "a handshake"),
         ClientMessage::Message(_) => return,
     };
-    let address = conn.info().address();
-    match conn.first_dropped(kind) {
-        true => signals.warning(format_args!(
-            "dropped {name} from the passive client {address}; later ones are logged at debug level"
-        )),
-        false => signals.debug(format_args!(
-            "dropped {name} from the passive client {address}"
-        )),
+    if conn.first_dropped(kind) {
+        signals.warning(format_args!(
+            "dropped {name} from the passive client {}; later ones are counted",
+            conn.info().address()
+        ));
     }
 }

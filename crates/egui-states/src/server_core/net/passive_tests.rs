@@ -805,11 +805,13 @@ fn a_passive_client_leaving_mid_frame_touches_nothing_of_the_active_one() {
 }
 
 /// What a passive client sends besides error reports is dropped; the first
-/// of each kind is a warning naming the client, repeats are debug messages.
-/// Its error reports reach the client-message callbacks.
+/// of each kind is a warning naming the client, repeats are only counted and
+/// reported once, when the connection ends, however many there are. Its
+/// error reports reach the client-message callbacks.
 #[test]
 fn writes_of_a_passive_client_are_dropped_and_warned_once_per_kind() {
     block_on(async {
+        const FRAMES: usize = 500;
         let (server, connector) = PassiveServer::start(1, None, |_, _, _| Vec::new());
         let mut client = connect_passive(&connector);
         let Some(Outgoing::Binary(_)) = client.frames.recv().await else {
@@ -824,7 +826,7 @@ fn writes_of_a_passive_client_are_dropped_and_warned_once_per_kind() {
         ] {
             writes.extend(postcard::to_stdvec(&header).unwrap());
         }
-        for _ in 0..2 {
+        for _ in 0..FRAMES {
             client
                 .send
                 .send(Incoming::Binary(writes.clone().into()))
@@ -848,16 +850,24 @@ fn writes_of_a_passive_client_are_dropped_and_warned_once_per_kind() {
                 == 4)
             .await
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.hub.count(), 1);
+        drop(client);
+        assert!(until(DEADLINE, || server.hub.count() == 0).await);
+        let later = 4 * (FRAMES - 1);
+        assert!(
+            until(DEADLINE, || server
+                .recorded
+                .logged(2, &format!("dropped {later} more messages"))
+                == 1)
+            .await,
+            "{:?}",
+            server.recorded.events()
+        );
+        assert_eq!(server.recorded.logged(0, "dropped"), 0);
         assert_eq!(
             server.recorded.logged(2, "from the passive client memory"),
-            4
+            5
         );
-        assert_eq!(
-            server.recorded.logged(0, "from the passive client memory"),
-            4
-        );
-        assert_eq!(server.hub.count(), 1);
         server.stop().await;
     });
 }

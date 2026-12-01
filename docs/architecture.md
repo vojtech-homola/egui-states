@@ -599,10 +599,14 @@ so a viewer that does not read cannot hold up `disconnect_client` or `stop`.
 panics; a thread that never started queues neither.
 
 What a passive client sends is read only for its error reports, which reach
-`on_client_message`. Anything else is dropped: the first of each kind is
-logged as a warning naming the client, the rest at debug level. The client
-already sends nothing else on a passive connection, so this only catches a
-client that misbehaves.
+`on_client_message`, as the active client's do: one callback, or one
+warning without a callback, per report. Anything else is dropped: the first
+of each kind is logged as a warning naming the client; the rest are only
+counted, and their number is logged once, when the connection ends, so a
+client that sends millions of them in one frame cannot flood the log or the
+queue of a log consumer. The connection stays open. The client already
+sends nothing else on a passive connection, so this only catches a client
+that misbehaves.
 
 None of this touches the active path. The active session writes as before,
 its serializer loop has no check per message, and "server wins" of

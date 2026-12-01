@@ -272,6 +272,9 @@ pub(crate) struct PassiveConn {
     pub(crate) announced: AtomicBool,
     /// The kinds of dropped client writes already logged as a warning.
     warned: AtomicU32,
+    /// Dropped client writes of a kind already logged: counted, and
+    /// reported once when the connection ends.
+    dropped: AtomicU64,
 }
 
 impl PassiveConn {
@@ -301,6 +304,7 @@ impl PassiveConn {
             admitted: Event::new(),
             announced: AtomicBool::new(false),
             warned: AtomicU32::new(0),
+            dropped: AtomicU64::new(0),
         }
     }
 
@@ -341,10 +345,19 @@ impl PassiveConn {
     }
 
     /// Records that a client write of `kind` was dropped; returns whether it
-    /// is the first of its kind on this connection.
+    /// is the first of its kind on this connection. Later ones are counted.
     pub(crate) fn first_dropped(&self, kind: u32) -> bool {
         let bit = 1 << kind;
-        self.warned.fetch_or(bit, Ordering::Relaxed) & bit == 0
+        let first = self.warned.fetch_or(bit, Ordering::Relaxed) & bit == 0;
+        if !first {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        first
+    }
+
+    /// The dropped client writes that were not the first of their kind.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Whether any entry may have work.
