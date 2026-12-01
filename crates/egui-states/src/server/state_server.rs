@@ -136,7 +136,9 @@ impl StateServer {
     ///
     /// Returns an error if the heartbeat timeout is zero, the web page path
     /// cannot be made absolute (for example because it is empty), an allowed origin
-    /// is malformed, or the connect request timeout is zero. With TLS, it also
+    /// is malformed, the connect request timeout is zero, or the client policy
+    /// is [`ClientPolicy::Passive`](super::ClientPolicy::Passive) while
+    /// [`ServerOptions::max_passive_clients`] is 0. With TLS, it also
     /// fails if only one of the certificate and key is given, either is given
     /// without [`ServerOptions::tls`], a file cannot be read or holds no valid
     /// PEM certificate or unencrypted key, the key does not belong to the
@@ -243,10 +245,11 @@ impl StateServer {
 
     /// Disconnects a client while leaving the server running.
     ///
-    /// `None` disconnects the connected client. `Some(client)` disconnects
-    /// that client if it is still connected; a client that has left already,
-    /// also one kept from before a [`Self::stop`], is ignored. The client
-    /// reports `CloseReason::ClosedByServer`.
+    /// `None` disconnects the active client. `Some(client)` disconnects that
+    /// client, active or passive, if it is still connected; a client that has
+    /// left already, also one kept from before a [`Self::stop`], or one of
+    /// another server, is ignored. The client reports
+    /// `CloseReason::ClosedByServer`.
     pub fn disconnect_client(&self, client: Option<&ClientInfo>) {
         self.inner
             .server
@@ -254,8 +257,9 @@ impl StateServer {
             .disconnect_client(client.map(ClientInfo::serial));
     }
 
-    /// Returns the connected clients: the one client while
-    /// [`Self::is_connected`] is `true`, none otherwise.
+    /// Returns the connected clients: the active client first, while
+    /// [`Self::is_connected`] is `true`, then the passive clients in the
+    /// order they joined.
     pub fn clients(&self) -> Vec<ClientInfo> {
         self.inner.server.read().clients()
     }
@@ -274,7 +278,9 @@ impl StateServer {
         self.inner.server.read().is_running()
     }
 
-    /// Returns whether a client is connected.
+    /// Returns whether the active client is connected. Passive clients do
+    /// not count: with only passive clients this is `false`, and a set waits
+    /// for nobody.
     pub fn is_connected(&self) -> bool {
         self.inner.server.read().is_connected()
     }
@@ -373,10 +379,16 @@ impl StateServer {
             .map_err(|_| ServerError::new("failed to send update"))
     }
 
-    /// Registers a callback receiving the client that connected.
+    /// Registers a callback receiving the client that connected, active or
+    /// passive.
     ///
-    /// It runs once the client's initial synchronization is queued, not when
-    /// it has arrived, and before the matching [`Self::on_disconnect`].
+    /// For the active client it runs once the client's initial
+    /// synchronization is queued, not when it has arrived; for a passive
+    /// client once it is admitted, before its first synchronization is sent.
+    /// The connect and disconnect callbacks run one at a time, in the order
+    /// the clients came and went, also with several callback workers, so a
+    /// client's connect callback has returned before its
+    /// [`Self::on_disconnect`] callback starts.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
@@ -387,7 +399,11 @@ impl StateServer {
         self.add_client_callback(ON_CONNECT_ID, Location::caller(), callback)
     }
 
-    /// Registers a callback receiving the client that disconnected.
+    /// Registers a callback receiving the client that disconnected, active or
+    /// passive.
+    ///
+    /// It runs after the client's [`Self::on_connect`] callback has returned;
+    /// see there.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
@@ -418,14 +434,19 @@ impl StateServer {
     /// Registers the callback that decides whether a client may connect.
     ///
     /// The server asks it for every client that passed the handshake,
-    /// whether or not another client is connected, instead of applying
-    /// [`ServerOptions::client_policy`](super::ServerOptions::client_policy).
-    /// Returning `true` lets the client in, replacing the connected one;
-    /// `false` refuses it, and the client reports `CloseReason::Refused`.
+    /// passive ones included and whether or not other clients are
+    /// connected, instead of applying
+    /// [`ServerOptions::client_policy`](super::ServerOptions::client_policy);
+    /// [`ConnectRequest::role`] is the role the client asks for. Returning
+    /// `true` lets the client in, in that role: as the active client,
+    /// replacing the active one, or as a passive client while
+    /// [`ServerOptions::max_passive_clients`](super::ServerOptions::max_passive_clients)
+    /// allows, otherwise it is refused as `CloseReason::Full`. `false`
+    /// refuses it, and the client reports `CloseReason::Refused`.
     ///
     /// The callback runs on a signal worker and may block, for example to ask
-    /// the user of the connected client. Requests are decided one at a time;
-    /// meanwhile the client waits and the connected client is unaffected. A
+    /// the user of the active client. Requests are decided one at a time;
+    /// meanwhile the client waits and the connected clients are unaffected. A
     /// request not answered within
     /// [`ServerOptions::connect_request_timeout`](super::ServerOptions::connect_request_timeout)
     /// is refused, which is logged as an error, and its answer ignored; check

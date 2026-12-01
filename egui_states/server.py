@@ -436,10 +436,10 @@ class StateServerBase[T: StatesBase]:
         """Disconnect a client while leaving the server running.
 
         Args:
-            client (ClientInfo | None, optional): The client to disconnect if
-                it is still connected, or ``None`` for the connected client. A
-                client that has left already, also one from before a
-                :meth:`stop`, is ignored.
+            client (ClientInfo | None, optional): The client to disconnect,
+                active or passive, if it is still connected, or ``None`` for
+                the active client. A client that has left already, also one
+                from before a :meth:`stop` or of another server, is ignored.
         """
         self._server.disconnect_client(None if client is None else client._info.serial())
 
@@ -447,8 +447,9 @@ class StateServerBase[T: StatesBase]:
         """Return the connected clients.
 
         Returns:
-            list[ClientInfo]: The connected client while :meth:`is_connected`
-            is ``True``, otherwise an empty list.
+            list[ClientInfo]: The active client first, while
+            :meth:`is_connected` is ``True``, then the passive clients in the
+            order they joined.
         """
         return [ClientInfo(info) for info in self._server.clients()]
 
@@ -461,10 +462,13 @@ class StateServerBase[T: StatesBase]:
         return self._server.is_running()
 
     def is_connected(self) -> bool:
-        """Return whether a client is connected.
+        """Return whether the active client is connected.
+
+        Passive clients do not count: with only passive clients this is
+        ``False``, and a set waits for nobody.
 
         Returns:
-            bool: Whether a client is connected.
+            bool: Whether the active client is connected.
         """
         return self._server.is_connected()
 
@@ -579,8 +583,13 @@ class StateServerBase[T: StatesBase]:
     def on_connect[F: Callable[[ClientInfo], Any] | None](self, func: F) -> F:
         """Replace the callback invoked when a client connects.
 
-        It runs once the client's initial synchronization is queued, not when
-        it has arrived, and before the matching :meth:`on_disconnect`.
+        It runs for the active client and for passive ones. For the active
+        client it runs once its initial synchronization is queued, not when
+        it has arrived; for a passive client once it is admitted, before its
+        first synchronization is sent. The connect and disconnect callbacks
+        run one at a time, in the order the clients came and went, so a
+        client's connect callback has returned before its
+        :meth:`on_disconnect` callback starts.
 
         Args:
             func (Callable[[ClientInfo], Any] | None): Callback receiving the
@@ -596,6 +605,9 @@ class StateServerBase[T: StatesBase]:
 
     def on_disconnect[F: Callable[[ClientInfo], Any] | None](self, func: F) -> F:
         """Replace the callback invoked when a client disconnects.
+
+        It runs for the active client and for passive ones, after the
+        client's :meth:`on_connect` callback has returned.
 
         Args:
             func (Callable[[ClientInfo], Any] | None): Callback receiving the
@@ -652,18 +664,22 @@ class StateServerBase[T: StatesBase]:
     def on_connect_request[F: Callable[[ConnectRequest], bool] | None](self, func: F) -> F:
         """Replace the callback that decides whether a client may connect.
 
-        The server asks it for every client that passed the handshake, whether
-        or not another client is connected, instead of applying
-        ``client_policy``. Returning ``True`` lets the client in, replacing the
-        connected one; ``False`` refuses it, and the client learns that it
-        was refused. A callback that raises refuses the client and reports
-        the exception to the error handler.
+        The server asks it for every client that passed the handshake,
+        passive ones included and whether or not other clients are
+        connected, instead of applying ``client_policy``;
+        :attr:`ConnectRequest.role` is the role the client asks for.
+        Returning ``True`` lets the client in, in that role: as the active
+        client, replacing the active one, or as a passive client while
+        ``max_passive_clients`` allows, otherwise it is refused as full.
+        ``False`` refuses it, and the client learns that it was refused. A
+        callback that raises refuses the client and reports the exception to
+        the error handler.
 
         The callback runs on a callback worker and may block, for example to
-        ask the user of the connected client; it then occupies that worker,
-        so keep ``signals_workers`` at two or more for the user's answer to
+        ask the user of the active client; it then occupies that worker, so
+        keep ``signals_workers`` at two or more for the user's answer to
         arrive. Requests are decided one at a time; meanwhile the client waits
-        and the connected client is unaffected. A request not answered within
+        and the connected clients are unaffected. A request not answered within
         ``connect_request_timeout`` is refused, which is logged as an error,
         and its answer ignored; check :meth:`ConnectRequest.is_pending` to
         stop waiting early. While the callback blocks, the requests behind it

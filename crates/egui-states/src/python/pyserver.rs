@@ -585,18 +585,20 @@ impl StateServerCore {
         py.detach(|| self.server.read().is_running())
     }
 
+    /// Whether the active client is connected.
     fn is_connected(&self) -> bool {
         self.server.read().is_connected()
     }
 
-    /// Disconnects the connected client, or with `serial` only the client
-    /// of that connection, if it is still connected.
+    /// Disconnects the active client, or with `serial` only the client of
+    /// that connection, active or passive, if it is still connected.
     #[pyo3(signature = (serial=None))]
     fn disconnect_client(&self, serial: Option<u64>) {
         self.server.read().disconnect_client(serial);
     }
 
-    /// The connected clients.
+    /// The connected clients: the active one first, then the passive ones in
+    /// the order they joined.
     fn clients(&self) -> Vec<PyClientInfo> {
         self.server
             .read()

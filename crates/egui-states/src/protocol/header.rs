@@ -43,9 +43,11 @@ pub(crate) enum ServerHeader {
     /// other message; it does not mean the client is accepted.
     ConnectPending(u32),
     /// The server's heartbeat timeout in milliseconds: a client that receives
-    /// nothing for this long treats the connection as lost. Follows
-    /// [`ServerHeader::TransferLimits`] when the heartbeat is on; without it
-    /// the client waits for the server indefinitely.
+    /// nothing for this long treats the connection as lost. Sent in the first
+    /// frame of a connection when the heartbeat is on: after
+    /// [`ServerHeader::TransferLimits`] to an active client, right after
+    /// [`ServerHeader::Role`] to a passive one, which gets no transfer
+    /// limits. Without it the client waits for the server indefinitely.
     Heartbeat(u32),
     /// Sent when the server had nothing else to send for a heartbeat
     /// interval, so that the client keeps hearing from it.

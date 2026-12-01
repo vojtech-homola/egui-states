@@ -736,8 +736,6 @@ impl Server {
         }
     }
 
-    /// The connected clients. It lists a client exactly while
-    /// [`Self::is_connected`] holds.
     /// The counters of the passive connections, or `None` when the server
     /// admits no passive client.
     #[cfg(any(all(test, feature = "client"), feature = "bench"))]
@@ -747,6 +745,9 @@ impl Server {
         self.hub.as_ref().map(|hub| hub.stats.counts())
     }
 
+    /// The connected clients: the active one first, exactly while
+    /// [`Self::is_connected`] holds, then the passive ones in the order they
+    /// joined.
     pub(crate) fn clients(&self) -> Vec<ClientInfo> {
         let mut clients = session::seated(&self.seat, &self.connected);
         if let Some(hub) = &self.hub {
@@ -786,6 +787,8 @@ impl Server {
         }
     }
 
+    /// Whether the active client is connected; passive clients do not
+    /// count.
     pub(crate) fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }
