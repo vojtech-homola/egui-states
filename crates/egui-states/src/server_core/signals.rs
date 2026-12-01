@@ -25,6 +25,18 @@ pub(crate) const CLIENT_MESSAGE_ID: u64 = 3;
 /// A client asks to connect; the change carries the request as attachment.
 pub(crate) const ON_CONNECT_REQUEST_ID: u64 = 4;
 
+/// The id whose callbacks `id` is delivered in turn with: connects and
+/// disconnects form one stream, so the disconnect of a client never runs
+/// before or alongside its connect, whichever worker takes it. Every other
+/// id is a stream of its own.
+#[inline]
+fn lane(id: u64) -> u64 {
+    match id {
+        ON_DISCONNECT_ID => ON_CONNECT_ID,
+        id => id,
+    }
+}
+
 /// Characters of a client's message logged without a callback, the ellipsis
 /// that marks the cut included.
 const MAX_CLIENT_MESSAGE: usize = 300;
@@ -56,7 +68,9 @@ struct ChangedInner {
     /// change. Entries beyond that are stale (left behind by `set_to_single` or by a
     /// drained queue); `get` drops them when it reaches them.
     indexes: Vec<u64>,
-    blocked_list: NoHashSet<u64>, // ids blocked by some thread
+    /// The lanes (see [`lane`]) a worker is delivering: an id is not handed
+    /// out while its lane is in here.
+    blocked_list: NoHashSet<u64>,
     /// The attachment of the change each blocked id is delivering. It goes
     /// when the id is released, so it lives exactly as long as the callbacks
     /// of its change run, whether or not one of them looks at it.
@@ -147,7 +161,7 @@ impl ChangedInner {
             },
         }
 
-        if !self.blocked_list.contains(&id) {
+        if !self.blocked_list.contains(&lane(id)) {
             event.set_one();
         }
         None
@@ -168,7 +182,7 @@ impl ChangedInner {
 
     /// Ends the delivery `id` was blocked for.
     fn release(&mut self, id: u64) {
-        self.blocked_list.remove(&id);
+        self.blocked_list.remove(&lane(id));
         self.delivering.remove(&id);
     }
 
@@ -196,7 +210,7 @@ impl ChangedInner {
         while pos < self.indexes.len() {
             let id = self.indexes[pos];
 
-            if self.blocked_list.contains(&id) {
+            if self.blocked_list.contains(&lane(id)) {
                 pos += 1;
                 continue;
             }
@@ -209,7 +223,7 @@ impl ChangedInner {
             };
 
             if let Some(change) = self.get_id(id) {
-                self.blocked_list.insert(id);
+                self.blocked_list.insert(lane(id));
                 if let Some(attachment) = change.attachment {
                     self.delivering.insert(id, attachment);
                 }
@@ -457,7 +471,9 @@ impl SignalsManager {
     /// as the claim. The returned id stays blocked for every other consumer
     /// until the caller passes it back here or to [`Self::release`], which it
     /// must do exactly once, so the callbacks of one state never run
-    /// concurrently.
+    /// concurrently. A connect and a disconnect block each other the same
+    /// way, so the server's client events run one at a time, in the order
+    /// they were queued.
     pub(crate) fn claim(&self, mut release: Option<u64>, deadline: Option<Instant>) -> Claim {
         loop {
             if self.closed.load(Ordering::Acquire) {
@@ -801,6 +817,46 @@ mod tests {
         );
         let (id, value, _) = next(&manager, Some(21));
         assert_eq!((id, value), (21, b("after reconnect")));
+    }
+
+    /// Connects and disconnects are one stream: while a worker runs the
+    /// callbacks of one, no other worker may take the next, or a client's
+    /// `on_disconnect` could run before or alongside its `on_connect`.
+    #[test]
+    fn connects_and_disconnects_are_delivered_one_at_a_time_in_order() {
+        let manager = SignalsManager::new();
+        manager.set_register(ON_CONNECT_ID, true, false);
+        manager.set_register(ON_DISCONNECT_ID, true, false);
+        let one = client();
+        let two = ClientInfo::new(8, "127.0.0.1:5001".into(), Role::Passive, String::new());
+        manager.on_connect(&one);
+        manager.on_connect(&two);
+        manager.on_disconnect(&two);
+        manager.on_disconnect(&one);
+
+        let mut order = Vec::new();
+        let mut last = None;
+        for _ in 0..4 {
+            let (id, _, _) = manager.try_claim(last).unwrap();
+            // A second worker finds nothing while this one delivers.
+            assert!(
+                manager.try_claim(None).is_none(),
+                "another worker took a client event while {id} is delivered"
+            );
+            let attachment = manager.attachment(id).unwrap();
+            let serial = attachment.downcast::<ClientInfo>().unwrap().serial();
+            order.push((id, serial));
+            last = Some(id);
+        }
+        assert_eq!(
+            order,
+            [
+                (ON_CONNECT_ID, 7),
+                (ON_CONNECT_ID, 8),
+                (ON_DISCONNECT_ID, 8),
+                (ON_DISCONNECT_ID, 7)
+            ]
+        );
     }
 
     /// Pins current behavior: a disconnect discards the client's pending changes

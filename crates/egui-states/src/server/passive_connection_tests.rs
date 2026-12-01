@@ -280,10 +280,17 @@ fn passive_clients_stay_when_the_active_one_is_replaced() {
         first.get_state() == ConnectionState::Disconnected
     });
     assert_eq!(first.last_reason(), Some(CloseReason::Replaced));
-    let mut events = [callbacks.next(), callbacks.next()];
-    events.sort_by_key(|(event, _)| *event);
-    assert_eq!(events[0].1.description(), "second");
-    assert_eq!(events[1].1.description(), "first");
+    // The replaced client's disconnect is queued before the new client's
+    // connect, and the callbacks run in that order.
+    let events = [callbacks.next(), callbacks.next()];
+    assert_eq!(
+        (events[0].0, events[0].1.description()),
+        ("disconnect", "first")
+    );
+    assert_eq!(
+        (events[1].0, events[1].1.description()),
+        ("connect", "second")
+    );
     assert!(callbacks.none_within(Duration::from_millis(300)));
 
     served.value.set(42).unwrap();
@@ -291,6 +298,132 @@ fn passive_clients_stay_when_the_active_one_is_replaced() {
         wait("passive value", || state.value.get() == 42);
         assert_eq!(client.get_state(), ConnectionState::Connected);
     }
+    served.server.stop();
+}
+
+/// What the connect and disconnect callbacks of a server did, in order: a
+/// connect logs its start and, once its gate lets it, its end.
+struct Gated {
+    log: Arc<Mutex<Vec<(&'static str, String)>>>,
+    /// The connect callback of the client described so waits for it.
+    gates: Arc<Mutex<HashMap<String, Arc<crate::event::Event>>>>,
+    _handles: [CallbackHandle; 2],
+}
+
+impl Gated {
+    fn record(server: &StateServer) -> Self {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let gates = Arc::new(Mutex::new(
+            HashMap::<String, Arc<crate::event::Event>>::new(),
+        ));
+        let (connects, connect_gates, disconnects) = (log.clone(), gates.clone(), log.clone());
+        let handles = [
+            server.on_connect(move |client| {
+                let name = client.description().to_owned();
+                connects.lock().push(("connect", name.clone()));
+                let gate = connect_gates.lock().get(&name).cloned();
+                if let Some(gate) = gate {
+                    gate.wait();
+                }
+                connects.lock().push(("connected", name));
+            }),
+            server.on_disconnect(move |client| {
+                disconnects
+                    .lock()
+                    .push(("disconnect", client.description().to_owned()));
+            }),
+        ];
+        Self {
+            log,
+            gates,
+            _handles: handles,
+        }
+    }
+
+    /// Makes the connect callback of `name` wait for the returned gate.
+    fn gate(&self, name: &str) -> Arc<crate::event::Event> {
+        let gate = Arc::new(crate::event::Event::new());
+        self.gates.lock().insert(name.to_owned(), gate.clone());
+        gate
+    }
+
+    fn has(&self, event: &str, name: &str) -> bool {
+        self.log
+            .lock()
+            .iter()
+            .any(|(logged, client)| *logged == event && client == name)
+    }
+
+    fn log(&self) -> Vec<(&'static str, String)> {
+        self.log.lock().clone()
+    }
+}
+
+/// With several callback workers, the disconnect callback of a client
+/// starts only once its connect callback has returned, also when a slow
+/// connect of another client holds a worker meanwhile.
+#[test]
+fn every_on_connect_returns_before_the_matching_on_disconnect() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let mut options = ServerOptions::new();
+    options.signal_workers = 3;
+    let served = serve(options, 2);
+    let callbacks = Gated::record(&served.server);
+
+    // One client, gone while its connect callback runs.
+    let gate = callbacks.gate("one");
+    let (_one, one) = connect(served.port, Role::Passive, "one");
+    wait("the connect of one", || callbacks.has("connect", "one"));
+    one.disconnect();
+    wait("one gone", || served.server.clients().is_empty());
+    thread::sleep(Duration::from_millis(200));
+    assert!(!callbacks.has("disconnect", "one"), "{:?}", callbacks.log());
+    gate.set();
+    wait("the disconnect of one", || {
+        callbacks.has("disconnect", "one")
+    });
+
+    // Two clients: the second comes and goes while the first one's connect
+    // callback runs.
+    let gate = callbacks.gate("two");
+    let (_two, two) = connect(served.port, Role::Passive, "two");
+    wait("the connect of two", || callbacks.has("connect", "two"));
+    let (_three, three) = connect(served.port, Role::Passive, "three");
+    three.disconnect();
+    wait("three gone", || served.server.clients().len() == 1);
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        !callbacks.has("disconnect", "three"),
+        "{:?}",
+        callbacks.log()
+    );
+    gate.set();
+    two.disconnect();
+    wait("the disconnect of two", || {
+        callbacks.has("disconnect", "two")
+    });
+
+    let log = callbacks.log();
+    let order = log
+        .iter()
+        .map(|(event, name)| (*event, name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        order,
+        [
+            ("connect", "one"),
+            ("connected", "one"),
+            ("disconnect", "one"),
+            ("connect", "two"),
+            ("connected", "two"),
+            ("connect", "three"),
+            ("connected", "three"),
+            ("disconnect", "three"),
+            ("disconnect", "two"),
+        ]
+    );
     served.server.stop();
 }
 

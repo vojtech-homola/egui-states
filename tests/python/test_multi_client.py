@@ -120,3 +120,70 @@ def test_passive_clients_are_listed_called_back_and_disconnected(request: pytest
         for probe in probes:
             probe.kill()
             probe.wait()
+
+
+def test_every_on_connect_returns_before_the_matching_on_disconnect(request: pytest.FixtureRequest) -> None:
+    """A disconnect callback waits for the connect callbacks queued before it.
+
+    The server runs three callback workers; a client that leaves while its
+    own connect callback, or another client's, still runs gets its disconnect
+    callback only after them.
+    """
+    server = StatesServer(max_passive_clients=2)
+    log: list[tuple[str, str]] = []
+    gates = {"one": threading.Event(), "two": threading.Event()}
+
+    def on_connect(client: ClientInfo) -> None:
+        log.append(("connect", client.description))
+        gate = gates.get(client.description)
+        if gate is not None:
+            gate.wait(10)
+        log.append(("connected", client.description))
+
+    server.on_connect(on_connect)
+    server.on_disconnect(lambda client: log.append(("disconnect", client.description)))
+    port = free_port()
+    server.start(port, (127, 0, 0, 1))
+    probes = {}
+    try:
+        # One client, gone while its connect callback runs.
+        probes["one"] = _probe(request, port, "passive", "one")
+        wait_until(lambda: ("connect", "one") in log, timeout=10)
+        probes["one"].kill()
+        wait_until(lambda: server.clients() == [], timeout=10)
+        time.sleep(0.2)
+        assert ("disconnect", "one") not in log
+        gates["one"].set()
+        wait_until(lambda: ("disconnect", "one") in log, timeout=10)
+
+        # Two clients: the second comes and goes while the first one's
+        # connect callback runs.
+        probes["two"] = _probe(request, port, "passive", "two")
+        wait_until(lambda: ("connect", "two") in log, timeout=10)
+        probes["three"] = _probe(request, port, "passive", "three")
+        wait_until(lambda: len(server.clients()) == 2, timeout=10)
+        probes["three"].kill()
+        wait_until(lambda: len(server.clients()) == 1, timeout=10)
+        time.sleep(0.2)
+        assert ("disconnect", "three") not in log
+        gates["two"].set()
+        probes["two"].kill()
+        wait_until(lambda: ("disconnect", "two") in log, timeout=10)
+        assert log == [
+            ("connect", "one"),
+            ("connected", "one"),
+            ("disconnect", "one"),
+            ("connect", "two"),
+            ("connected", "two"),
+            ("connect", "three"),
+            ("connected", "three"),
+            ("disconnect", "three"),
+            ("disconnect", "two"),
+        ]
+    finally:
+        for gate in gates.values():
+            gate.set()
+        server.stop()
+        for probe in probes.values():
+            probe.kill()
+            probe.wait()
