@@ -666,7 +666,8 @@ ui.add_enabled_ui(client.role() == Role::Active, |ui| {
 A viewer receives every state the active client receives: values, statics,
 collections, data, images and takes. On a link that keeps up it sees every
 change, as the active client does; the server encodes each change once and
-shares the bytes between the active client and the viewers. When the server
+shares the bytes between the active client and the viewers (a single-item
+change of a collection is copied once for the viewers). When the server
 changes a state faster than a viewer reads, the viewer skips to the newest
 content instead of falling behind, and a viewer never holds up the active
 client. Takes reach viewers in order but only best effort: a viewer that

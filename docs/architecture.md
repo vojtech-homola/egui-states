@@ -88,8 +88,11 @@ as a `CloseReason`.
 5. An active client: the connected one, if any, is closed with 4005, and the
    new one is synchronized. The first message of the accepted connection is
    `Role`, the role the server granted; the transfer limits, the heartbeat
-   timeout and the synchronization follow. The client records the granted
-   role before it applies any state message.
+   timeout and the synchronization follow. The connection's writer sends the
+   first three in its first frame, before anything of the shared queue, so a
+   producer that still saw the replaced client and queued after the queue
+   was cleared cannot get ahead of them. The client records the granted role
+   before it applies any state message.
 6. A passive client is handed to a thread of its own (see "Passive
    clients"), which sends `Role` and the heartbeat timeout first and then a
    snapshot of every state. If the thread cannot start, the client is closed
@@ -527,15 +530,16 @@ What a passive client still has to receive is an entry per state. Every
 producer marks the entries of every passive connection through its state's
 `Mirror`, under the storage lock right after storing its change, and wakes
 the passive threads whose connection had nothing pending. Without a
-registry the marks do nothing.
+registry the marks do nothing. Each entry also keeps in an atomic whether it
+waits for a snapshot; that flag only changes under the state's storage lock,
+so a mark that would change nothing on such an entry (an update, a flag)
+reads the atomic and skips the entry's lock.
 
 - **Encoded once.** A producer that sees a passive connection registered
-  encodes its change once and freezes it into `Bytes` that the active
-  client's queue and every entry share. Most producers encode before they
-  take any lock; an item change of a `VecState` or `MapState` is encoded
-  under the collection's lock, where its index is known, as the active
-  client's message always was. The active client gets the same bytes
-  (`SenderData::Shared`), and no copy is made per viewer. Without a passive connection nothing is shared, so the active
+  encodes its change once, before it takes any lock, and freezes it into
+  `Bytes` that the active client's queue and every entry share. The active
+  client gets the same bytes (`SenderData::Shared`), and no copy is made per
+  viewer. Without a passive connection nothing is shared, so the active
   path builds its messages as before. A producer that did not encode, also
   one that checked just before a viewer joined, passes nothing, and the
   entry asks for a snapshot instead.
@@ -544,18 +548,32 @@ registry the marks do nothing.
   replace, a removal of elements, an image update or a header change is
   queued after it. A set that keeps the stored header does not describe the
   content on its own and asks for a snapshot, as does a forced image update
-  without a header. Clears, resets and the small states (values, statics)
-  ask for a snapshot, which is as small as their message.
+  without a header. Clears and resets ask for a snapshot, which is as small
+  as their message. A split image update is one queued change for a viewer,
+  all its parts back to back, while the active client still gets one part
+  per acknowledgement.
+- **Values and statics.** A set, and an edit of the active client that the
+  server stores, asks for a snapshot. The viewer's thread clones the value
+  under its lock and encodes it after releasing it, so the producer's next
+  set waits for no encoding; a shared message per set was measured to cost
+  the active client more.
 - **Collections.** A change of one item of a `VecState` or `MapState` (a
-  set, an append, an insert, a removal) is queued like an update, with the
-  same bytes the active client gets; a whole `set` asks for a snapshot. A split image
-  update is one queued change for a viewer, all its parts back to back,
-  while the active client still gets one part per acknowledgement.
+  set, an append, an insert, a removal) is encoded under the collection's
+  lock, where its index is known, as the active client's message always
+  was. The active client keeps that message, as without viewers: a shared
+  message would cost its writer a copy when it merges small messages into a
+  frame. The viewers get one copy, made only when an entry would queue it,
+  and an entry queues at most four item changes before it asks for a
+  snapshot, which merges the rest of a burst; until the viewer took that
+  snapshot, further changes cost the producer nothing for it. A whole `set`
+  asks for a snapshot. A snapshot clones the items under the collection's
+  lock and is encoded after it.
 - **Keyed states** (`DataMulti`, `ImageMulti`) keep the same per key. A
   reset of the state asks for a reset and every present key, sent one key
   per turn, so a viewer never holds the whole collection at once.
 - **Limits.** A queue gives way to a snapshot when it holds more than 32
-  updates, when its updates reach the state's size, or when a pending base
+  updates (4 item changes of a collection), when its updates reach the
+  state's size, or when a pending base
   is more than twice the state's size because the state shrank; each limit
   counts the state as at least 64 KiB, so small states keep queueing. A
   keyed entry gives way to a reset and every key when it tracks clearly
@@ -582,7 +600,13 @@ The lock order is the state's storage lock, then the registry, then the
 entry; a passive thread never holds an entry or the registry while it takes a
 storage lock, and passive code takes no lock of the scheduler, so a passive
 client never waits for the active client's acknowledgements. Debug builds
-assert that no entry is held when a storage lock is taken.
+assert that no entry is held when a storage lock is taken. Every snapshot,
+the cache of a take state's new round included, is built with the entry
+released. A passive thread waits for a storage lock in steps of 10 ms and
+gives up once its connection is stopped, leaving the unit owed: a read
+callback that holds the storage, with a producer queued behind it and the
+thread behind the producer, may itself stop the server, which joins the
+thread.
 
 A passive thread sends one frame per turn of its loop and checks before every
 frame whether it should stop and whether a ping is due, so a long snapshot
@@ -601,7 +625,12 @@ full socket. Either way a viewer that does not read cannot hold up
 `disconnect_client` or `stop`.
 `on_connect` of a passive client is queued once its thread is admitted, and
 `on_disconnect` by a guard the thread drops when it ends, also when it
-panics; a thread that never started queues neither.
+panics; a thread that never started queues neither. The callback workers
+deliver the connect and disconnect events of all clients as one stream, one
+at a time in the order they were queued, so a client's `on_disconnect` never
+runs before or alongside its `on_connect`. The run loop keeps only each
+thread's handle and its end event, so what a viewer that left was still owed
+is freed when its thread ends.
 
 What a passive client sends is read only for its error reports, which reach
 `on_client_message`, as the active client's do: one callback, or one

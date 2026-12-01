@@ -114,7 +114,11 @@ client.role() -> Role                // granted role; before a grant, the one as
 An automatic reconnect asks for the role of the last connect call. After a
 disconnect `role()` keeps the last granted role, so a passive client does not
 write locally while it is away. A refusal as `Full` is retried with a wait,
-like `Busy`.
+like `Busy`. `disconnect()` ends the attempt or connection running when it
+is called, also one still connecting or waiting for approval and also when
+`connect_as` follows at once: the next attempt then asks for the new role.
+A write checks the role where it is ordered against the server's values, so
+a write racing the passive grant changes nothing either.
 
 On a passive client a write changes nothing locally and sends nothing. A
 stored local value the server never received would otherwise stay on the
@@ -154,7 +158,12 @@ receive:
 A change of a state updates the entry of every passive connection:
 
 - A set of a small state (`Value`, `Static`, a whole `VecState` or
-  `MapState`) clears the entry and sets the flag.
+  `MapState`), and an edit of the active client the server stores, clears
+  the entry and sets the flag. The thread only clones the content under the
+  state's lock and encodes the snapshot after it, so a producer never waits
+  for that encoding. (Sharing the encoded message, as bulk sets do, costs
+  every set allocations and the active client's writer a copy, which the
+  benchmarks showed to be dearer for these small, frequent changes.)
 - A set of a bulk state (`Image`, `ImageMulti`, `Data`, `DataMulti`) replaces
   the entry with the set's encoded messages. The passive client then costs no
   copy of the state and no time under its lock; a newer set replaces a
@@ -162,7 +171,14 @@ A change of a state updates the entry of every passive connection:
 - A partial update is appended to the queue.
 - When the queue then holds more than a fixed number of updates, or their
   bytes reach the size of the full state, the entry is dropped and the flag
-  is set. Beyond that size a full sync is cheaper than the queue.
+  is set. Beyond that size a full sync is cheaper than the queue. For the
+  single-item changes of a `VecState` or `MapState` the number is small
+  (four): their snapshot is cheap and merges a burst, so a burst falls back
+  at once and a change now and then is still queued.
+- A change that would leave a flagged entry as it is (an update, a flag)
+  skips it without taking its lock, and a collection's item change is
+  encoded for the passive clients only when one of their entries would
+  queue it.
 
 Both limits are built in; there is no parameter. States with partial updates
 are `Image` and `ImageMulti` (updates), `Data` and `DataMulti` (add, replace,
@@ -198,12 +214,17 @@ cannot starve the others, and writes to its own socket. Passive work never
 runs on the server runtime's two workers, which serve the active client.
 
 **Encode once.** A bulk set, a partial update or a take is encoded into
-messages that the active client's queue and the passive entries share, so a
-passive client costs no second copy and no extra time under the state's lock.
-The message container on the active path therefore becomes one that can also
-hold shared bytes; single-client mode never creates shared ones, and the
-benchmarks must show it as neutral. With no active client connected the
-server still encodes these changes when passive clients are.
+messages that the active client's queue and the passive
+entries share, so a passive client costs no second copy and no extra time
+under the state's lock. The message container on the active path therefore
+becomes one that can also hold shared bytes; single-client mode never creates
+shared ones, and the benchmarks must show it as neutral. With no active
+client connected the server still encodes these changes when passive clients
+are. The single-item changes of a `VecState` or `MapState` are the exception:
+they are small and come in bursts, and a shared message costs the active
+client's writer a copy when it merges small messages into a frame, so the
+active client keeps its own message and the passive clients get one copy of
+it, made only when one of them queues it.
 
 **No rate cap** in the first version. A passive client that keeps up receives
 every change; one that does not skips by itself through the fallback.
@@ -222,8 +243,8 @@ class ClientPolicy(Enum):
     Reject = 1      # the new one is refused as busy
     Passive = 2     # the new one joins as passive instead
 
-class ClientInfo:            # read-only
-    address: str             # "ip:port", unique per connection
+class ClientInfo:            # read-only; equal infos are one connection of one server
+    address: str             # "ip:port"
     role: Role               # the role the server granted
     description: str         # from the client, "" when it gave none
 
@@ -248,7 +269,15 @@ server.on_client_message(func: Callable[[ClientInfo, str], Any])
 `ClientInfo`, which breaks existing callbacks. A handler that stops work when
 the operator leaves must check `client.role`. `on_connect` runs for a passive
 client when it is admitted, not when its first synchronization has been sent.
+The connect and disconnect callbacks run one at a time, in the order the
+clients came and went, also with several callback workers: a client's
+`on_connect` has returned before its `on_disconnect` starts.
 `on_client_message` also says which client sent the report.
+
+Two `ClientInfo`s are equal when they describe the same connection of the
+same server: the identity is unique in the process, so the infos of two
+servers never mix in a dict, and `disconnect_client` ignores an info of
+another server.
 
 Everything that waits for "the client" means the active client: `wait=True`,
 `is_idle`, a blocking take, `Query.ask`, `Download.send`.
@@ -263,7 +292,10 @@ for the incompatible changes made since.
   right after its handshake, in the same frame. The handshake message keeps
   its layout, so a client of another protocol version is still told so.
 - The server sends a `Role` message on every connection, before the
-  synchronization.
+  synchronization: the connection's writer sends it in its first frame, with
+  the transfer limits (active connections only) and the heartbeat, before
+  anything of the queue, so a producer that still saw the previous
+  connection cannot put a state message in front of it.
 - Close code 4008, "full".
 - A passive connection sends only error reports and answers the heartbeat.
   The server drops anything else from it with a warning.
