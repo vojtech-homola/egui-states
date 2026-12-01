@@ -8,6 +8,7 @@ use bytes::Bytes;
 use crate::protocol::collections::{MapHeader, serialize_replacement};
 use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
 use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, take_whole};
 use crate::server_core::server::SyncTrait;
 
 pub(crate) struct ValueMap {
@@ -18,15 +19,18 @@ pub(crate) struct ValueMap {
     map: RwLock<HashMap<Bytes, Bytes>>,
     sender: MessageSender,
     connected: Arc<AtomicBool>,
+    mirror: Mirror,
 }
 
 impl ValueMap {
-    pub(crate) fn new(
+    /// A collection whose changes `mirror` reports to the passive clients.
+    pub(crate) fn mirrored(
         name: String,
         id: u64,
         type_id: u32,
         sender: MessageSender,
         connected: Arc<AtomicBool>,
+        mirror: Mirror,
     ) -> Arc<Self> {
         Arc::new(Self {
             name,
@@ -35,6 +39,7 @@ impl ValueMap {
             map: RwLock::new(HashMap::new()),
             sender,
             connected,
+            mirror,
         })
     }
 
@@ -72,6 +77,7 @@ impl ValueMap {
         }
 
         *w = map;
+        self.mirror.full();
         Ok(())
     }
 
@@ -103,6 +109,7 @@ impl ValueMap {
                 w.insert(key, value);
             }
         }
+        self.mirror.full();
         Ok(())
     }
 
@@ -116,6 +123,7 @@ impl ValueMap {
             Some(v) => v,
             None => return Ok(None),
         };
+        self.mirror.full();
 
         if self.connected.load(Ordering::Acquire) {
             let header =
@@ -131,6 +139,25 @@ impl ValueMap {
 
     pub(crate) fn len(&self) -> usize {
         self.map.read().len()
+    }
+}
+
+/// Tracked as a whole: any change resends the whole collection.
+impl PassiveSync for ValueMap {
+    fn kind(&self) -> Kind {
+        Kind::Whole
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_whole(
+            entry,
+            || self.map.read(),
+            |r| {
+                let messages = self.serialize_all(r).map_err(|_| ())?;
+                Ok(messages.into_iter().map(|m| (m.into(), false)).collect())
+            },
+            out,
+        )
     }
 }
 

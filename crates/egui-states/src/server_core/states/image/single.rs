@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use bytes::Bytes;
 use parking_lot::RwLock;
 
 use crate::protocol::ServerHeader;
@@ -11,6 +12,7 @@ use crate::protocol::image::{
 use crate::protocol::{FastVec, TRANSFER_CHUNK_SIZE};
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, take_whole};
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
 pub(crate) use crate::server_core::states::image::common::ImageData;
@@ -31,9 +33,11 @@ pub(crate) struct Image {
     image: RwLock<Option<StoredImage>>,
     header_type: HeaderType,
     scheduler: Scheduler,
+    mirror: Mirror,
 }
 
 impl Image {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -41,11 +45,24 @@ impl Image {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::mirrored(name, id, header_type, sender, connected, Mirror::default())
+    }
+
+    /// An image whose changes `mirror` reports to the passive clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        header_type: Option<u32>,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
             image: RwLock::new(None),
             header_type: HeaderType::new("Image", header_type),
             scheduler: Scheduler::new(id, sender, connected),
+            mirror,
         })
     }
 
@@ -93,6 +110,7 @@ impl Image {
         let stored = w.get_or_insert_with(StoredImage::empty);
         stored.set(&image);
         stored.store_header(header);
+        self.mirror.full();
 
         // A connection sync sends the latest complete image. Do not enqueue a
         // separate mutation until that initial sync has completed.
@@ -153,6 +171,7 @@ impl Image {
         let stored = w.get_or_insert_with(StoredImage::empty);
         stored.fill(size, fill);
         stored.store_header(header);
+        self.mirror.full();
 
         // The first sync for a connection always sends the complete stored
         // image. A compact fill is only useful after sync has completed.
@@ -216,6 +235,7 @@ impl Image {
         // Widens the stored image first when the update has more channels.
         stored.update(&image, origin);
         stored.store_header(header);
+        self.mirror.full();
 
         // A connection sync sends the latest complete image. Do not enqueue a
         // separate mutation until that initial sync has completed.
@@ -265,6 +285,7 @@ impl Image {
             ))
         })?;
         stored.store_header(Some(header));
+        self.mirror.full();
         let Some(generation) = self.scheduler.sendable() else {
             return Ok(());
         };
@@ -287,6 +308,21 @@ impl Acknowledge for Image {
         // send before this reset, or sees the new state.
         let _w = self.image.write();
         self.scheduler.reset();
+    }
+}
+
+impl PassiveSync for Image {
+    fn kind(&self) -> Kind {
+        Kind::Whole
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_whole(
+            entry,
+            || self.image.read(),
+            |w| self.sync_messages(w.as_ref()),
+            out,
+        )
     }
 }
 

@@ -119,6 +119,8 @@ pub(crate) struct AdmissionSettings {
     pub(crate) policy: ClientPolicy,
     /// How long the connect-request callback may take to decide.
     pub(crate) request_timeout: Duration,
+    /// How many passive clients the server admits; 0 admits none.
+    pub(crate) max_passive: usize,
 }
 
 impl Default for AdmissionSettings {
@@ -126,6 +128,7 @@ impl Default for AdmissionSettings {
         Self {
             policy: ClientPolicy::default(),
             request_timeout: DEFAULT_CONNECT_REQUEST_TIMEOUT,
+            max_passive: 0,
         }
     }
 }

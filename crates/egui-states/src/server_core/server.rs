@@ -27,6 +27,7 @@ use crate::server_core::net::heartbeat::Heartbeat;
 use crate::server_core::net::sender::{MessageReceiver, MessageSender};
 use crate::server_core::net::session::{self, CloseSlot, Seat};
 use crate::server_core::net::transport::SocketListener;
+use crate::server_core::passive::{Class, Hub, Mirror, Mirrored};
 use crate::server_core::signals::SignalsManager;
 use crate::server_core::states::data::{Data, DataMulti};
 use crate::server_core::states::data_take::{DataMultiTake, DataTake};
@@ -130,6 +131,28 @@ impl StateRef {
             | Self::Upload(_) => {
                 return None;
             }
+        })
+    }
+
+    /// The kinds passive clients receive, with how they are served.
+    fn passive(&self) -> Option<Mirrored> {
+        Some(match self {
+            Self::Value(state) => (state.clone(), Class::Small),
+            Self::ValueTake(state) => (state.clone(), Class::Small),
+            Self::Static(state) => (state.clone(), Class::Small),
+            Self::Vec(state) => (state.clone(), Class::Small),
+            Self::Map(state) => (state.clone(), Class::Small),
+            Self::Image(state) => (state.clone(), Class::Bulk),
+            Self::ImageMulti(state) => (state.clone(), Class::Bulk),
+            Self::Data(state) => (state.clone(), Class::Bulk),
+            Self::DataMulti(state) => (state.clone(), Class::Bulk),
+            Self::DataTake(state) => (state.clone(), Class::Bulk),
+            Self::DataMultiTake(state) => (state.clone(), Class::Bulk),
+            Self::Signal(_)
+            | Self::Request(_)
+            | Self::Query(_)
+            | Self::Download(_)
+            | Self::Upload(_) => return None,
         })
     }
 
@@ -426,6 +449,10 @@ pub(crate) struct Server {
     transfers: Engine,
     /// Whether any state uses the low-priority lane.
     low_priority: bool,
+    /// The passive connections; `None` when the server admits none.
+    hub: Option<Arc<Hub>>,
+    /// The mirrored states, by mirror index, with how they are served.
+    mirrored: Vec<Mirrored>,
 
     /// Held by `start` and `stop` for their whole run, including the join of
     /// the server thread, so they never overlap. Nothing that a connected
@@ -473,6 +500,7 @@ fn listen(
 
 impl Server {
     pub(crate) fn new(config: ServerConfig) -> Self {
+        let hub = (config.admission.max_passive > 0).then(Hub::new);
         let connected = Arc::new(AtomicBool::new(false));
         let (sender, rx) = MessageSender::new();
         let signals = SignalsManager::new();
@@ -495,6 +523,8 @@ impl Server {
             web: WebSlot::default(),
             transfers,
             low_priority: false,
+            hub,
+            mirrored: Vec::new(),
             runner_state: Mutex::new(RunnerState::Stopped(rx)),
         }
     }
@@ -505,6 +535,9 @@ impl Server {
             None => {
                 let states_server = self.states.get_server_list();
                 self.states_server = Some(states_server);
+                if let Some(hub) = &self.hub {
+                    hub.install(std::mem::take(&mut self.mirrored));
+                }
                 Some(self.states.clone())
             }
         }
@@ -761,11 +794,15 @@ impl Server {
 
     /// Registers the state `make` builds for `name`'s id; `kind` names the
     /// state in the duplicate error.
+    /// Registers the state `make` creates from its id and its mirror; a
+    /// mirrored state of `low_priority` is served after the others by the
+    /// passive clients.
     fn register(
         &mut self,
         name: &str,
         kind: &str,
-        make: impl FnOnce(u64) -> Result<StateRef, String>,
+        low_priority: bool,
+        make: impl FnOnce(u64, Mirror) -> Result<StateRef, String>,
     ) -> Result<u64, String> {
         if self.states_server.is_some() {
             return Err("Cannot add new values after server has been finalized".to_string());
@@ -775,7 +812,16 @@ impl Server {
         if self.states.contains_id(id) {
             return Err(format!("{kind} with id {id} already exists"));
         }
-        let state = make(id)?;
+        // The next mirror index; it is taken only if the state is mirrored.
+        let mirror = Mirror::new(self.mirrored.len() as u32, self.hub.clone());
+        let state = make(id, mirror)?;
+        if let Some((passive, class)) = state.passive() {
+            let class = match (class, low_priority) {
+                (Class::Bulk, true) => Class::LowBulk,
+                (class, _) => class,
+            };
+            self.mirrored.push((passive, class));
+        }
         self.states.states.insert(id, state);
         Ok(id)
     }
@@ -805,9 +851,9 @@ impl Server {
         queue: bool,
     ) -> Result<u64, String> {
         let (sender, connected, signals) = self.channels();
-        let id = self.register(name, "Value", |id| {
+        let id = self.register(name, "Value", false, |id, mirror| {
             check_value_size(name, value.len())?;
-            Ok(StateRef::Value(ValueCore::new(
+            Ok(StateRef::Value(ValueCore::mirrored(
                 name.to_string(),
                 id,
                 type_id,
@@ -815,6 +861,7 @@ impl Server {
                 sender,
                 connected,
                 signals,
+                mirror,
             )))
         })?;
         if queue {
@@ -825,7 +872,7 @@ impl Server {
 
     pub(crate) fn add_value_take(&mut self, name: &str, type_id: u32) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
-        self.register(name, "ValueTake", |id| {
+        self.register(name, "ValueTake", false, |id, _| {
             Ok(StateRef::ValueTake(ValueTakeCore::new(
                 name.to_string(),
                 id,
@@ -843,15 +890,16 @@ impl Server {
         value: Bytes,
     ) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
-        self.register(name, "Static value", |id| {
+        self.register(name, "Static value", false, |id, mirror| {
             check_value_size(name, value.len())?;
-            Ok(StateRef::Static(ValueStaticCore::new(
+            Ok(StateRef::Static(ValueStaticCore::mirrored(
                 name.to_string(),
                 id,
                 type_id,
                 value,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -863,7 +911,7 @@ impl Server {
         queue: bool,
     ) -> Result<u64, String> {
         let (_, _, signals) = self.channels();
-        let id = self.register(name, "Signal", |id| {
+        let id = self.register(name, "Signal", false, |id, _| {
             Ok(StateRef::Signal(SignalCore::new(
                 name.to_string(),
                 id,
@@ -888,7 +936,7 @@ impl Server {
         resp_type: u32,
     ) -> Result<u64, String> {
         let (sender, connected, signals) = self.channels();
-        let id = self.register(name, "Request", |id| {
+        let id = self.register(name, "Request", false, |id, _| {
             Ok(StateRef::Request(RequestCore::new(
                 name.to_string(),
                 id,
@@ -919,7 +967,7 @@ impl Server {
             ));
         }
         let (sender, connected, _) = self.channels();
-        self.register(name, "Query", |id| {
+        self.register(name, "Query", false, |id, _| {
             Ok(StateRef::Query(QueryCore::new(
                 name.to_string(),
                 id,
@@ -934,26 +982,28 @@ impl Server {
 
     pub(crate) fn add_vec(&mut self, name: &str, type_id: u32) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
-        self.register(name, "Vec", |id| {
-            Ok(StateRef::Vec(ValueList::new(
+        self.register(name, "Vec", false, |id, mirror| {
+            Ok(StateRef::Vec(ValueList::mirrored(
                 name.to_string(),
                 id,
                 type_id,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
 
     pub(crate) fn add_map(&mut self, name: &str, type_id: u32) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
-        self.register(name, "Map", |id| {
-            Ok(StateRef::Map(ValueMap::new(
+        self.register(name, "Map", false, |id, mirror| {
+            Ok(StateRef::Map(ValueMap::mirrored(
                 name.to_string(),
                 id,
                 type_id,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -968,13 +1018,14 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "Image", |id| {
-            Ok(StateRef::Image(Image::new(
+        self.register(name, "Image", low_priority, |id, mirror| {
+            Ok(StateRef::Image(Image::mirrored(
                 name.to_string(),
                 id,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -989,13 +1040,14 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "ImageMulti", |id| {
-            Ok(StateRef::ImageMulti(ImageMulti::new(
+        self.register(name, "ImageMulti", low_priority, |id, mirror| {
+            Ok(StateRef::ImageMulti(ImageMulti::mirrored(
                 name.to_string(),
                 id,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -1011,14 +1063,15 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "Data", |id| {
-            Ok(StateRef::Data(Data::new(
+        self.register(name, "Data", low_priority, |id, mirror| {
+            Ok(StateRef::Data(Data::mirrored(
                 name.to_string(),
                 id,
                 data_type(type_id)?,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -1034,14 +1087,15 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "DataMulti", |id| {
-            Ok(StateRef::DataMulti(DataMulti::new(
+        self.register(name, "DataMulti", low_priority, |id, mirror| {
+            Ok(StateRef::DataMulti(DataMulti::mirrored(
                 name.to_string(),
                 id,
                 data_type(type_id)?,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -1057,14 +1111,15 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "DataTake", |id| {
-            Ok(StateRef::DataTake(DataTake::new(
+        self.register(name, "DataTake", low_priority, |id, mirror| {
+            Ok(StateRef::DataTake(DataTake::mirrored(
                 name.to_string(),
                 id,
                 data_type(type_id)?,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -1080,14 +1135,15 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "DataMultiTake", |id| {
-            Ok(StateRef::DataMultiTake(DataMultiTake::new(
+        self.register(name, "DataMultiTake", low_priority, |id, mirror| {
+            Ok(StateRef::DataMultiTake(DataMultiTake::mirrored(
                 name.to_string(),
                 id,
                 data_type(type_id)?,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -1116,7 +1172,7 @@ impl Server {
         role: Role,
         meta_type: u32,
     ) -> Result<u64, String> {
-        let id = self.register(name, kind, |_| {
+        let id = self.register(name, kind, false, |_, _| {
             let endpoint = Arc::new(TransferEndpoint {
                 name: name.to_string(),
             });

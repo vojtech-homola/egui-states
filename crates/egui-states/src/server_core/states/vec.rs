@@ -7,6 +7,7 @@ use bytes::Bytes;
 use crate::protocol::collections::{VecHeader, serialize_replacement};
 use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
 use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, take_whole};
 use crate::server_core::server::SyncTrait;
 
 /// An index into a list. It is resolved against the length of the list under
@@ -63,15 +64,29 @@ pub(crate) struct ValueList {
     list: RwLock<Vec<Bytes>>,
     sender: MessageSender,
     connected: Arc<AtomicBool>,
+    mirror: Mirror,
 }
 
 impl ValueList {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
         type_id: u32,
         sender: MessageSender,
         connected: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Self::mirrored(name, id, type_id, sender, connected, Mirror::default())
+    }
+
+    /// A collection whose changes `mirror` reports to the passive clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        type_id: u32,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
     ) -> Arc<Self> {
         Arc::new(Self {
             name,
@@ -80,6 +95,7 @@ impl ValueList {
             list: RwLock::new(Vec::new()),
             sender,
             connected,
+            mirror,
         })
     }
 
@@ -114,6 +130,7 @@ impl ValueList {
         }
 
         *w = list;
+        self.mirror.full();
         Ok(())
     }
 
@@ -142,6 +159,7 @@ impl ValueList {
         }
 
         w[idx] = value;
+        self.mirror.full();
         Ok(())
     }
 
@@ -163,6 +181,7 @@ impl ValueList {
             return Err("Index out of bounds");
         };
         let value = w.remove(idx);
+        self.mirror.full();
 
         if self.connected.load(Ordering::Acquire) {
             let header =
@@ -194,6 +213,7 @@ impl ValueList {
             self.sender.send(message);
         }
         w.insert(idx, value);
+        self.mirror.full();
         Ok(())
     }
 
@@ -209,7 +229,27 @@ impl ValueList {
             self.sender.send(message);
         }
         w.push(value);
+        self.mirror.full();
         Ok(())
+    }
+}
+
+/// Tracked as a whole: any change resends the whole collection.
+impl PassiveSync for ValueList {
+    fn kind(&self) -> Kind {
+        Kind::Whole
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_whole(
+            entry,
+            || self.list.read(),
+            |r| {
+                let messages = self.serialize_all(r).map_err(|_| ())?;
+                Ok(messages.into_iter().map(|m| (m.into(), false)).collect())
+            },
+            out,
+        )
     }
 }
 

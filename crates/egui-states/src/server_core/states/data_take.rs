@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use bytes::Bytes;
 use parking_lot::Mutex;
 
 use crate::hashing::NoHashMap;
@@ -8,6 +9,7 @@ use crate::protocol::data::{DataMultiTakeHeader, DataTakeHeader, DataType, Heade
 use crate::protocol::{FastVec, TRANSFER_CHUNK_SIZE};
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, take_keyed, take_whole};
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::data::{DataSlice, check_data_type};
 use crate::server_core::states::header::HeaderType;
@@ -37,9 +39,11 @@ pub(crate) struct DataTake {
     header_type: HeaderType,
     cache: Mutex<Option<Cached>>,
     scheduler: Scheduler,
+    mirror: Mirror,
 }
 
 impl DataTake {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -48,6 +52,28 @@ impl DataTake {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::mirrored(
+            name,
+            id,
+            data_type,
+            header_type,
+            sender,
+            connected,
+            Mirror::default(),
+        )
+    }
+
+    /// A take state whose cached changes `mirror` reports to the passive
+    /// clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        data_type: DataType,
+        header_type: Option<u32>,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
             data_type,
@@ -55,6 +81,7 @@ impl DataTake {
             header_type: HeaderType::new("Data", header_type),
             cache: Mutex::new(None),
             scheduler: Scheduler::new(id, sender, connected),
+            mirror,
         })
     }
 
@@ -75,6 +102,11 @@ impl DataTake {
         let generation = {
             let mut stored = self.cache.lock();
             *stored = cache.then(|| (slice.to_vec(), elements, header.map(<[u8]>::to_vec)));
+            // A passive client gets the cache from a snapshot; an uncached
+            // take is an event it does not receive.
+            if cache {
+                self.mirror.full();
+            }
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -109,6 +141,21 @@ impl Acknowledge for DataTake {
         // send before this reset, or sees the new state.
         let _cache = self.cache.lock();
         self.scheduler.reset();
+    }
+}
+
+impl PassiveSync for DataTake {
+    fn kind(&self) -> Kind {
+        Kind::Whole
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_whole(
+            entry,
+            || self.cache.lock(),
+            |cache| self.sync_messages(cache.as_ref()),
+            out,
+        )
     }
 }
 
@@ -158,9 +205,11 @@ pub(crate) struct DataMultiTake {
     header_type: HeaderType,
     cache: Mutex<NoHashMap<u32, Cached>>,
     scheduler: Scheduler,
+    mirror: Mirror,
 }
 
 impl DataMultiTake {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -169,6 +218,28 @@ impl DataMultiTake {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::mirrored(
+            name,
+            id,
+            data_type,
+            header_type,
+            sender,
+            connected,
+            Mirror::default(),
+        )
+    }
+
+    /// A take state whose cached changes `mirror` reports to the passive
+    /// clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        data_type: DataType,
+        header_type: Option<u32>,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
             data_type,
@@ -176,6 +247,7 @@ impl DataMultiTake {
             header_type: HeaderType::new("Data", header_type),
             cache: Mutex::new(NoHashMap::default()),
             scheduler: Scheduler::new(id, sender, connected),
+            mirror,
         })
     }
 
@@ -202,6 +274,8 @@ impl DataMultiTake {
             if cache {
                 let cached = (slice.to_vec(), elements, header.map(<[u8]>::to_vec));
                 stored.insert(index, cached);
+                // See `DataTake::set`.
+                self.mirror.full();
             } else {
                 stored.remove(&index);
             }
@@ -242,6 +316,7 @@ impl DataMultiTake {
         // removal and the sets of `index` in the same order.
         let mut stored = self.cache.lock();
         stored.remove(&index);
+        self.mirror.full();
         if let Some(generation) = self.scheduler.sendable() {
             self.scheduler.send_now(message, generation);
         }
@@ -256,6 +331,7 @@ impl DataMultiTake {
         // See `remove_index` for the storage lock.
         let mut stored = self.cache.lock();
         stored.clear();
+        self.mirror.full();
         if let Some(generation) = self.scheduler.sendable() {
             self.scheduler.send_now(message, generation);
         }
@@ -289,6 +365,25 @@ impl Acknowledge for DataMultiTake {
         // send before this reset, or sees the new state.
         let _cache = self.cache.lock();
         self.scheduler.reset();
+    }
+}
+
+/// A snapshot is a reset followed by the cached keys, one per turn, in the
+/// order the active synchronization sends them: the cache's.
+impl PassiveSync for DataMultiTake {
+    fn kind(&self) -> Kind {
+        Kind::Keyed
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_keyed(
+            entry,
+            || self.cache.lock(),
+            |cache| cache.keys().copied().collect(),
+            || self.reset_messages(),
+            |cache, index| self.key_messages(cache, index),
+            out,
+        )
     }
 }
 

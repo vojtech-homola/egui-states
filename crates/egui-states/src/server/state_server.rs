@@ -157,6 +157,7 @@ impl StateServer {
             AdmissionSettings {
                 policy: options.client_policy,
                 request_timeout: options.connect_request_timeout,
+                max_passive: 0,
             },
             tls,
         )

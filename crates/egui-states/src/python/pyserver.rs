@@ -406,6 +406,7 @@ impl StateServerCore {
             AdmissionSettings {
                 policy: client_policy,
                 request_timeout: connect_request_timeout,
+                max_passive: 0,
             },
             TlsSettings {
                 enabled: tls,

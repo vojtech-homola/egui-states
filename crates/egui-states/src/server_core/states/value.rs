@@ -7,6 +7,7 @@ use bytes::Bytes;
 use crate::event::Event;
 use crate::protocol::{ServerHeader, check_value_size};
 use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, take_whole};
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::signals::SignalsManager;
 use crate::server_core::transfer::Messages;
@@ -31,9 +32,11 @@ pub(crate) struct ValueCore {
     sender: MessageSender,
     connected: Arc<AtomicBool>,
     signals: SignalsManager,
+    mirror: Mirror,
 }
 
 impl ValueCore {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -42,6 +45,30 @@ impl ValueCore {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
         signals: SignalsManager,
+    ) -> Arc<Self> {
+        Self::mirrored(
+            name,
+            id,
+            type_id,
+            value,
+            sender,
+            connected,
+            signals,
+            Mirror::default(),
+        )
+    }
+
+    /// A value whose changes `mirror` reports to the passive clients.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        type_id: u32,
+        value: Bytes,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        signals: SignalsManager,
+        mirror: Mirror,
     ) -> Arc<Self> {
         Arc::new(Self {
             name,
@@ -55,6 +82,7 @@ impl ValueCore {
             sender,
             connected,
             signals,
+            mirror,
         })
     }
 
@@ -79,8 +107,11 @@ impl ValueCore {
         }
 
         let mut w = self.value.write();
+        // A write dropped because the server wins is not stored, so no
+        // passive client is told about it either.
         if w.pending == 0 {
             self.store(&mut w.value, value, signal);
+            self.mirror.full();
         }
 
         Ok(())
@@ -118,6 +149,7 @@ impl ValueCore {
             self.sender.send(message);
         }
         self.store(&mut w.value, value, set_signals);
+        self.mirror.full();
         Ok(())
     }
 }
@@ -143,6 +175,21 @@ impl ValueCore {
     fn sync_messages(&self, value: &Bytes) -> Result<Messages, ()> {
         let data = ServerHeader::serialize_value(self.id, self.type_id, value).map_err(|_| ())?;
         Ok(vec![(data.into(), false)])
+    }
+}
+
+impl PassiveSync for ValueCore {
+    fn kind(&self) -> Kind {
+        Kind::Whole
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_whole(
+            entry,
+            || self.value.read(),
+            |w| self.sync_messages(&w.value),
+            out,
+        )
     }
 }
 
@@ -221,6 +268,18 @@ impl Acknowledge for ValueTakeCore {
     }
 }
 
+/// A value take keeps nothing, so a passive client gets none of the values
+/// set before it took its snapshot.
+impl PassiveSync for ValueTakeCore {
+    fn kind(&self) -> Kind {
+        Kind::Whole
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_whole(entry, || (), |()| Ok(Vec::new()), out)
+    }
+}
+
 impl SyncTrait for ValueTakeCore {
     fn sync(&self) -> Result<(), ()> {
         self.event.set();
@@ -237,9 +296,11 @@ pub(crate) struct ValueStaticCore {
     value: RwLock<Bytes>,
     sender: MessageSender,
     connected: Arc<AtomicBool>,
+    mirror: Mirror,
 }
 
 impl ValueStaticCore {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -248,6 +309,27 @@ impl ValueStaticCore {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::mirrored(
+            name,
+            id,
+            type_id,
+            value,
+            sender,
+            connected,
+            Mirror::default(),
+        )
+    }
+
+    /// A static whose changes `mirror` reports to the passive clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        type_id: u32,
+        value: Bytes,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
             id,
@@ -255,6 +337,7 @@ impl ValueStaticCore {
             value: RwLock::new(value),
             sender,
             connected,
+            mirror,
         })
     }
 
@@ -267,10 +350,12 @@ impl ValueStaticCore {
             let mut w = self.value.write();
 
             *w = value;
+            self.mirror.full();
             self.sender.send(message);
         } else {
             let mut w = self.value.write();
             *w = value;
+            self.mirror.full();
         }
         Ok(())
     }
@@ -287,6 +372,16 @@ impl ValueStaticCore {
     fn sync_messages(&self, value: &Bytes) -> Result<Messages, ()> {
         let data = ServerHeader::serialize_static(self.id, self.type_id, value).map_err(|_| ())?;
         Ok(vec![(data.into(), false)])
+    }
+}
+
+impl PassiveSync for ValueStaticCore {
+    fn kind(&self) -> Kind {
+        Kind::Whole
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_whole(entry, || self.value.read(), |w| self.sync_messages(w), out)
     }
 }
 

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use bytes::Bytes;
 use parking_lot::RwLock;
 
 use crate::hashing::NoHashMap;
@@ -8,6 +9,7 @@ use crate::protocol::TRANSFER_CHUNK_SIZE;
 use crate::protocol::data::{DataHeader, DataType, MultiDataHeader, TransportType};
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, take_keyed, take_whole};
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
 use crate::server_core::states::scheduler::Scheduler;
@@ -83,9 +85,11 @@ pub(crate) struct Data {
     header_type: HeaderType,
     storage: RwLock<DataStorage>,
     scheduler: Scheduler,
+    mirror: Mirror,
 }
 
 impl Data {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -94,6 +98,27 @@ impl Data {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::mirrored(
+            name,
+            id,
+            data_type,
+            header_type,
+            sender,
+            connected,
+            Mirror::default(),
+        )
+    }
+
+    /// A data state whose changes `mirror` reports to the passive clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        data_type: DataType,
+        header_type: Option<u32>,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
             data_type,
@@ -101,6 +126,7 @@ impl Data {
             header_type: HeaderType::new("Data", header_type),
             storage: RwLock::new(DataStorage { value: None }),
             scheduler: Scheduler::new(id, sender, connected),
+            mirror,
         })
     }
 
@@ -126,6 +152,7 @@ impl Data {
                     w.value = Some(Stored::new(slice, elements, header));
                 }
             }
+            self.mirror.full();
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -158,6 +185,7 @@ impl Data {
             value.bytes.extend_from_slice(slice);
             value.count += elements;
             value.store_header(header);
+            self.mirror.full();
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -205,6 +233,7 @@ impl Data {
             let byte_index = index * self.item_size;
             value.bytes[byte_index..byte_index + slice.len()].copy_from_slice(slice);
             value.store_header(header);
+            self.mirror.full();
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -254,6 +283,7 @@ impl Data {
                 .drain(byte_index..byte_index + size * self.item_size);
             value.count -= size;
             value.store_header(header);
+            self.mirror.full();
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -279,6 +309,7 @@ impl Data {
         value.bytes.clear();
         value.count = 0;
         value.store_header(header);
+        self.mirror.full();
 
         // The client does not acknowledge a clear, so it is queued at once.
         if let Some(generation) = self.scheduler.sendable() {
@@ -303,6 +334,7 @@ impl Data {
         let mut w = self.storage.write();
         let value = w.value.as_mut().ok_or_else(|| self.not_set())?;
         value.store_header(Some(header));
+        self.mirror.full();
 
         if let Some(generation) = self.scheduler.sendable()
             && let Some(bytes) = self.header_type.bytes(header)
@@ -327,6 +359,7 @@ impl Data {
             let lock = self.scheduler.lock(KEY);
             let mut w = self.storage.write();
             let previous = w.value.take();
+            self.mirror.full();
             let generation = self.scheduler.sendable();
             drop(w);
             if let Some(generation) = generation
@@ -383,6 +416,21 @@ impl Acknowledge for Data {
         // send before this reset, or sees the new state.
         let _w = self.storage.write();
         self.scheduler.reset();
+    }
+}
+
+impl PassiveSync for Data {
+    fn kind(&self) -> Kind {
+        Kind::Whole
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_whole(
+            entry,
+            || self.storage.read(),
+            |w| self.sync_messages(w.value.as_ref()),
+            out,
+        )
     }
 }
 
@@ -455,9 +503,11 @@ pub(crate) struct DataMulti {
     header_type: HeaderType,
     storage: RwLock<MultiStorage>,
     scheduler: Scheduler,
+    mirror: Mirror,
 }
 
 impl DataMulti {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -465,6 +515,28 @@ impl DataMulti {
         header_type: Option<u32>,
         sender: MessageSender,
         connected: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Self::mirrored(
+            name,
+            id,
+            data_type,
+            header_type,
+            sender,
+            connected,
+            Mirror::default(),
+        )
+    }
+
+    /// A data collection whose changes `mirror` reports to the passive
+    /// clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        data_type: DataType,
+        header_type: Option<u32>,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
     ) -> Arc<Self> {
         Arc::new(Self {
             name,
@@ -475,6 +547,7 @@ impl DataMulti {
                 values: NoHashMap::default(),
             }),
             scheduler: Scheduler::new(id, sender, connected),
+            mirror,
         })
     }
 
@@ -482,9 +555,11 @@ impl DataMulti {
     pub(crate) fn remove_index(&self, index: u32) -> Result<(), String> {
         let lock = self.scheduler.lock(index);
         let mut w = self.storage.write();
-        if w.values.remove(&index).is_some()
-            && let Some(generation) = self.scheduler.sendable()
-        {
+        let removed = w.values.remove(&index).is_some();
+        if removed {
+            self.mirror.full_key(index, w.values.len());
+        }
+        if removed && let Some(generation) = self.scheduler.sendable() {
             drop(w);
             let message = MultiDataHeader::Remove(index)
                 .serialize(self.scheduler.id)
@@ -501,6 +576,7 @@ impl DataMulti {
         let mut w = self.storage.write();
         if !w.values.is_empty() {
             w.values.clear();
+            self.mirror.full_all_keys();
             if let Some(generation) = self.scheduler.sendable() {
                 drop(w);
                 let message = MultiDataHeader::Reset
@@ -534,6 +610,7 @@ impl DataMulti {
                     w.values.insert(index, Stored::new(slice, elements, header));
                 }
             }
+            self.mirror.full_key(index, w.values.len());
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -566,6 +643,7 @@ impl DataMulti {
             value.bytes.extend_from_slice(slice);
             value.count += elements;
             value.store_header(header);
+            self.mirror.full_key(index, w.values.len());
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -613,6 +691,7 @@ impl DataMulti {
             let byte_index = data_index * self.item_size;
             value.bytes[byte_index..byte_index + slice.len()].copy_from_slice(slice);
             value.store_header(header);
+            self.mirror.full_key(index, w.values.len());
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -666,6 +745,7 @@ impl DataMulti {
                 .drain(byte_index..byte_index + size * self.item_size);
             value.count -= size;
             value.store_header(header);
+            self.mirror.full_key(index, w.values.len());
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -692,6 +772,7 @@ impl DataMulti {
         value.bytes.clear();
         value.count = 0;
         value.store_header(header);
+        self.mirror.full_key(index, w.values.len());
 
         // Not acknowledged by the client: queued at once.
         if let Some(generation) = self.scheduler.sendable() {
@@ -714,6 +795,7 @@ impl DataMulti {
         let mut w = self.storage.write();
         let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
         value.store_header(Some(header));
+        self.mirror.full_key(index, w.values.len());
 
         if let Some(generation) = self.scheduler.sendable()
             && let Some(bytes) = self.header_type.bytes(header)
@@ -806,6 +888,25 @@ impl Acknowledge for DataMulti {
         // send before this reset, or sees the new state.
         let _w = self.storage.write();
         self.scheduler.reset();
+    }
+}
+
+/// Keys are served in the order the active synchronization sends them: the
+/// storage's.
+impl PassiveSync for DataMulti {
+    fn kind(&self) -> Kind {
+        Kind::Keyed
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+        take_keyed(
+            entry,
+            || self.storage.read(),
+            |w| w.values.keys().copied().collect(),
+            || self.reset_messages(),
+            |w, index| self.key_messages(w, index),
+            out,
+        )
     }
 }
 
