@@ -49,7 +49,7 @@ jobs:
         with:
           # The tag and changelog checks need the history and the tags.
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       - name: Read version
         id: version
         run: |
@@ -163,7 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       - name: Build wheels
         shell: bash
         run: |
@@ -244,7 +244,7 @@ jobs:
         with:
           name: dist
           path: dist
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       - name: Install and import each wheel
         shell: bash
         env:
