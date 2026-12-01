@@ -456,7 +456,8 @@ pub(crate) struct Server {
     low_priority: bool,
     /// The passive connections; `None` when the server admits none.
     hub: Option<Arc<Hub>>,
-    /// The mirrored states, by mirror index, with how they are served.
+    /// The mirrored states, by mirror index, with how they are served. The
+    /// hub refers to them weakly; the server keeps them.
     mirrored: Vec<Mirrored>,
 
     /// Held by `start` and `stop` for their whole run, including the join of
@@ -541,7 +542,7 @@ impl Server {
                 let states_server = self.states.get_server_list();
                 self.states_server = Some(states_server);
                 if let Some(hub) = &self.hub {
-                    hub.install(std::mem::take(&mut self.mirrored));
+                    hub.install(&self.mirrored);
                 }
                 Some(self.states.clone())
             }

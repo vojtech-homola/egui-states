@@ -55,7 +55,7 @@ pub(crate) mod take;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard, RwLock};
@@ -241,6 +241,27 @@ impl std::ops::DerefMut for EntryGuard<'_> {
 
 /// A mirrored state with how it is served.
 pub(crate) type Mirrored = (Arc<dyn PassiveSync>, Class);
+
+/// A mirrored state as the hub keeps it.
+///
+/// The hub refers to its states weakly: every state holds the hub through
+/// its [`Mirror`], so a strong reference back would keep the states, and
+/// what they hold, alive after their server is dropped. The server owns
+/// them; a passive thread only runs while the server does.
+pub(crate) struct Installed {
+    state: Weak<dyn PassiveSync>,
+    /// How the passive threads serve it.
+    pub(crate) class: Class,
+    /// The shape of its entries.
+    kind: Kind,
+}
+
+impl Installed {
+    /// The state, unless it was dropped with its server.
+    pub(crate) fn state(&self) -> Option<Arc<dyn PassiveSync>> {
+        self.state.upgrade()
+    }
+}
 
 /// A mirrored state: how a passive connection takes what it is owed.
 pub(crate) trait PassiveSync: Send + Sync {
@@ -438,7 +459,7 @@ pub(crate) struct Hub {
     /// In the order they joined.
     conns: RwLock<Vec<Arc<PassiveConn>>>,
     /// The mirrored states by mirror index, with their class.
-    states: OnceLock<Box<[Mirrored]>>,
+    states: OnceLock<Box<[Installed]>>,
     /// What the connections did.
     #[cfg(any(test, feature = "bench"))]
     pub(crate) stats: stats::PassiveStats,
@@ -449,14 +470,23 @@ impl Hub {
         Arc::new(Self::default())
     }
 
-    /// Installs the mirrored states, by mirror index. Only the first call
-    /// counts: the states are fixed once the server is finalized.
-    pub(crate) fn install(&self, states: Vec<Mirrored>) {
-        let _ = self.states.set(states.into_boxed_slice());
+    /// Installs the mirrored states, by mirror index; the caller keeps
+    /// them alive. Only the first call counts: the states are fixed once
+    /// the server is finalized.
+    pub(crate) fn install(&self, states: &[Mirrored]) {
+        let installed = states
+            .iter()
+            .map(|(state, class)| Installed {
+                state: Arc::downgrade(state),
+                class: *class,
+                kind: state.kind(),
+            })
+            .collect();
+        let _ = self.states.set(installed);
     }
 
     /// The mirrored states by mirror index, with their class.
-    pub(crate) fn states(&self) -> &[Mirrored] {
+    pub(crate) fn states(&self) -> &[Installed] {
         self.states.get().map_or(&[], |states| states)
     }
 
@@ -465,7 +495,7 @@ impl Hub {
     pub(crate) fn join(&self, info: ClientInfo) -> Arc<PassiveConn> {
         let conn = Arc::new(PassiveConn::new(
             info,
-            self.states().iter().map(|(state, _)| state.kind()),
+            self.states().iter().map(|state| state.kind),
         ));
         let mut conns = self.conns.write();
         conns.push(conn.clone());

@@ -262,7 +262,7 @@ fn incomplete_encodings_flag_the_entry() {
         connected,
         Mirror::new(1, Some(hub.clone())),
     );
-    hub.install(vec![
+    hub.install(&[
         (data.clone() as Arc<dyn PassiveSync>, Class::Bulk),
         (image.clone(), Class::Bulk),
     ]);
@@ -325,7 +325,7 @@ fn the_active_and_a_passive_client_get_the_same_bytes() {
         connected,
         Mirror::new(0, Some(hub.clone())),
     );
-    hub.install(vec![(data.clone() as Arc<dyn PassiveSync>, Class::Bulk)]);
+    hub.install(&[(data.clone() as Arc<dyn PassiveSync>, Class::Bulk)]);
     data.sync().unwrap();
     data.acknowledge();
     let conn = hub.join(viewer());
@@ -364,7 +364,7 @@ fn a_split_image_update_is_one_change_for_a_passive_client() {
         connected,
         Mirror::new(0, Some(hub.clone())),
     );
-    hub.install(vec![(image.clone() as Arc<dyn PassiveSync>, Class::Bulk)]);
+    hub.install(&[(image.clone() as Arc<dyn PassiveSync>, Class::Bulk)]);
     let gray = vec![9u8; 16];
     image
         .set_image(
@@ -548,7 +548,7 @@ fn a_blocking_value_take_reaches_a_passive_client_without_waiting() {
         connected,
         Mirror::new(0, Some(hub.clone())),
     );
-    hub.install(vec![(take.clone() as Arc<dyn PassiveSync>, Class::Small)]);
+    hub.install(&[(take.clone() as Arc<dyn PassiveSync>, Class::Small)]);
     take.sync().unwrap();
     let conn = hub.join(viewer());
     let mut turn = Turn::default();

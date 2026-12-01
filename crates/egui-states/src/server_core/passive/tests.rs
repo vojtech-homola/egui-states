@@ -138,7 +138,7 @@ impl States {
             mirror(MULTI_TAKE),
         );
         let hub = hub.unwrap_or_default();
-        hub.install(vec![
+        hub.install(&[
             (value.clone() as Arc<dyn PassiveSync>, Class::Small),
             (statics.clone(), Class::Small),
             (take.clone(), Class::Small),
@@ -167,8 +167,8 @@ impl States {
         }
     }
 
-    fn state(&self, index: usize) -> &Arc<dyn PassiveSync> {
-        &self.hub.states()[index].0
+    fn state(&self, index: usize) -> Arc<dyn PassiveSync> {
+        self.hub.states()[index].state().unwrap()
     }
 
     /// One unit of `index` for `conn`, and whether more is owed.
@@ -404,7 +404,7 @@ fn a_dropped_client_write_does_not_flag() {
         SignalsManager::new(),
         Mirror::new(0, Some(hub.clone())),
     );
-    hub.install(vec![(value.clone(), Class::Small)]);
+    hub.install(&[(value.clone(), Class::Small)]);
     let conn = hub.join(viewer());
     value.take(conn.entry(0), &mut Turn::default()).unwrap();
     // The server's set waits for the client's acknowledgement.

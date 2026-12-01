@@ -27,7 +27,7 @@ use crate::server_core::net::heartbeat::{
 use crate::server_core::net::session::STARVATION_GUARD;
 use crate::server_core::net::socket_reader::{ClientMessage, SocketReader};
 use crate::server_core::net::transport::{FrameSink, FrameSource, Incoming, Outgoing};
-use crate::server_core::passive::{Class, Hub, Mirrored, PassiveConn, Turn, frames};
+use crate::server_core::passive::{Class, Hub, Installed, PassiveConn, Turn, frames};
 use crate::server_core::signals::SignalsManager;
 
 /// How long a passive connection that ends between two frames may take to
@@ -332,8 +332,8 @@ impl Turns {
     fn build(&mut self, conn: &PassiveConn, hub: &Hub) -> Result<VecDeque<Bytes>, ()> {
         let states = hub.states();
         let mut turn = Turn::default();
-        for (index, (_, class)) in states.iter().enumerate() {
-            if *class == Class::Small {
+        for (index, state) in states.iter().enumerate() {
+            if state.class == Class::Small {
                 take(conn, states, index, &mut turn)?;
             }
         }
@@ -353,11 +353,11 @@ impl Turns {
     /// The bulk state to take one unit of: on every `STARVATION_GUARD`-th
     /// turn a low-priority one instead of a normal one, otherwise the next
     /// owed normal one, or a low-priority one when no normal one is owed.
-    fn next_bulk(&mut self, conn: &PassiveConn, states: &[Mirrored]) -> Option<usize> {
+    fn next_bulk(&mut self, conn: &PassiveConn, states: &[Installed]) -> Option<usize> {
         let next = |class: Class, start: usize| {
             (0..states.len())
                 .map(|offset| (start + offset) % states.len())
-                .find(|&index| states[index].1 == class && conn.is_dirty(index))
+                .find(|&index| states[index].class == class && conn.is_dirty(index))
         };
         self.bulk_turns += 1;
         if self.bulk_turns.is_multiple_of(STARVATION_GUARD)
@@ -378,11 +378,15 @@ impl Turns {
 
 /// Takes one unit of the state at `index` if it is owed, and leaves its
 /// dirty bit set when more is owed.
-fn take(conn: &PassiveConn, states: &[Mirrored], index: usize, turn: &mut Turn) -> Result<(), ()> {
+fn take(conn: &PassiveConn, states: &[Installed], index: usize, turn: &mut Turn) -> Result<(), ()> {
     if !conn.clear_dirty(index) {
         return Ok(());
     }
-    let more = states[index].0.take(conn.entry(index), turn)?;
+    // A state is gone only with its server, which stops this thread.
+    let Some(state) = states[index].state() else {
+        return Ok(());
+    };
+    let more = state.take(conn.entry(index), turn)?;
     if more {
         conn.set_dirty(index);
     }

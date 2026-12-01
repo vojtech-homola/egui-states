@@ -158,6 +158,8 @@ struct PassiveServer {
     recorded: Recorded,
     stop_recording: Arc<AtomicBool>,
     handle: JoinHandle<(MessageReceiver, Vec<std::thread::JoinHandle<()>>)>,
+    /// The mirrored states; the hub refers to them weakly.
+    _states: Vec<Mirrored>,
 }
 
 impl PassiveServer {
@@ -179,7 +181,8 @@ impl PassiveServer {
         let (sender, rx) = MessageSender::new();
         let connected = Arc::new(AtomicBool::new(false));
         let hub = Hub::new();
-        hub.install(states(&hub, &sender, &connected));
+        let states = states(&hub, &sender, &connected);
+        hub.install(&states);
         let signals = SignalsManager::new();
         let stop_recording = Arc::new(AtomicBool::new(false));
         let recorded = Recorded::start(&signals, stop_recording.clone());
@@ -221,6 +224,7 @@ impl PassiveServer {
             recorded,
             stop_recording,
             handle,
+            _states: states,
         };
         (server, connector)
     }

@@ -1321,6 +1321,39 @@ mod tests {
         );
     }
 
+    /// A server that admits passive clients frees its states when it is
+    /// dropped, started or not, and a state handle kept alive keeps only
+    /// its own state.
+    #[test]
+    fn a_dropped_multi_client_server_frees_its_states() {
+        use crate::server::{Data, Value};
+
+        for started in [false, true] {
+            let mut options = ServerOptions::new();
+            options.max_passive_clients = 2;
+            let server = StateServer::with_options(options).unwrap();
+            let value = Value::new(&server, "root.value", 0_i32, false).unwrap();
+            let data = Data::<u8>::new(&server, "root.data", false).unwrap();
+            server.finalize().unwrap();
+            if started {
+                server.start(0, None, None).unwrap();
+                value.set(1).unwrap();
+                server.stop();
+            }
+            let value_core = Arc::downgrade(&value.inner);
+            let data_core = Arc::downgrade(&data.inner);
+
+            drop((server, value));
+            assert!(
+                value_core.upgrade().is_none(),
+                "a state outlived its server (started: {started})"
+            );
+            assert!(data_core.upgrade().is_some());
+            drop(data);
+            assert!(data_core.upgrade().is_none());
+        }
+    }
+
     /// State handles may outlive the server. Dropping its last owner still
     /// stops it, and connecting afterwards yields an inert handle.
     #[test]
