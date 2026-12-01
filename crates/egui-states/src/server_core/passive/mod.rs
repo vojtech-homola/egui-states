@@ -33,19 +33,23 @@
 //! change is either in the snapshot or marked after it, never both and
 //! never neither.
 
-// Passive connections take entries only once they are served; until then
-// the tests are the only takers.
-#![cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod frames;
+pub(crate) mod serve;
+#[cfg(any(test, feature = "bench"))]
+pub(crate) mod stats;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use tokio::sync::Notify;
 
+use crate::event::Event;
 use crate::hashing::NoHashSet;
+use crate::protocol::close::Close;
+use crate::server_core::admission::ClientInfo;
 use crate::server_core::transfer::Messages;
 
 /// Keys a keyed entry may track beyond twice the keys of its state before
@@ -56,7 +60,7 @@ pub(crate) const KEY_SLACK: usize = 16;
 /// How the thread of a passive connection serves a state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
-    /// Value, value take, static, vec and map: all of them in every turn.
+    /// Value, static, vec and map: all of them in every turn.
     Small,
     /// Images, data and data takes: one unit per turn.
     Bulk,
@@ -323,19 +327,37 @@ pub(crate) fn take_keyed<G>(
     Ok(more)
 }
 
-/// One passive connection's entries.
+/// One passive connection: its entries and how its thread is controlled.
 pub(crate) struct PassiveConn {
+    info: ClientInfo,
     /// By mirror index.
     entries: Box<[EntryCell]>,
     /// One bit per mirror index: the entry may have work.
     dirty: Box<[AtomicU64]>,
     /// Wakes the connection's thread when an entry gets work.
     wake: Notify,
+    /// The shortest repaint delay asked for since the thread last sent one.
+    repaint: Mutex<Option<f32>>,
+    /// Ends the connection: set by the server, or by the connection's reader
+    /// when the client left.
+    pub(crate) stop: Event,
+    /// Why the server ends the connection; its close frame carries it.
+    close: Mutex<Option<Close>>,
+    /// Set once the thread has ended and the connection left the hub.
+    pub(crate) done: Event,
+    /// Set by the run loop once it queued `on_connect`, or if it unwinds
+    /// before that; the thread waits for it before it can queue
+    /// `on_disconnect`.
+    pub(crate) admitted: Event,
+    /// Whether `on_connect` was queued, so `on_disconnect` must be.
+    pub(crate) announced: AtomicBool,
+    /// The kinds of dropped client writes already logged as a warning.
+    warned: AtomicU32,
 }
 
 impl PassiveConn {
     /// A connection owed everything of every state of `kinds`.
-    fn new(kinds: impl ExactSizeIterator<Item = Kind>) -> Self {
+    fn new(info: ClientInfo, kinds: impl ExactSizeIterator<Item = Kind>) -> Self {
         let count = kinds.len();
         let entries = kinds.map(EntryCell::new).collect::<Box<_>>();
         let dirty = (0..count.div_ceil(64))
@@ -349,10 +371,68 @@ impl PassiveConn {
             })
             .collect();
         Self {
+            info,
             entries,
             dirty,
             wake: Notify::new(),
+            repaint: Mutex::new(None),
+            stop: Event::new(),
+            close: Mutex::new(None),
+            done: Event::new(),
+            admitted: Event::new(),
+            announced: AtomicBool::new(false),
+            warned: AtomicU32::new(0),
         }
+    }
+
+    /// The client of the connection.
+    pub(crate) fn info(&self) -> &ClientInfo {
+        &self.info
+    }
+
+    /// Ends the connection with `close`, unless a reason is stored already.
+    pub(crate) fn close(&self, close: Close) {
+        self.close.lock().get_or_insert(close);
+        self.stop.set();
+    }
+
+    /// The reason the server ends the connection with, if it gave one.
+    pub(crate) fn take_close(&self) -> Option<Close> {
+        self.close.lock().take()
+    }
+
+    /// Asks the client to repaint after `duration` seconds; of several
+    /// requests the shortest wins.
+    fn repaint(&self, duration: f32) {
+        {
+            let mut repaint = self.repaint.lock();
+            *repaint = Some(repaint.map_or(duration, |pending| pending.min(duration)));
+        }
+        self.wake.notify_one();
+    }
+
+    /// Takes the pending repaint request.
+    pub(crate) fn take_repaint(&self) -> Option<f32> {
+        self.repaint.lock().take()
+    }
+
+    /// Whether a repaint request is pending.
+    pub(crate) fn has_repaint(&self) -> bool {
+        self.repaint.lock().is_some()
+    }
+
+    /// Records that a client write of `kind` was dropped; returns whether it
+    /// is the first of its kind on this connection.
+    pub(crate) fn first_dropped(&self, kind: u32) -> bool {
+        let bit = 1 << kind;
+        self.warned.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
+    /// Whether any entry may have work.
+    pub(crate) fn any_dirty(&self) -> bool {
+        self.dirty
+            .iter()
+            .any(|word| word.load(Ordering::Acquire) != 0)
     }
 
     /// The entry of the state with mirror index `index`.
@@ -361,6 +441,7 @@ impl PassiveConn {
     }
 
     /// The number of entries.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -420,6 +501,9 @@ pub(crate) struct Hub {
     conns: RwLock<Vec<Arc<PassiveConn>>>,
     /// The mirrored states by mirror index, with their class.
     states: OnceLock<Box<[Mirrored]>>,
+    /// What the connections did.
+    #[cfg(any(test, feature = "bench"))]
+    pub(crate) stats: stats::PassiveStats,
 }
 
 impl Hub {
@@ -438,15 +522,52 @@ impl Hub {
         self.states.get().map_or(&[], |states| states)
     }
 
-    /// Registers a new connection, owed everything of every state.
-    pub(crate) fn join(&self) -> Arc<PassiveConn> {
+    /// Registers a new connection of `info`, owed everything of every
+    /// state.
+    pub(crate) fn join(&self, info: ClientInfo) -> Arc<PassiveConn> {
         let conn = Arc::new(PassiveConn::new(
+            info,
             self.states().iter().map(|(state, _)| state.kind()),
         ));
         let mut conns = self.conns.write();
         conns.push(conn.clone());
         self.count.store(conns.len(), Ordering::Release);
         conn
+    }
+
+    /// The clients of the registered connections, in the order they joined.
+    pub(crate) fn infos(&self) -> Vec<ClientInfo> {
+        self.conns
+            .read()
+            .iter()
+            .map(|conn| conn.info.clone())
+            .collect()
+    }
+
+    /// Ends every connection with `close`; a connection keeps a reason it
+    /// was given before.
+    pub(crate) fn close_all(&self, close: Close) {
+        for conn in self.conns.read().iter() {
+            conn.close(close.clone());
+        }
+    }
+
+    /// Ends the connection numbered `serial` with `close`; returns whether
+    /// it was registered.
+    pub(crate) fn close_one(&self, serial: u64, close: Close) -> bool {
+        let conns = self.conns.read();
+        let Some(conn) = conns.iter().find(|conn| conn.info.serial() == serial) else {
+            return false;
+        };
+        conn.close(close);
+        true
+    }
+
+    /// Asks every connection's client to repaint after `duration` seconds.
+    pub(crate) fn repaint(&self, duration: f32) {
+        for conn in self.conns.read().iter() {
+            conn.repaint(duration);
+        }
     }
 
     /// Removes `conn`; producers stop marking it.

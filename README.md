@@ -616,22 +616,64 @@ server, so what the UI changed while disconnected is replaced. A request that
 was pending when the connection ended fails with `Disconnected`; requests are
 never carried over to a new connection.
 
-## One client at a time
+## Clients and viewers
 
-The server serves one client. By default a client that connects takes over and
-the connected one is closed. With `client_policy=ClientPolicy.Reject` in the
-Python server's constructor (`client_policy` in the Rust `ServerOptions`) the
-connected client stays and newcomers are refused as busy. A client that
-vanished without closing its connection, such as a sleeping laptop, then keeps
-its place until the heartbeat drops it, 20 s by default; with the heartbeat
-disabled, call `disconnect_client` to free the place.
+The server serves one active client, which changes states, sends signals,
+requests and transfers, and answers the server's questions. Next to it the
+server can admit passive clients, viewers that watch the same states without
+changing them. Viewers are off by default: `max_passive_clients` in the Python
+server's constructor (the same field in the Rust `ServerOptions`) sets how
+many the server admits.
+
+A client asks for a role when it connects: `client.connect()` asks for
+`Role::Active`, `client.connect_as(Role::Passive)` for a viewer's role. The
+server grants one by its `client_policy` (the same name in Python and Rust):
+
+| Policy | Asks for the active role while one is connected | Asks for the passive role |
+|---|---|---|
+| `Replace` (default) | takes over; the connected one is closed as `Replaced` | becomes a viewer, or is refused as `Full` at the limit |
+| `Reject` | is refused as `Busy` | the same |
+| `Passive` | becomes a viewer, or is refused as `Full` at the limit | the same |
+
+`Passive` needs `max_passive_clients` above 0; creating the server fails
+otherwise. A client that vanished without closing its connection, such as a
+sleeping laptop, keeps its place until the heartbeat drops it, 20 s by
+default; with the heartbeat disabled, call `disconnect_client` to free the
+place.
+
+`client.role()` returns the granted role, or before any grant the one asked
+for. A viewer keeps its role after its connection ends, and automatic
+reconnecting asks for the role of the last `connect` or `connect_as` call
+that took effect; to change the role, call `disconnect()` first. On a viewer
+a write changes nothing locally and sends nothing: a `Value` set is dropped,
+a `Request` ends as `Failed(RequestError::Passive)` and an upload as
+`Failed(TransferError::Passive)`. A UI can check the role once at its top and
+disable its widgets:
+
+```rust
+ui.add_enabled_ui(client.role() == Role::Active, |ui| {
+    // The application's widgets.
+});
+```
+
+A viewer receives every state the active client receives, as its latest
+content: values, statics, collections, data, images and cached takes. When the
+server changes a state faster than a viewer reads, the viewer skips to the
+newest content instead of falling behind, and a viewer never holds up the
+active client. A viewer receives no queries, no takes that were not cached
+and no file transfers. Repaint requests reach viewers too. Each viewer is
+served by a thread of its own, so a server that admits many viewers runs as
+many threads.
 
 The server describes each client with a `ClientInfo`: its `address`
 (`ip:port`), the `role` it was granted and the `description` it gave. The
-connect and disconnect callbacks receive it, `clients()` lists the connected
-client, and `disconnect_client(client)` disconnects that client if it is
-still connected; without an argument it disconnects the connected client.
-Two infos are equal when they describe the same connection:
+connect and disconnect callbacks receive it for active and passive clients
+alike, `clients()` lists the active client first and then the viewers in the
+order they joined, and `disconnect_client(client)` disconnects that client if
+it is still connected; without an argument it disconnects the active client.
+`is_connected()` tells whether an active client is connected: a server with
+only viewers waits for nobody. Two infos are equal when they describe the
+same connection:
 
 ```python
 from egui_states import ClientInfo
@@ -686,15 +728,10 @@ fails after the client builder's `connect_timeout` (10 s by default). The
 server sends its reasons in the WebSocket close frame, so browser clients
 receive them too.
 
-Every connection has a role, which the server grants when it accepts the
-client: `Role::Active` for the client it serves, which is every client the
-server accepts so far. `client.connect()` asks for it;
-`client.connect_as(Role::Passive)` asks for a viewer's role instead, which
-the server refuses as `Full`, since it admits no passive clients.
-`client.role()` returns the granted role, or before any grant the one asked
-for. A client can describe itself with `ClientBuilder::description`, a label
-of at most 128 bytes sent with every handshake; a longer one fails every
-attempt with `InvalidSettings` before a connection is opened.
+A client can describe itself with `ClientBuilder::description`, a label of at
+most 128 bytes sent with every handshake; a longer one fails every attempt
+with `InvalidSettings` before a connection is opened. The error reports a
+viewer sends reach `on_client_message` like those of the active client.
 
 ## Logging
 

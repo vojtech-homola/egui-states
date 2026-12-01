@@ -48,9 +48,12 @@ def test_client_policies_are_validated():
     from egui_states_test_bindings import StatesServer  # ty: ignore[import-not-found]
 
     for policy in ClientPolicy:
-        StatesServer(signals_workers=1, client_policy=policy)
+        StatesServer(signals_workers=1, client_policy=policy, max_passive_clients=1)
+    # Admitting new active clients as passive ones needs room for them.
+    with pytest.raises(ValueError, match="max_passive_clients"):
+        StatesServer(signals_workers=1, client_policy=ClientPolicy.Passive)
     # Values an untyped caller might pass.
-    for policy in ["reject", "Reject", 2, -1]:
+    for policy in ["reject", "Reject", 3, -1]:
         with pytest.raises(ValueError, match="ClientPolicy"):
             StatesServer(signals_workers=1, client_policy=cast(Any, policy))
 

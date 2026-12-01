@@ -27,3 +27,7 @@ harness = false
 [[bench]]
 name = "burst"
 harness = false
+
+[[bench]]
+name = "passive"
+harness = false

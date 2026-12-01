@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{Notify, OwnedMutexGuard};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 use crate::PROTOCOL_VERSION;
 use crate::event::Event;
@@ -27,12 +27,16 @@ use crate::protocol::{
 use crate::server_core::admission::{ClientInfo, ClientPolicy, Request};
 use crate::server_core::http::origin::OriginPolicy;
 use crate::server_core::http::web::{WebSite, WebSlot};
-use crate::server_core::net::heartbeat::{Activity, Heartbeat};
+use crate::server_core::net::heartbeat::{
+    self, Activity, Heartbeat, next_ping, report_silent, unless_silent,
+};
 use crate::server_core::net::sender::{LaneReceiver, MessageReceiver, MessageSender, SenderData};
 use crate::server_core::net::socket_reader::{ClientMessage, SocketReader, Watched};
 use crate::server_core::net::transport::{
     FrameSink, FrameSource, Listener, Opened, Outgoing, Served,
 };
+use crate::server_core::passive::serve::{self, Passive};
+use crate::server_core::passive::{Hub, PassiveConn};
 use crate::server_core::server::ServerStatesList;
 use crate::server_core::signals::{ON_CONNECT_REQUEST_ID, SignalsManager};
 
@@ -146,6 +150,205 @@ pub(crate) struct Session {
     pub(crate) transfers: Engine,
     /// Whether any state uses the low-priority lane.
     pub(crate) low_priority: bool,
+    /// The passive connections; `None` when the server admits none.
+    pub(crate) passives: Option<Arc<Hub>>,
+    /// How many passive clients the server admits.
+    pub(crate) max_passive: usize,
+    /// Faults a test injects.
+    #[cfg(test)]
+    pub(crate) faults: Arc<SessionFaults>,
+}
+
+/// Faults a test injects into the run loop and the passive threads.
+#[cfg(test)]
+pub(crate) struct SessionFaults {
+    /// Faults of the passive threads.
+    pub(crate) passive: Arc<serve::Faults>,
+    /// Starting the thread of a passive client fails.
+    pub(crate) fail_spawn: AtomicBool,
+    /// The run loop holds the next passive client before it admits it: it
+    /// sets `held` and waits for `release`.
+    pub(crate) hold: AtomicBool,
+    pub(crate) held: Event,
+    pub(crate) release: Event,
+}
+
+#[cfg(test)]
+impl Default for SessionFaults {
+    fn default() -> Self {
+        Self {
+            passive: Arc::default(),
+            fail_spawn: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
+            held: Event::new(),
+            release: Event::new(),
+        }
+    }
+}
+
+/// The thread of a passive connection.
+type PassiveThread = (Arc<PassiveConn>, std::thread::JoinHandle<()>);
+
+/// Where a client that passed its handshake goes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    Active,
+    Passive,
+    Refuse(Close),
+}
+
+/// Where a client that asks for `asked` goes; `approved` when the
+/// connect-request callback accepted it, `seat_taken` when an active client
+/// is connected, with `passives` of at most `max_passive` passive clients
+/// connected.
+///
+/// Approval means "accepted in the role asked for": it replaces a connected
+/// active client, but does not lift the limit of passive clients.
+pub(crate) fn place(
+    asked: Role,
+    approved: bool,
+    policy: ClientPolicy,
+    seat_taken: bool,
+    passives: usize,
+    max_passive: usize,
+) -> Placement {
+    let passive = || match passives >= max_passive {
+        true => Placement::Refuse(Close::new(
+            close::FULL,
+            "refused a passive client: the server admits no more passive clients",
+        )),
+        false => Placement::Passive,
+    };
+    match asked {
+        Role::Passive => passive(),
+        Role::Active if !seat_taken || approved => Placement::Active,
+        Role::Active => match policy {
+            ClientPolicy::Replace => Placement::Active,
+            ClientPolicy::Reject => Placement::Refuse(Close::new(
+                close::BUSY,
+                "refused a client: another client is connected",
+            )),
+            ClientPolicy::Passive => passive(),
+        },
+    }
+}
+
+/// Undoes an admission the run loop did not finish: the thread of the
+/// passive connection then ends at once, without queuing a callback.
+struct AdmitGuard(Option<Arc<PassiveConn>>);
+
+impl Drop for AdmitGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            conn.stop.set();
+            conn.admitted.set();
+        }
+    }
+}
+
+/// Admits a passive client: registers its connection, starts its thread,
+/// and queues its `on_connect`, in the order the run loop admits clients.
+#[allow(clippy::too_many_arguments)]
+fn admit_passive<L: Listener>(
+    hub: &Arc<Hub>,
+    client: ClientInfo,
+    socket_tx: L::Sink,
+    socket_reader: SocketReader<L::Source>,
+    session: &Session,
+    pending: &mut JoinSet<Accepted<L>>,
+    threads: &mut Vec<PassiveThread>,
+) {
+    let conn = hub.join(client.clone());
+    let passive = Passive {
+        conn: conn.clone(),
+        hub: hub.clone(),
+        sink: serve::PassiveSink(socket_tx),
+        reader: socket_reader.map_source(serve::PassiveSource),
+        heartbeat: session.heartbeat,
+        signals: session.signals.clone(),
+        #[cfg(test)]
+        faults: session.faults.passive.clone(),
+    };
+    // Given back when the thread cannot start, so the client is told why.
+    let slot = Arc::new(Mutex::new(Some(passive)));
+    let thread_slot = slot.clone();
+    #[cfg(test)]
+    let spawned = match session.faults.fail_spawn.load(Ordering::Relaxed) {
+        true => Err(std::io::Error::other("injected spawn failure")),
+        false => spawn_passive(thread_slot),
+    };
+    #[cfg(not(test))]
+    let spawned = spawn_passive(thread_slot);
+    let handle = match spawned {
+        Ok(handle) => handle,
+        Err(error) => {
+            hub.leave(&conn);
+            session.signals.error(format_args!(
+                "failed to start the thread of a passive client ({}): {error}",
+                client.address()
+            ));
+            if let Some(passive) = slot.lock().take() {
+                let close = Close::new(
+                    close::CLOSED_BY_SERVER,
+                    "the server could not serve the client",
+                );
+                close_unread(pending, passive.sink.0, close);
+            }
+            return;
+        }
+    };
+    let mut guard = AdmitGuard(Some(conn.clone()));
+    session.signals.info(format_args!(
+        "passive client connected ({})",
+        client.address()
+    ));
+    session.signals.on_connect(&client);
+    conn.announced.store(true, Ordering::Release);
+    threads.push((conn.clone(), handle));
+    guard.0 = None;
+    conn.admitted.set();
+}
+
+/// Starts the thread of the passive connection in `slot`.
+fn spawn_passive<K: FrameSink, S: FrameSource>(
+    slot: Arc<Mutex<Option<Passive<K, S>>>>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("StatesPassive".to_string())
+        .spawn(move || {
+            let passive = slot.lock().take();
+            if let Some(passive) = passive {
+                serve::run(passive);
+            }
+        })
+}
+
+/// Joins the threads of passive connections that have ended.
+fn join_ended(threads: &mut Vec<PassiveThread>, signals: &SignalsManager) {
+    let mut index = 0;
+    while index < threads.len() {
+        if threads[index].1.is_finished() {
+            let (_, handle) = threads.swap_remove(index);
+            report_join(handle, signals);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// Joins the thread of a passive connection; a thread that panicked has
+/// already cleaned up after itself and is reported.
+pub(crate) fn report_join(handle: std::thread::JoinHandle<()>, signals: &SignalsManager) {
+    if let Err(panic) = handle.join() {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|text| text.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        signals.error(format_args!(
+            "the thread of a passive client panicked: {message}"
+        ));
+    }
 }
 
 /// The file data lane of one connection.
@@ -168,7 +371,7 @@ pub(crate) async fn run<L: Listener>(
     handshake: Handshake,
     web: WebSlot,
     session: Session,
-) -> MessageReceiver {
+) -> (MessageReceiver, Vec<std::thread::JoinHandle<()>>) {
     let Session {
         sender,
         connected,
@@ -182,8 +385,12 @@ pub(crate) async fn run<L: Listener>(
         heartbeat,
         transfers,
         low_priority,
+        passives,
+        max_passive,
         ..
     } = session.clone();
+    // The threads of the passive connections, until they have ended.
+    let mut threads: Vec<PassiveThread> = Vec::new();
     let admission = Admission {
         timeout: request_timeout,
         turn: Arc::default(),
@@ -201,6 +408,7 @@ pub(crate) async fn run<L: Listener>(
     let mut downloads: JoinSet<()> = JoinSet::new();
 
     loop {
+        join_ended(&mut threads, &signals);
         // check for stop event, a finished handshake or incoming connection
         let client = tokio::select! {
             biased;
@@ -261,24 +469,55 @@ pub(crate) async fn run<L: Listener>(
             _turn,
         } = client;
 
-        // No passive client is admitted: the limit of passive clients holds
-        // even for a client the connect-request callback approved.
-        if role == Role::Passive {
-            let reason = "the server admits no passive clients";
-            signals.warning(format_args!(
-                "refused a passive client: {reason} ({peer_addr})"
-            ));
-            close_unread(&mut pending, socket_tx, Close::new(close::FULL, reason));
-            continue;
-        }
-
-        // The authoritative check: no other connection can be published
-        // between it and the takeover below.
-        if !approved && policy == ClientPolicy::Reject && connected.load(Ordering::Acquire) {
-            let reason = "refused a client: another client is connected";
-            signals.warning(format_args!("{reason} ({peer_addr})"));
-            close_unread(&mut pending, socket_tx, Close::new(close::BUSY, reason));
-            continue;
+        // The authoritative decision: only the run loop admits clients, so
+        // no other connection is published between it and the admission,
+        // and passive clients only ever leave meanwhile, which frees room.
+        let placement = place(
+            role,
+            approved,
+            policy,
+            connected.load(Ordering::Acquire),
+            passives.as_ref().map_or(0, |hub| hub.count()),
+            max_passive,
+        );
+        match (placement, &passives) {
+            (Placement::Active, _) => {}
+            (Placement::Passive, Some(hub)) => {
+                #[cfg(test)]
+                if session.faults.hold.swap(false, Ordering::AcqRel) {
+                    session.faults.held.set();
+                    session.faults.release.wait_async().await;
+                }
+                let client = ClientInfo::new(
+                    serials.fetch_add(1, Ordering::Relaxed),
+                    peer_addr,
+                    Role::Passive,
+                    description,
+                );
+                admit_passive::<L>(
+                    hub,
+                    client,
+                    socket_tx,
+                    socket_reader,
+                    &session,
+                    &mut pending,
+                    &mut threads,
+                );
+                // The next connect request is decided against the passive
+                // clients it will see.
+                drop(_turn);
+                continue;
+            }
+            (Placement::Passive, None) => {
+                let close = Close::new(close::FULL, "the server admits no passive clients");
+                close_unread(&mut pending, socket_tx, close);
+                continue;
+            }
+            (Placement::Refuse(close), _) => {
+                signals.warning(format_args!("{} ({peer_addr})", close.reason));
+                close_unread(&mut pending, socket_tx, close);
+                continue;
+            }
         }
 
         let mut rx = match holder {
@@ -451,7 +690,12 @@ pub(crate) async fn run<L: Listener>(
         holder = ChannelHolder::Transfer(handler);
     }
 
-    match holder {
+    // No client is admitted any more. A passive client admitted after the
+    // server's own close of every passive one is closed here.
+    if let Some(hub) = &passives {
+        hub.close_all(Close::new(close::SERVER_STOPPED, "server stopped"));
+    }
+    let rx = match holder {
         // disconnect previous client
         ChannelHolder::Transfer(handler) => {
             signals.debug("terminating previous connection");
@@ -465,7 +709,19 @@ pub(crate) async fn run<L: Listener>(
             handler.await.expect("joining communication handler failed")
         }
         ChannelHolder::Rx(rx) => rx,
+    };
+    // A passive client that ends between frames closes within a second, one
+    // stopped in the middle of a frame at once; the server thread joins the
+    // threads once its runtime is shut down.
+    let ended = async {
+        for (conn, _) in &threads {
+            conn.done.wait_async().await;
+        }
+    };
+    if tokio::time::timeout(CLOSE_TIMEOUT, ended).await.is_err() {
+        signals.warning("a passive client did not end within the stop's time");
     }
+    (rx, threads.into_iter().map(|(_, handle)| handle).collect())
 }
 
 /// Sends `close` to a client the run loop will not serve, in a task of
@@ -968,7 +1224,7 @@ async fn reader<S: FrameSource>(
 /// waiting frame of the low-priority lane or a file chunk first, taking turns
 /// between the two. A busy normal lane then slows the other lanes down but
 /// never stops them.
-const STARVATION_GUARD: usize = 8;
+pub(crate) const STARVATION_GUARD: usize = 8;
 
 /// The client's answers to the marks of the low-priority lane, counted by the
 /// reader for the writer.
@@ -1123,12 +1379,7 @@ async fn writer<K: FrameSink>(
     // The connection counts as heard from when it starts, however long the
     // initial synchronization took.
     activity.touch();
-    let mut pings = heartbeat.map(|heartbeat| {
-        let interval = heartbeat.interval();
-        let mut pings = interval_at(Instant::now() + interval, interval);
-        pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        pings
-    });
+    let mut pings = heartbeat::pings(heartbeat);
 
     loop {
         // Taken on every turn, so answers never wait behind the lanes, and
@@ -1319,45 +1570,12 @@ async fn send<K: FrameSink>(
     }
 }
 
-async fn next_ping(pings: &mut Option<Interval>) {
-    match pings {
-        Some(pings) => {
-            pings.tick().await;
-        }
-        None => std::future::pending().await,
-    }
-}
-
-/// Runs `operation` to completion, or with a heartbeat until the client has
-/// been silent for the heartbeat timeout; `None` means the client went silent.
-async fn unless_silent<T>(
-    operation: impl Future<Output = T>,
-    heartbeat: Option<Heartbeat>,
-    activity: &Activity,
-) -> Option<T> {
-    match heartbeat {
-        None => Some(operation.await),
-        Some(heartbeat) => tokio::select! {
-            biased;
-            output = operation => Some(output),
-            () = activity.expired(heartbeat.timeout) => None,
-        },
-    }
-}
-
-fn report_silent(signals: &SignalsManager, heartbeat: Heartbeat) {
-    signals.warning(format_args!(
-        "client sent nothing for {:?}, disconnecting it",
-        heartbeat.timeout
-    ));
-}
-
 // A helper struct to receive from MessageReceiver and create micro-batches
 /// Messages larger than this are not merged with others into one frame:
 /// appending would copy them again, and they fill a frame on their own. In
 /// the `burst` benchmark merging 16 KiB messages is a gain and merging
 /// 100 KiB messages a loss.
-const MERGE_LIMIT: usize = 64 * 1024;
+pub(crate) const MERGE_LIMIT: usize = 64 * 1024;
 
 struct DataReceiver {
     rx: LaneReceiver,
@@ -1611,6 +1829,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "passive_tests.rs"]
+mod passive_tests;
+
+#[cfg(test)]
 mod run_tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::AtomicUsize;
@@ -1711,7 +1933,7 @@ mod run_tests {
         stop_event: Event,
         probe: Arc<ResetProbe>,
         transfers: Engine,
-        handle: JoinHandle<MessageReceiver>,
+        handle: JoinHandle<(MessageReceiver, Vec<std::thread::JoinHandle<()>>)>,
     }
 
     impl TestServer {
@@ -1807,6 +2029,9 @@ mod run_tests {
                     heartbeat,
                     transfers: transfers.clone(),
                     low_priority: false,
+                    passives: None,
+                    max_passive: 0,
+                    faults: Default::default(),
                 },
             ));
             Self {
@@ -1917,6 +2142,9 @@ mod run_tests {
                 heartbeat: None,
                 transfers,
                 low_priority: true,
+                passives: None,
+                max_passive: 0,
+                faults: Default::default(),
             };
             let answers = Arc::new(LaneAnswers::default());
             let writer_answers = answers.clone();

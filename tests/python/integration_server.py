@@ -605,8 +605,17 @@ def run_scenario(probe, scenario):
 
 
 def _run_scenario(probe, scenario, errors, warnings, client_policy):
-    policy = client_policy.Reject if scenario == "busy-client" else client_policy.Replace
-    server = StatesServer(error_handler=errors.append, version=StatesServer.VERSION_HASH, client_policy=policy)
+    policy, max_passive = {
+        "busy-client": (client_policy.Reject, 0),
+        "passive-clients": (client_policy.Replace, 2),
+        "passive-policy": (client_policy.Passive, 1),
+    }.get(scenario, (client_policy.Replace, 0))
+    server = StatesServer(
+        error_handler=errors.append,
+        version=StatesServer.VERSION_HASH,
+        client_policy=policy,
+        max_passive_clients=max_passive,
+    )
     configure(server.states)
     if scenario == "connect-request":
         asked = []

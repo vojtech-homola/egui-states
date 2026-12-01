@@ -12,11 +12,11 @@ use crate::protocol::Role;
 /// How long a connect-request callback may take by default.
 pub(crate) const DEFAULT_CONNECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// What the server does with a client that connects while another client is
-/// connected.
+/// What the server does with a client that asks for the active role while
+/// an active client is connected.
 ///
-/// The server serves one client at a time. A connect-request callback, when
-/// registered, decides instead of the policy.
+/// The server serves one active client at a time. A connect-request
+/// callback, when registered, decides instead of the policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ClientPolicy {
     /// The new client takes over the connection. The connected client is
@@ -26,6 +26,10 @@ pub enum ClientPolicy {
     /// The connected client keeps the connection. The new client is refused
     /// and reports `CloseReason::Busy`.
     Reject,
+    /// The new client joins as a passive client, or is refused as
+    /// `CloseReason::Full` when the server admits no more. Needs
+    /// `max_passive_clients` above 0.
+    Passive,
 }
 
 impl ClientPolicy {
@@ -35,6 +39,7 @@ impl ClientPolicy {
         match code {
             0 => Some(Self::Replace),
             1 => Some(Self::Reject),
+            2 => Some(Self::Passive),
             _ => None,
         }
     }
@@ -232,12 +237,16 @@ mod tests {
     /// The numbers are the values of the Python `ClientPolicy` enum.
     #[test]
     fn python_codes_name_the_policies() {
-        for (code, policy) in [ClientPolicy::Replace, ClientPolicy::Reject]
-            .into_iter()
-            .enumerate()
+        for (code, policy) in [
+            ClientPolicy::Replace,
+            ClientPolicy::Reject,
+            ClientPolicy::Passive,
+        ]
+        .into_iter()
+        .enumerate()
         {
             assert_eq!(ClientPolicy::from_code(code as u8), Some(policy));
         }
-        assert_eq!(ClientPolicy::from_code(2), None);
+        assert_eq!(ClientPolicy::from_code(3), None);
     }
 }

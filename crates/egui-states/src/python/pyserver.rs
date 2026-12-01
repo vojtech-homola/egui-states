@@ -363,6 +363,7 @@ impl StateServerCore {
         allowed_origins=Vec::new(),
         transfer_profile=1,
         client_policy=0,
+        max_passive_clients=0,
         connect_request_timeout=DEFAULT_CONNECT_REQUEST_TIMEOUT.as_secs_f64(),
         tls=false,
         tls_cert=None,
@@ -377,6 +378,7 @@ impl StateServerCore {
         allowed_origins: Vec<String>,
         transfer_profile: u8,
         client_policy: u8,
+        max_passive_clients: usize,
         connect_request_timeout: f64,
         tls: bool,
         tls_cert: Option<PathBuf>,
@@ -406,7 +408,7 @@ impl StateServerCore {
             AdmissionSettings {
                 policy: client_policy,
                 request_timeout: connect_request_timeout,
-                max_passive: 0,
+                max_passive: max_passive_clients,
             },
             TlsSettings {
                 enabled: tls,
@@ -2481,9 +2483,20 @@ mod tests {
     fn a_missing_map_key_is_the_argument_of_its_key_error() {
         Python::initialize();
         Python::attach(|py| {
-            let core =
-                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
-                    .unwrap();
+            let core = StateServerCore::new(
+                None,
+                None,
+                None,
+                Vec::new(),
+                1,
+                0,
+                0,
+                5.0,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
             let class = |object_type: PyObjectClass| Bound::new(py, object_type).unwrap();
             let pair = class(tu(py, vec![class(U8), class(STR)]).unwrap());
             let optional = class(opt(py, &class(U16)));
@@ -2542,9 +2555,20 @@ mod tests {
     ) {
         Python::initialize();
         let core = Python::attach(|py| {
-            let core =
-                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
-                    .unwrap();
+            let core = StateServerCore::new(
+                None,
+                None,
+                None,
+                Vec::new(),
+                1,
+                0,
+                0,
+                5.0,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
             Py::new(py, core).unwrap()
         });
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -2642,9 +2666,20 @@ mod tests {
             .unwrap()
             .port();
         let (core, id, type_id) = Python::attach(|py| {
-            let core =
-                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
-                    .unwrap();
+            let core = StateServerCore::new(
+                None,
+                None,
+                None,
+                Vec::new(),
+                1,
+                0,
+                0,
+                5.0,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
             let text = Bound::new(py, STR).unwrap();
             let id = core
                 .add_request(py, "root.request".to_string(), &text, &text)
@@ -2703,9 +2738,20 @@ mod tests {
             .unwrap()
             .port();
         let (core, ids, type_ids) = Python::attach(|py| {
-            let core =
-                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
-                    .unwrap();
+            let core = StateServerCore::new(
+                None,
+                None,
+                None,
+                Vec::new(),
+                1,
+                0,
+                0,
+                5.0,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
             let text = Bound::new(py, STR).unwrap();
             let empty = Bound::new(py, EMP).unwrap();
             let text_query = core

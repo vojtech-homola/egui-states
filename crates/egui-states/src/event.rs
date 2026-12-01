@@ -152,7 +152,7 @@ impl Event {
     }
 
     /// Waits until the event is set, leaving it set.
-    #[cfg(feature = "client")]
+    #[cfg(any(feature = "server", feature = "python", feature = "client"))]
     pub(crate) async fn wait_async(&self) {
         self.wait_for_async(false).await
     }

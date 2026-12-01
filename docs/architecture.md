@@ -47,8 +47,8 @@ an application library imported by a separate GUI launcher package.
 
 ## Admitting a client
 
-The server serves one client at a time. A new connection goes through these
-steps; the first that refuses it closes the connection with a WebSocket close
+The server serves one active client and up to `max_passive_clients` passive
+ones. A new connection goes through these steps; the first that refuses it closes the connection with a WebSocket close
 code from the application range and a readable reason, which the client reports
 as a `CloseReason`.
 
@@ -74,20 +74,28 @@ as a `CloseReason`.
    the while: one that leaves ends its request, also while it waits for its
    turn, and a later answer is ignored. A waiting client sends nothing until
    the server's first synchronization message; one that does is refused.
-4. A client that asks for the passive role is refused with 4008, which it
-   reports as `Full`: the server admits no passive clients. The connect-request
-   callback cannot lift this; its approval means "accepted in the role asked
-   for".
-5. Without a callback, `ClientPolicy::Reject` refuses the client with 4003 while
-   another client is connected. The check is made where the run loop publishes
-   connections, so no other client can connect in between.
-6. The connected client, if any, is closed with 4005, and the new one is
-   synchronized. The first message of the accepted connection is `Role`, the
-   role the server granted; the transfer limits, the heartbeat timeout and the
-   synchronization follow. The client records the granted role before it
-   applies any state message.
+4. The role is decided. A client that asks for the passive role becomes
+   passive while the server has room for one more passive client, and is
+   refused with 4008 otherwise, which it reports as `Full`. A client that
+   asks for the active role gets it when no active client is connected or
+   the connect-request callback approved it; otherwise the policy decides:
+   `ClientPolicy::Replace` gives it the active role, `ClientPolicy::Reject`
+   refuses it with 4003, and `ClientPolicy::Passive` makes it passive, or
+   refuses it with 4008 at the limit. An approval means "accepted in the role
+   asked for": it never lifts the limit of passive clients. The decision is
+   made where the run loop publishes connections, so no other client can
+   take the seat in between.
+5. An active client: the connected one, if any, is closed with 4005, and the
+   new one is synchronized. The first message of the accepted connection is
+   `Role`, the role the server granted; the transfer limits, the heartbeat
+   timeout and the synchronization follow. The client records the granted
+   role before it applies any state message.
+6. A passive client is handed to a thread of its own (see "Passive
+   clients"), which sends `Role` and the heartbeat timeout first and then a
+   snapshot of every state. If the thread cannot start, the client is closed
+   with 4006 and no callback runs for it.
 
-The server also closes with 4006 when it disconnects the client or fails to
+The server also closes with 4006 when it disconnects a client or fails to
 synchronize a new client, and with 4007 when it stops. A client that stops
 answering is dropped by the heartbeat without a close frame, as it no longer
 reads; the client then reports `ConnectionLost`, as it does when the server
@@ -496,6 +504,63 @@ After eight frames of normal messages in a row, the server first sends one
 waiting frame of the low-priority lane or one chunk of file data, taking turns
 between the two, so a busy normal lane slows the other lanes down but never
 stops them.
+
+## Passive clients
+
+The active client has the seat: the session of the run loop, its message
+queue, its scheduler and its acknowledgements. Passive clients have none of
+that. The server keeps them in a registry, the `Hub` of
+`server_core/passive`, which exists only when `max_passive_clients` is above
+0, and every passive connection is served by a thread of its own
+(`StatesPassive`) with a current-thread runtime. The socket was accepted on
+the server's runtime; reading and writing it from another runtime works,
+because the socket is registered with the server's I/O driver, which keeps
+running. When the server stops, it closes every passive client before its
+runtime goes, and the stop returns only once every passive thread has ended.
+
+What a passive client still has to receive is an entry per state: for most
+states a flag, for keyed states (`DataMulti`, `ImageMulti`, `DataMultiTake`)
+a reset flag and the keys to resend. Every producer marks the entries of
+every passive connection through its state's `Mirror`, under the storage
+lock right after storing its change, and wakes the passive threads whose
+connection had nothing pending. A passive thread builds what an entry asks
+for from the storage when it is its turn: a snapshot, never a queue of the
+changes, so a viewer that reads slowly skips to the newest content and costs
+the producers nothing but the marks. Without a registry the marks do nothing.
+A keyed entry that would track more than twice the state's keys plus a few
+collapses to "everything", which ends in one reset and the present keys.
+
+The lock order is the state's storage lock, then the registry, then the
+entry; a passive thread never holds an entry or the registry while it takes a
+storage lock, and passive code takes no lock of the scheduler, so a passive
+client never waits for the active client's acknowledgements. Debug builds
+assert that no entry is held when a storage lock is taken.
+
+A passive thread sends one frame per turn of its loop and checks before every
+frame whether it should stop and whether a ping is due, so a long snapshot
+does not starve the heartbeat. A turn holds every pending small state, one
+unit of the bulk states (a whole `Data` or image, or one key of a keyed
+state, with low-priority states taking a turn when they have waited too
+long), and a pending repaint. The frames follow the rules of the active
+connection's writer. A stop between two frames sends the close frame; a stop
+while a frame is being written drops the connection after a short timeout,
+so a viewer that does not read cannot hold up `disconnect_client` or `stop`.
+`on_connect` of a passive client is queued once its thread is admitted, and
+`on_disconnect` by a guard the thread drops when it ends, also when it
+panics; a thread that never started queues neither.
+
+What a passive client sends is read only for its error reports, which reach
+`on_client_message`. Anything else is dropped: the first of each kind is
+logged as a warning naming the client, the rest at debug level. The client
+already sends nothing else on a passive connection, so this only catches a
+client that misbehaves.
+
+None of this touches the active path. The active session writes as before,
+its serializer loop has no check per message, and "server wins" of
+concurrent `Value` writes is unchanged: it decides between the server and
+the active client, the only client that writes, and a passive client's
+writes never reach a state. A passive connection that ends resets nothing of
+the active client's: no signals, no transfers, no pending acknowledgements.
 
 ## File transfers
 

@@ -9,6 +9,24 @@ pub fn register_callbacks(server: &StatesServer) -> Vec<s::CallbackHandle> {
     let states = &server.states;
     let mut callbacks = Vec::new();
 
+    // The operator and every viewer are reported the same way; the role
+    // tells them apart.
+    callbacks.push(server.on_connect(|client| {
+        println!(
+            "{:?} client connected: {} from {}",
+            client.role(),
+            client.description(),
+            client.address()
+        );
+    }));
+    callbacks.push(server.on_disconnect(|client| {
+        println!(
+            "{:?} client disconnected: {}",
+            client.role(),
+            client.description()
+        );
+    }));
+
     let download = states.transfers.download.clone();
     let request_download = &states.transfers.request_download;
     callbacks.push(request_download.on_request(move |mebibytes| {

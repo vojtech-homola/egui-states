@@ -21,6 +21,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut port = 8091;
     let mut web = None;
     let mut tls = false;
+    // Viewers watch the operator's session without changing anything.
+    let mut max_passive = 4;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" => {
@@ -31,13 +33,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--web" => web = Some(args.next().ok_or("--web requires a directory")?),
             "--tls" => tls = true,
-            _ => return Err("Usage: showcase-server [--port PORT] [--web DIR] [--tls]".into()),
+            "--max-passive" => {
+                max_passive = args
+                    .next()
+                    .ok_or("--max-passive requires a number")?
+                    .parse::<usize>()?
+            }
+            _ => {
+                return Err(
+                    "Usage: showcase-server [--port PORT] [--web DIR] [--tls] [--max-passive N]"
+                        .into(),
+                );
+            }
         }
     }
     let mut options = egui_states::server::ServerOptions::new();
     options.web_path = web.map(std::path::PathBuf::from);
     // A certificate generated for this run; clients pin it by its fingerprint.
     options.tls = tls;
+    options.max_passive_clients = max_passive;
     let demo = showcase_server::setup_server_with_options(options)?;
     if let Some(fingerprint) = demo.server.tls_fingerprint() {
         println!("TLS certificate fingerprint (SHA-256): {fingerprint}");

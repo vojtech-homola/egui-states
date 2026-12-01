@@ -24,6 +24,16 @@ use crate::server_core::states::vec::ValueList;
 
 type Frames = Vec<(Bytes, bool)>;
 
+/// The client of a test connection.
+fn viewer() -> ClientInfo {
+    ClientInfo::new(
+        1,
+        "127.0.0.1:1".into(),
+        crate::protocol::Role::Passive,
+        String::new(),
+    )
+}
+
 /// A change of the state at the index, made with a byte.
 type Change<'a> = (usize, Box<dyn Fn(u8) + 'a>);
 
@@ -221,7 +231,7 @@ fn header(message: &[u8]) -> ServerHeader {
 #[test]
 fn a_change_flags_the_entry_and_wakes_once() {
     let states = States::new();
-    let conn = states.hub.join();
+    let conn = states.hub.join(viewer());
     let changes: [Change<'_>; 10] = [
         (
             VALUE,
@@ -306,7 +316,7 @@ fn a_change_flags_the_entry_and_wakes_once() {
         assert!(conn.clear_dirty(index));
         let units = states.drain(&conn, index);
         assert!(!conn.entry(index).lock().has_work(), "state {index}");
-        let fresh = states.hub.join();
+        let fresh = states.hub.join(viewer());
         let mut expected = bytes(&states.drain(&fresh, index));
         if index == IMAGES || index == MULTI {
             // Only the changed key is owed, not the reset before it.
@@ -326,7 +336,7 @@ fn a_change_flags_the_entry_and_wakes_once() {
 #[test]
 fn a_value_take_snapshot_is_empty() {
     let states = States::new();
-    let conn = states.hub.join();
+    let conn = states.hub.join(viewer());
     let (out, more) = states.take(&conn, TAKE);
     assert!(out.is_empty() && !more);
     assert!(!conn.entry(TAKE).lock().has_work());
@@ -339,7 +349,7 @@ fn a_value_take_snapshot_is_empty() {
 #[test]
 fn only_cached_takes_flag_their_entry() {
     let states = States::new();
-    let conn = states.hub.join();
+    let conn = states.hub.join(viewer());
     states.catch_up(&conn);
     let slice = [7];
     let data = || crate::server_core::states::data::DataSlice {
@@ -380,7 +390,7 @@ fn a_dropped_client_write_does_not_flag() {
         Mirror::new(0, Some(hub.clone())),
     );
     hub.install(vec![(value.clone(), Class::Small)]);
-    let conn = hub.join();
+    let conn = hub.join(viewer());
     {
         let mut out = Vec::new();
         value.take(conn.entry(0), &mut out).unwrap();
@@ -412,7 +422,7 @@ fn a_dropped_client_write_does_not_flag() {
 #[test]
 fn keyed_states_flag_only_the_changed_key() {
     let states = States::new();
-    let conn = states.hub.join();
+    let conn = states.hub.join(viewer());
     for key in 0..4 {
         states
             .multi
@@ -476,7 +486,7 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
             .set_image(key, image(key as u8), None, false)
             .unwrap();
     }
-    let conn = states.hub.join();
+    let conn = states.hub.join(viewer());
     let (reset, more) = states.take(&conn, IMAGES);
     assert!(more);
     assert_eq!(reset.len(), 1);
@@ -532,7 +542,7 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
     for key in [8, 2, 6] {
         states.multi.set(key, u16_slice(&[1]), false).unwrap();
     }
-    let fresh = states.hub.join();
+    let fresh = states.hub.join(viewer());
     let order = states
         .drain(&fresh, MULTI)
         .iter()
@@ -570,7 +580,7 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
 #[test]
 fn key_churn_is_bounded_and_ends_equal_to_the_server() {
     let states = States::new();
-    let conn = states.hub.join();
+    let conn = states.hub.join(viewer());
     states.catch_up(&conn);
     // The state holds 11 keys between a set and the removal after it.
     let bound = 2 * 11 + KEY_SLACK;
@@ -588,7 +598,7 @@ fn key_churn_is_bounded_and_ends_equal_to_the_server() {
     for index in [MULTI, IMAGES] {
         let units = states.drain(&conn, index);
         assert!(units.len() <= 1 + bound, "{} units", units.len());
-        let fresh = states.hub.join();
+        let fresh = states.hub.join(viewer());
         let mut applied = HashMap::new();
         let mut expected = HashMap::new();
         apply_keyed(&mut applied, &units);
@@ -642,7 +652,7 @@ fn without_a_hub_every_mirror_call_does_nothing() {
 #[should_panic(expected = "entry mutex is held")]
 fn a_storage_lock_under_an_entry_lock_is_caught() {
     let states = States::new();
-    let conn = states.hub.join();
+    let conn = states.hub.join(viewer());
     let _held = conn.entry(VALUE).lock();
     let mut out = Vec::new();
     let _ = states.state(DATA).take(conn.entry(DATA), &mut out);
@@ -756,7 +766,7 @@ fn stress() {
             let mut random = Random(0x1234_5678 ^ (thread + 1));
             let mut kept = None;
             while running.load(Ordering::Acquire) {
-                let conn = states.hub.join();
+                let conn = states.hub.join(viewer());
                 let mut applied: [Applied; 4] = Default::default();
                 let turns = random.next(50) + 1;
                 for _ in 0..turns {
@@ -805,7 +815,7 @@ fn stress() {
                 }
             }
         }
-        let fresh = states.hub.join();
+        let fresh = states.hub.join(viewer());
         for (slot, &index) in indices.iter().enumerate() {
             let mut expected = Applied::Nothing;
             for unit in states.drain(&fresh, index) {

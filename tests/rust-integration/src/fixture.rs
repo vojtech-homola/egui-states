@@ -457,13 +457,16 @@ impl Fixture {
         }
         let logged_before = SERVER_LOGS.0.lock().unwrap().len();
         let errors = Arc::new(Mutex::new(Vec::new()));
-        let client_policy = match scenario {
-            "busy-client" => s::ClientPolicy::Reject,
-            _ => s::ClientPolicy::Replace,
+        let (client_policy, max_passive_clients) = match scenario {
+            "busy-client" => (s::ClientPolicy::Reject, 0),
+            "passive-clients" => (s::ClientPolicy::Replace, 2),
+            "passive-policy" => (s::ClientPolicy::Passive, 1),
+            _ => (s::ClientPolicy::Replace, 0),
         };
         let server = StatesServer::with_options(s::ServerOptions {
             version: Some(StatesServer::VERSION_HASH),
             client_policy,
+            max_passive_clients,
             ..s::ServerOptions::default()
         })?;
         let states = &server.states.integration;

@@ -572,29 +572,45 @@ async fn run_session(
 
     // File transfers run for this connection only. Their control frames share
     // the message queue, so they keep their order with the state messages;
-    // file data goes in its own lane, sent only when no message waits.
+    // file data goes in its own lane, sent only when no message waits. A
+    // passive connection has no transfers: the engine is not attached, and
+    // the send task gets a closed data lane.
     let transfers = vals.transfers.clone();
     let lane_sender = sender.clone();
-    let generation = transfers.attach(Arc::new(move |message| {
-        lane_sender.send(ChannelMessage::Raw(message));
-    }));
+    let generation = (role == Role::Active).then(|| {
+        transfers.attach(Arc::new(move |message| {
+            lane_sender.send(ChannelMessage::Raw(message));
+        }))
+    });
+    let detach = {
+        let transfers = transfers.clone();
+        move || {
+            if let Some(generation) = generation {
+                transfers.detach(generation);
+            }
+        }
+    };
     let (chunk_tx, chunks) = mpsc::channel(1);
     let pump_future = {
-        let transfers = transfers.clone();
+        let (transfers, detach) = (transfers.clone(), detach.clone());
         async move {
+            let Some(generation) = generation else {
+                drop(chunk_tx);
+                return;
+            };
             // A panicking pump would leave the transfers stuck; fail them.
             if catch_panic(transfers.pump(generation, chunk_tx))
                 .await
                 .is_err()
             {
-                transfers.detach(generation);
+                detach();
             }
         }
     };
 
     let recv_future = {
         let (vals, client, sender) = (vals.clone(), client.clone(), sender.clone());
-        let transfers = transfers.clone();
+        let detach = detach.clone();
         let received = received.clone();
         async move {
             // A shutdown and the user's disconnect stop reading at once; the
@@ -606,7 +622,7 @@ async fn run_session(
             let end = Abortable::new(client.until_shutdown(read), abort_registration).await;
             // The connection is over: unfinished transfers fail, which also
             // ends the pump.
-            transfers.detach(generation);
+            detach();
             // Set before the queue is closed: the send task takes a queue
             // closed earlier for the user's disconnect.
             received.set();
@@ -654,7 +670,11 @@ async fn run_session(
     let (recv_end, send_end) = {
         let pump_task = tokio::spawn(pump_future);
         let sink_engine = transfers.clone();
-        let sink_task = tokio::spawn(async move { sink_engine.sink_worker(generation).await });
+        let sink_task = tokio::spawn(async move {
+            if let Some(generation) = generation {
+                sink_engine.sink_worker(generation).await;
+            }
+        });
         let recv_task = tokio::spawn(recv_future);
         let send_task = tokio::spawn(send_future);
         let recv_end = recv_task.await.unwrap_or_else(|error| {
@@ -663,7 +683,7 @@ async fn run_session(
             Err(join_error_message(error))
         });
         let send_end = send_task.await.map_err(join_error_message);
-        transfers.detach(generation);
+        detach();
         pump_task.abort();
         sink_task.abort();
         (recv_end, send_end?)

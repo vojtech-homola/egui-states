@@ -19,7 +19,7 @@ use crate::hashing::{MAX_RESERVED_ID, NoHashMap, generate_value_id};
 use crate::protocol::close::{self, Close};
 use crate::protocol::data::DataType;
 use crate::protocol::{ServerHeader, check_value_size, serialize};
-use crate::server_core::admission::{AdmissionSettings, ClientInfo};
+use crate::server_core::admission::{AdmissionSettings, ClientInfo, ClientPolicy};
 use crate::server_core::file_transfer::{TransferEndpoint, record_event};
 use crate::server_core::http::origin::OriginPolicy;
 use crate::server_core::http::web::{LoadError, WebSite, WebSlot};
@@ -376,6 +376,11 @@ impl ServerConfig {
                 "the connect request timeout must be greater than zero".to_string(),
             ));
         }
+        if admission.policy == ClientPolicy::Passive && admission.max_passive == 0 {
+            return Err(LoadError::Invalid(
+                "the Passive client policy needs max_passive_clients above 0".to_string(),
+            ));
+        }
         let web_path = web_path
             .map(|path| {
                 std::path::absolute(path).map_err(|e| {
@@ -598,6 +603,9 @@ impl Server {
                 let request_timeout = self.config.admission.request_timeout;
                 let transfers = self.transfers.clone();
                 let low_priority = self.low_priority;
+                let passives = self.hub.clone();
+                let max_passive = self.config.admission.max_passive;
+                let thread_signals = self.signals.clone();
                 #[cfg(feature = "tls")]
                 let tls = self.config.tls.as_ref().map(|tls| tls.acceptor.clone());
 
@@ -615,7 +623,7 @@ impl Server {
                 let server_thread = thread::Builder::new().name("StatesServer".to_string());
                 stop_event.clear();
                 let thread_handle_res = server_thread.spawn(move || {
-                    runtime.block_on(async move {
+                    let outcome = runtime.block_on(async move {
                         let session = session::Session {
                             sender,
                             connected,
@@ -629,12 +637,25 @@ impl Server {
                             heartbeat,
                             transfers,
                             low_priority,
+                            passives,
+                            max_passive,
+                            #[cfg(test)]
+                            faults: Default::default(),
                         };
                         let listener = SocketListener::new(listener);
                         #[cfg(feature = "tls")]
                         let listener = listener.with_tls(tls);
                         session::run(listener, rx, stop_event, handshake, web, session).await
-                    })
+                    });
+                    // The sockets of passive clients stay registered with this
+                    // runtime; shutting it down makes the I/O of one that did
+                    // not end in time fail, so its thread ends too.
+                    let (rx, threads) = outcome;
+                    runtime.shutdown_timeout(Duration::from_secs(1));
+                    for thread in threads {
+                        session::report_join(thread, &thread_signals);
+                    }
+                    rx
                 });
 
                 match thread_handle_res {
@@ -671,6 +692,11 @@ impl Server {
                 *state = RunnerState::Stopped(rx);
             }
             RunnerState::Running(handle, _) => {
+                // The passive clients start closing at once; the run loop
+                // closes those it admits until it sees the stop.
+                if let Some(hub) = &self.hub {
+                    hub.close_all(Close::new(close::SERVER_STOPPED, "server stopped"));
+                }
                 self.close_with(close::SERVER_STOPPED, "server stopped");
                 self.connected.store(false, Ordering::Release);
                 self.stop_event.set();
@@ -685,14 +711,24 @@ impl Server {
         }
     }
 
-    /// Disconnects the connected client: any with `None`, otherwise only the
-    /// client of the connection numbered `serial`. A client that has left
-    /// already is ignored.
+    /// Disconnects a client: the active one with `None`, otherwise the
+    /// client of the connection numbered `serial`, active or passive. A
+    /// client that has left already is ignored.
     pub(crate) fn disconnect_client(&self, serial: Option<u64>) {
         // Held while closing, so a client taking over meanwhile is not the
         // one disconnected.
         let seat = self.seat.lock();
-        if serial.is_some() && seat.as_ref().map(ClientInfo::serial) != serial {
+        if let Some(serial) = serial
+            && seat.as_ref().map(ClientInfo::serial) != Some(serial)
+        {
+            drop(seat);
+            if let Some(hub) = &self.hub {
+                let close = Close::new(
+                    close::CLOSED_BY_SERVER,
+                    "the server disconnected the client",
+                );
+                hub.close_one(serial, close);
+            }
             return;
         }
         if self.connected.load(Ordering::Acquire) {
@@ -707,8 +743,21 @@ impl Server {
 
     /// The connected clients. It lists a client exactly while
     /// [`Self::is_connected`] holds.
+    /// The counters of the passive connections, or `None` when the server
+    /// admits no passive client.
+    #[cfg(feature = "bench")]
+    pub(crate) fn passive_counts(
+        &self,
+    ) -> Option<crate::server_core::passive::stats::PassiveCounts> {
+        self.hub.as_ref().map(|hub| hub.stats.counts())
+    }
+
     pub(crate) fn clients(&self) -> Vec<ClientInfo> {
-        session::seated(&self.seat, &self.connected)
+        let mut clients = session::seated(&self.seat, &self.connected);
+        if let Some(hub) = &self.hub {
+            clients.extend(hub.infos());
+        }
+        clients
     }
 
     /// Records why the server ends the current connection, if a client is
@@ -781,6 +830,9 @@ impl Server {
     /// low-priority change made earlier, and nothing would repaint when that
     /// change arrives.
     pub(crate) fn update(&self, duration: Option<f32>) -> Result<(), ()> {
+        if let Some(hub) = &self.hub {
+            hub.repaint(duration.unwrap_or(0.0));
+        }
         if self.connected.load(Ordering::Acquire) {
             let duration = duration.unwrap_or(0.0);
             let header = ServerHeader::Update(duration);
@@ -792,11 +844,9 @@ impl Server {
         Ok(())
     }
 
-    /// Registers the state `make` builds for `name`'s id; `kind` names the
-    /// state in the duplicate error.
-    /// Registers the state `make` creates from its id and its mirror; a
-    /// mirrored state of `low_priority` is served after the others by the
-    /// passive clients.
+    /// Registers the state `make` creates from `name`'s id and its mirror;
+    /// `kind` names the state in the duplicate error. A mirrored state of
+    /// `low_priority` is served after the others by the passive clients.
     fn register(
         &mut self,
         name: &str,

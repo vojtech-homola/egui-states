@@ -1,11 +1,26 @@
 fn main() {
     let mut args: Vec<_> = std::env::args().collect();
-    // `--description TEXT` before the other arguments describes every client
-    // of the run.
-    if args.get(1).map(String::as_str) == Some("--description") {
-        assert!(args.len() > 2, "--description needs a text");
-        egui_states_test_support::scenarios::set_description(args.remove(2));
-        args.remove(1);
+    // `--description TEXT` and `--role active|passive` before the other
+    // arguments describe the clients of the run and the role they ask for.
+    loop {
+        match args.get(1).map(String::as_str) {
+            Some("--description") => {
+                assert!(args.len() > 2, "--description needs a text");
+                egui_states_test_support::scenarios::set_description(args.remove(2));
+                args.remove(1);
+            }
+            Some("--role") => {
+                assert!(args.len() > 2, "--role needs active or passive");
+                let role = match args.remove(2).as_str() {
+                    "active" => egui_states::Role::Active,
+                    "passive" => egui_states::Role::Passive,
+                    other => panic!("unknown role {other}"),
+                };
+                egui_states_test_support::scenarios::set_role(role);
+                args.remove(1);
+            }
+            _ => break,
+        }
     }
     if args.len() == 2 && args[1] == "--list-scenarios" {
         for scenario in egui_states_test_support::scenarios::SCENARIOS {
@@ -16,7 +31,7 @@ fn main() {
     assert_eq!(
         args.len(),
         3,
-        "Usage: client-probe [--description TEXT] PORT SCENARIO | hold-query PORT | answer-notice PORT | --list-scenarios"
+        "Usage: client-probe [--description TEXT] [--role active|passive] PORT SCENARIO | hold-query PORT | answer-notice PORT | --list-scenarios"
     );
     // Also bounds the executable when invoked directly by Cargo integration tests.
     std::thread::spawn(|| {

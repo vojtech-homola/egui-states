@@ -104,6 +104,7 @@ class StateServerCore:
         allowed_origins: Sequence[str] = (),
         transfer_profile: int = 1,
         client_policy: int = 0,
+        max_passive_clients: int = 0,
         connect_request_timeout: float = 5.0,
         tls: bool = False,
         tls_cert: str | PathLike[str] | None = None,

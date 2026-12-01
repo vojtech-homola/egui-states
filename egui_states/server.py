@@ -21,9 +21,9 @@ _ON_CONNECT_REQUEST_ID = 4
 
 
 class ClientPolicy(Enum):
-    """What the server does with a client that connects while another is connected.
+    """What the server does with a new active client while one is connected.
 
-    The server serves one client at a time.
+    The server serves one active client at a time.
     """
 
     #: The new client takes over the connection. The connected client is
@@ -32,6 +32,9 @@ class ClientPolicy(Enum):
     #: The connected client keeps the connection. The new client is refused
     #: and learns that the server is busy.
     Reject = 1
+    #: The new client joins as a passive client, or is refused as full when
+    #: the server admits no more. Needs ``max_passive_clients`` above 0.
+    Passive = 2
 
 
 class Role(Enum):
@@ -227,6 +230,7 @@ class StateServerBase[T: StatesBase]:
         allowed_origins: Sequence[str] = (),
         transfer_profile: TransferProfile = TransferProfile.Balanced,
         client_policy: ClientPolicy = ClientPolicy.Replace,
+        max_passive_clients: int = 0,
         connect_request_timeout: float = 5.0,
         tls: bool = False,
         tls_cert: str | PathLike[str] | None = None,
@@ -289,11 +293,20 @@ class StateServerBase[T: StatesBase]:
                 when transfers matter more than the UI; a state change may
                 wait behind up to 1 MiB of file data.
             client_policy (ClientPolicy, optional): What the server does with
-                a client that connects while another is connected:
-                ``Replace`` lets the new client take over, ``Reject`` keeps
-                the connected client and refuses the new one as busy. A
+                a client that asks for the active role while an active client
+                is connected: ``Replace`` lets the new client take over,
+                ``Reject`` keeps the connected client and refuses the new one
+                as busy, ``Passive`` admits the new one as a passive client. A
                 callback registered with :meth:`on_connect_request` decides
                 instead.
+            max_passive_clients (int, optional): How many passive clients the
+                server admits besides the active one. A passive client
+                watches: it receives every state, and its writes change
+                nothing. Each has a thread of its own, so a slow viewer slows
+                nobody else; it gets every change when its link is fast
+                enough and the newest state otherwise. ``0``, the default,
+                admits none and refuses every client that asks for the
+                passive role as full.
             connect_request_timeout (float, optional): Seconds the callback
                 registered with :meth:`on_connect_request` may take to decide
                 on a client, counted from the client's handshake. A client
@@ -325,7 +338,8 @@ class StateServerBase[T: StatesBase]:
                 ``web_path`` cannot be made absolute (for example because it
                 is empty), an allowed origin is malformed,
                 ``transfer_profile`` is not a :class:`TransferProfile`,
-                ``client_policy`` is not a :class:`ClientPolicy`,
+                ``client_policy`` is not a :class:`ClientPolicy`, it is
+                ``Passive`` while ``max_passive_clients`` is 0,
                 ``connect_request_timeout`` is not positive, only one of
                 ``tls_cert`` and ``tls_key`` is given or either without
                 ``tls``, a TLS file holds no valid PEM certificate or
@@ -342,6 +356,7 @@ class StateServerBase[T: StatesBase]:
             # The native core takes the profile's and the policy's numbers.
             TransferProfile(transfer_profile).value,
             ClientPolicy(client_policy).value,
+            max_passive_clients,
             connect_request_timeout,
             tls=tls,
             tls_cert=tls_cert,

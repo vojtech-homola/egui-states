@@ -1,0 +1,122 @@
+"""An active client and passive clients of the Python server."""
+
+import subprocess
+import threading
+import time
+
+import pytest
+from egui_states import ClientInfo, ClientPolicy, Role
+from egui_states_test_bindings import StatesServer  # ty: ignore[import-not-found]
+from tests.python_test_helpers.network import free_port
+from tests.python_test_helpers.waiting import wait_until
+
+
+def _probe(request: pytest.FixtureRequest, port: int, role: str, description: str) -> subprocess.Popen[str]:
+    """Start a ``client-probe`` that stays connected in ``role``.
+
+    Returns:
+        subprocess.Popen[str]: The probe; the caller ends it.
+    """
+    return subprocess.Popen(
+        [
+            request.config._client_probe,  # ty: ignore[missing-attribute]
+            "--description",
+            description,
+            "--role",
+            role,
+            "hold-query",
+            str(port),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+
+
+class Events:
+    """The connect and disconnect callbacks of a server, recorded."""
+
+    def __init__(self, server: StatesServer) -> None:
+        """Record the callbacks of ``server`` from now on.
+
+        Args:
+            server (StatesServer): The server whose callbacks are recorded.
+        """
+        self.events: list[tuple[str, ClientInfo]] = []
+        self.arrived = threading.Condition()
+        server.on_connect(lambda client: self._record("connect", client))
+        server.on_disconnect(lambda client: self._record("disconnect", client))
+
+    def _record(self, kind: str, client: ClientInfo) -> None:
+        with self.arrived:
+            self.events.append((kind, client))
+            self.arrived.notify_all()
+
+    def wait(self, count: int) -> list[tuple[str, ClientInfo]]:
+        """Wait until ``count`` events arrived.
+
+        Returns:
+            list[tuple[str, ClientInfo]]: The events so far.
+        """
+        with self.arrived:
+            assert self.arrived.wait_for(lambda: len(self.events) >= count, timeout=10), self.events
+            return list(self.events)
+
+
+def test_the_passive_policy_needs_room_for_passive_clients() -> None:
+    """``ClientPolicy.Passive`` without passive clients cannot work."""
+    with pytest.raises(ValueError, match="max_passive_clients"):
+        StatesServer(signals_workers=1, client_policy=ClientPolicy.Passive)
+
+
+def test_passive_clients_are_listed_called_back_and_disconnected(request: pytest.FixtureRequest) -> None:
+    """The active client first, then the passive ones in the order they joined."""
+    server = StatesServer(signals_workers=1, max_passive_clients=2)
+    events = Events(server)
+    port = free_port()
+    server.start(port, (127, 0, 0, 1))
+    probes = []
+    try:
+        probes.append(_probe(request, port, "active", "operator"))
+        events.wait(1)
+        probes.append(_probe(request, port, "passive", "viewer 1"))
+        events.wait(2)
+        probes.append(_probe(request, port, "passive", "viewer 2"))
+        events.wait(3)
+        clients = server.clients()
+        assert [(client.role, client.description) for client in clients] == [
+            (Role.Active, "operator"),
+            (Role.Passive, "viewer 1"),
+            (Role.Passive, "viewer 2"),
+        ]
+        assert [client for _, client in events.wait(3)] == clients
+        assert server.is_connected()
+
+        # A third passive client finds the server full.
+        full = _probe(request, port, "passive", "viewer 3")
+        time.sleep(0.5)
+        assert len(server.clients()) == 3
+        full.kill()
+        full.wait()
+
+        # Disconnecting a passive client leaves the others.
+        viewer = clients[1]
+        server.disconnect_client(viewer)
+        assert events.wait(4)[3] == ("disconnect", viewer)
+        wait_until(lambda: viewer not in server.clients())
+        assert server.clients() == [clients[0], clients[2]]
+        assert server.is_connected()
+
+        # Stopping the server ends every connection; each passive client's
+        # disconnect is reported before stop returns.
+        started = time.monotonic()
+        server.stop()
+        assert time.monotonic() - started < 8
+        left = [client for kind, client in events.wait(6)[4:] if kind == "disconnect"]
+        assert sorted(left, key=lambda client: client.description) == [clients[0], clients[2]]
+        assert server.clients() == []
+    finally:
+        server.stop()
+        for probe in probes:
+            probe.kill()
+            probe.wait()

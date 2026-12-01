@@ -157,7 +157,7 @@ impl StateServer {
             AdmissionSettings {
                 policy: options.client_policy,
                 request_timeout: options.connect_request_timeout,
-                max_passive: 0,
+                max_passive: options.max_passive_clients,
             },
             tls,
         )
@@ -258,6 +258,15 @@ impl StateServer {
     /// [`Self::is_connected`] is `true`, none otherwise.
     pub fn clients(&self) -> Vec<ClientInfo> {
         self.inner.server.read().clients()
+    }
+
+    /// The counters of the passive connections, or `None` when the server
+    /// admits no passive client.
+    #[cfg(feature = "bench")]
+    pub(crate) fn passive_counts(
+        &self,
+    ) -> Option<crate::server_core::passive::stats::PassiveCounts> {
+        self.inner.server.read().passive_counts()
     }
 
     /// Returns whether the server is listening.
@@ -5266,3 +5275,7 @@ mod connection_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "client"))]
+#[path = "passive_connection_tests.rs"]
+mod passive_connection_tests;

@@ -235,6 +235,8 @@ pub enum TransferError {
     /// name, a set of files without a name, or too many files.
     InvalidInput(String),
     /// A passive client cannot send files.
+    // Only the client fails with it.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
     Passive,
 }
 

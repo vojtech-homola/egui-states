@@ -1974,6 +1974,9 @@ mod transfer_tests {
                     None,
                 ),
                 low_priority: false,
+                passives: None,
+                max_passive: 0,
+                faults: Default::default(),
             },
         ));
 

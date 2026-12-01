@@ -1036,6 +1036,7 @@ class StatesServer(_StateServerBase[{root_name}]):
         allowed_origins: _Sequence[str] = (),
         transfer_profile: _TransferProfile = _TransferProfile.Balanced,
         client_policy: _ClientPolicy = _ClientPolicy.Replace,
+        max_passive_clients: int = 0,
         connect_request_timeout: float = 5.0,
         tls: bool = False,
         tls_cert: str | _PathLike[str] | None = None,
@@ -1068,9 +1069,13 @@ class StatesServer(_StateServerBase[{root_name}]):
                 ``Responsive`` for slow links, ``Balanced``, or ``Throughput``
                 for a client on the same machine. Defaults to ``Balanced``.
             client_policy (ClientPolicy, optional): What the server does with
-                a client that connects while another is connected:
-                ``Replace`` lets it take over, ``Reject`` refuses it as busy.
+                a client that asks for the active role while one is
+                connected: ``Replace`` lets it take over, ``Reject`` refuses
+                it as busy, ``Passive`` admits it as a passive client.
                 Defaults to ``Replace``.
+            max_passive_clients (int, optional): How many passive clients,
+                which only watch, the server admits besides the active one.
+                Defaults to 0, which admits none.
             connect_request_timeout (float, optional): Seconds a callback
                 registered with ``on_connect_request`` may take to decide on a
                 client before it is refused. Defaults to 5.
@@ -1088,7 +1093,8 @@ class StatesServer(_StateServerBase[{root_name}]):
             ValueError: If ``heartbeat_timeout`` is below 1 second,
                 ``web_path`` cannot be made absolute, an allowed origin is malformed,
                 ``transfer_profile`` is not a ``TransferProfile``,
-                ``client_policy`` is not a ``ClientPolicy``,
+                ``client_policy`` is not a ``ClientPolicy`` or is ``Passive``
+                while ``max_passive_clients`` is 0,
                 ``connect_request_timeout`` is not positive, or the TLS
                 settings or files are invalid.
             OSError: If ``tls_cert`` or ``tls_key`` cannot be read.
@@ -1103,6 +1109,7 @@ class StatesServer(_StateServerBase[{root_name}]):
             allowed_origins,
             transfer_profile,
             client_policy,
+            max_passive_clients,
             connect_request_timeout,
             tls,
             tls_cert,

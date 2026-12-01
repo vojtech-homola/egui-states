@@ -58,6 +58,16 @@ impl<S: FrameSource> SocketReader<S> {
         }
     }
 
+    /// The same reader over `wrap(socket)`, with the rest of the frame read
+    /// last and the record of the client's activity.
+    pub(crate) fn map_source<T: FrameSource>(self, wrap: impl FnOnce(S) -> T) -> SocketReader<T> {
+        SocketReader {
+            socket: wrap(self.socket),
+            previous: self.previous,
+            activity: self.activity,
+        }
+    }
+
     /// Returns the record of when the client last sent any frame.
     pub(crate) fn activity(&self) -> Arc<Activity> {
         self.activity.clone()

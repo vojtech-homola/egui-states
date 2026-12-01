@@ -3,7 +3,7 @@ use std::error::Error;
 
 use eframe::{App, CreationContext};
 use egui::{Color32, ColorImage};
-use egui_states::{Client, ClientBuilder, ConnectionState, Reconnect, Tls};
+use egui_states::{Client, ClientBuilder, ConnectionState, Reconnect, Role, Tls};
 
 mod collections;
 mod commands;
@@ -66,16 +66,19 @@ pub struct MainApp {
 
 impl MainApp {
     /// Creates the app, connecting to `host` (the default without one) on
-    /// `port`, with TLS when `tls` is set.
+    /// `port`, with TLS when `tls` is set. The server lists the client with
+    /// `description`.
     pub fn new(
         cc: &CreationContext,
         port: u16,
         host: Option<String>,
         tls: Option<Tls>,
+        description: &str,
     ) -> Result<Box<dyn App>, Box<dyn Error + Send + Sync>> {
         // After the first connect, the client connects again by itself when
         // the server restarts or the connection drops.
         let mut builder = ClientBuilder::<ShowcaseState>::new(cc.egui_ctx.clone(), port)
+            .description(description)
             .reconnect(Reconnect::default());
         if let Some(host) = host {
             builder = builder.host(host);
@@ -137,6 +140,22 @@ impl eframe::App for MainApp {
                     if response.clicked() {
                         self.client.connect();
                     }
+                    // A viewer watches the operator's session; the server
+                    // decides whether it gets in.
+                    let connected = state == ConnectionState::Connected;
+                    if !connected
+                        && ui
+                            .add_enabled(!attempting, egui::Button::new("Connect as viewer"))
+                            .clicked()
+                    {
+                        self.client.connect_as(Role::Passive);
+                    }
+                    if connected {
+                        ui.label(match self.client.role() {
+                            Role::Active => "operator",
+                            Role::Passive => "viewer: read only",
+                        });
+                    }
                     if let Some(reason) = self.client.last_reason() {
                         ui.label(reason.to_string());
                     }
@@ -144,8 +163,11 @@ impl eframe::App for MainApp {
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            // A viewer's changes would be dropped, so its widgets are
+            // disabled; it scrolls and reads like the operator.
+            let active = self.client.role() == Role::Active;
             egui::ScrollArea::vertical().show(ui, |ui| {
-                show_content(ui, &mut self.state);
+                ui.add_enabled_ui(active, |ui| show_content(ui, &mut self.state));
             });
         });
     }
