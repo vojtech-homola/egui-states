@@ -530,10 +530,12 @@ the passive threads whose connection had nothing pending. Without a
 registry the marks do nothing.
 
 - **Encoded once.** A producer that sees a passive connection registered
-  encodes its change before it takes any lock and freezes it into `Bytes`
-  that the active client's queue and every entry share: the active client
-  gets the same bytes (`SenderData::Shared`), and no copy is made per
-  viewer. Without a passive connection nothing is shared, so the active
+  encodes its change once and freezes it into `Bytes` that the active
+  client's queue and every entry share. Most producers encode before they
+  take any lock; an item change of a `VecState` or `MapState` is encoded
+  under the collection's lock, where its index is known, as the active
+  client's message always was. The active client gets the same bytes
+  (`SenderData::Shared`), and no copy is made per viewer. Without a passive connection nothing is shared, so the active
   path builds its messages as before. A producer that did not encode, also
   one that checked just before a viewer joined, passes nothing, and the
   entry asks for a snapshot instead.
@@ -591,9 +593,12 @@ low-priority states taking a turn when they have waited too long), and a
 pending repaint. While data waits, a ping waits for one frame after the
 previous ping, so a viewer whose link lets through little still gets its
 states. The frames follow the rules of the active
-connection's writer. A stop between two frames sends the close frame; a stop
-while a frame is being written drops the connection after a short timeout,
-so a viewer that does not read cannot hold up `disconnect_client` or `stop`.
+connection's writer. A stop between two frames sends the close frame and
+drops the connection if the frame has not gone out within a second; a stop
+while a frame is being written drops the connection at once, without a close
+frame, because closing would first flush the partial frame onto the same
+full socket. Either way a viewer that does not read cannot hold up
+`disconnect_client` or `stop`.
 `on_connect` of a passive client is queued once its thread is admitted, and
 `on_disconnect` by a guard the thread drops when it ends, also when it
 panics; a thread that never started queues neither.

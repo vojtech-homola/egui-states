@@ -672,7 +672,9 @@ content instead of falling behind, and a viewer never holds up the active
 client. Takes reach viewers in order but only best effort: a viewer that
 falls far behind keeps the newest 16 of a state and then gets the cached
 ones again. A slow viewer costs the server memory of up to about three times
-each state's size (64 KiB at least) plus the frame it is writing. A viewer
+each state's size (64 KiB at least) plus the frame it is writing, and for
+each take state up to 16 takes and 64 MiB of them (the newest take is kept
+however large it is) plus up to 4096 removals and resets. A viewer
 receives no queries and no file transfers. Repaint requests reach viewers
 too. Each viewer is served by a thread of its own, so a server that admits
 many viewers runs as many threads.
