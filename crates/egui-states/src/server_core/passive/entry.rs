@@ -172,7 +172,8 @@ impl Entry {
         takes.control(control, message)
     }
 
-    #[cfg(test)]
+    /// Whether the entry waits for a snapshot of the whole state: its
+    /// content, a reset and every key, or a new round.
     pub(crate) fn is_full(&self) -> bool {
         match self {
             Self::Whole(whole) => whole.full,

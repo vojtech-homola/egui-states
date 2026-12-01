@@ -167,26 +167,54 @@ pub(crate) fn assert_no_entry_lock() {
 }
 
 /// One state's entry of a passive connection.
-pub(crate) struct EntryCell(Mutex<Entry>);
+pub(crate) struct EntryCell {
+    entry: Mutex<Entry>,
+    /// Whether the entry waits for a snapshot of the whole state
+    /// ([`Entry::is_full`]), readable without its lock. It is stored while
+    /// the entry is still locked, whenever a guard is released. The flag is
+    /// only ever cleared, and of a state whose producers mark under a
+    /// storage lock also only set, under that storage lock, so a producer
+    /// that holds it reads the entry's current flag.
+    full: AtomicBool,
+}
 
 /// A locked entry; in debug builds the thread counts it.
-pub(crate) struct EntryGuard<'a>(MutexGuard<'a, Entry>);
+pub(crate) struct EntryGuard<'a> {
+    entry: MutexGuard<'a, Entry>,
+    full: &'a AtomicBool,
+}
 
 impl EntryCell {
     fn new(kind: Kind) -> Self {
-        Self(Mutex::new(Entry::new(kind)))
+        let entry = Entry::new(kind);
+        Self {
+            full: AtomicBool::new(entry.is_full()),
+            entry: Mutex::new(entry),
+        }
     }
 
     pub(crate) fn lock(&self) -> EntryGuard<'_> {
-        let guard = self.0.lock();
+        let entry = self.entry.lock();
         #[cfg(debug_assertions)]
         ENTRY_LOCKS.with(|locks| locks.set(locks.get() + 1));
-        EntryGuard(guard)
+        EntryGuard {
+            entry,
+            full: &self.full,
+        }
+    }
+
+    /// Whether the entry waits for a snapshot of the whole state, read
+    /// without its lock; see [`Self::full`].
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
     }
 }
 
 impl Drop for EntryGuard<'_> {
     fn drop(&mut self) {
+        // Before the mutex is released: the field is dropped after this.
+        self.full.store(self.entry.is_full(), Ordering::Relaxed);
         #[cfg(debug_assertions)]
         ENTRY_LOCKS.with(|locks| locks.set(locks.get() - 1));
     }
@@ -196,13 +224,13 @@ impl std::ops::Deref for EntryGuard<'_> {
     type Target = Entry;
 
     fn deref(&self) -> &Entry {
-        &self.0
+        &self.entry
     }
 }
 
 impl std::ops::DerefMut for EntryGuard<'_> {
     fn deref_mut(&mut self) -> &mut Entry {
-        &mut self.0
+        &mut self.entry
     }
 }
 
@@ -381,14 +409,22 @@ impl PassiveConn {
     /// Applies `mark` to the entry of `index` and, when it gave the entry
     /// work, sets its dirty bit and wakes the thread. Returns why the entry
     /// fell back to a snapshot, if it did, and the bytes it holds.
+    ///
+    /// With `skip_full`, `mark` changes nothing on an entry that waits for a
+    /// snapshot of the whole state, so such an entry is left alone without
+    /// its lock: it holds nothing, and it is owed to the thread already.
     fn mark(
         &self,
         index: u32,
         mark: &impl Fn(&mut Entry) -> Option<Fallback>,
+        skip_full: bool,
     ) -> (Option<Fallback>, usize) {
         let Some(cell) = self.entries.get(index as usize) else {
             return (None, 0);
         };
+        if skip_full && cell.is_full() {
+            return (None, 0);
+        }
         let mut entry = cell.lock();
         let had_work = entry.has_work();
         let fallback = mark(&mut entry);
@@ -536,8 +572,10 @@ impl Hub {
         self.count.load(Ordering::Acquire)
     }
 
-    /// Applies `mark` to the entry of `index` of every connection.
-    fn mark(&self, index: u32, mark: impl Fn(&mut Entry) -> Option<Fallback>) {
+    /// Applies `mark` to the entry of `index` of every connection; with
+    /// `skip_full` not to an entry that waits for a snapshot, on which it
+    /// would change nothing.
+    fn mark(&self, index: u32, mark: impl Fn(&mut Entry) -> Option<Fallback>, skip_full: bool) {
         // Read under the producer's storage lock, which orders it after a
         // join whose first snapshot of this state was taken before the
         // producer stored; see the module docs.
@@ -545,7 +583,7 @@ impl Hub {
             return;
         }
         for conn in self.conns.read().iter() {
-            let (fallback, pending) = conn.mark(index, &mark);
+            let (fallback, pending) = conn.mark(index, &mark, skip_full);
             #[cfg(any(test, feature = "bench"))]
             self.stats.marked(fallback, pending);
             #[cfg(not(any(test, feature = "bench")))]
@@ -578,10 +616,22 @@ impl Mirror {
         Self { index, hub }
     }
 
+    /// Applies `mark` to the state's entry of every connection.
     #[inline]
     fn mark(&self, mark: impl Fn(&mut Entry) -> Option<Fallback>) {
         if let Some(hub) = &self.hub {
-            hub.mark(self.index, mark);
+            hub.mark(self.index, mark, false);
+        }
+    }
+
+    /// Like [`Self::mark`], for a mark that changes nothing on an entry
+    /// waiting for a snapshot of the whole state: such an entry is skipped
+    /// without its lock. Only for a state whose producers mark under a
+    /// storage lock, which keeps that flag from changing meanwhile.
+    #[inline]
+    fn mark_unless_full(&self, mark: impl Fn(&mut Entry) -> Option<Fallback>) {
+        if let Some(hub) = &self.hub {
+            hub.mark(self.index, mark, true);
         }
     }
 
@@ -606,7 +656,7 @@ impl Mirror {
     /// a reset and every present key.
     #[inline]
     pub(crate) fn full(&self) {
-        self.mark(Entry::flag);
+        self.mark_unless_full(Entry::flag);
     }
 
     /// The state was set as a whole; `base` is its shared encoding, `None`
@@ -619,7 +669,7 @@ impl Mirror {
     /// A partial change; `full_size` is the state's encoded size after it.
     #[inline]
     pub(crate) fn update(&self, update: Option<&Update>, full_size: usize) {
-        self.mark(|entry| entry.update(update, full_size));
+        self.mark_unless_full(|entry| entry.update(update, full_size));
     }
 
     /// Every key of a keyed state changed, as by a reset; the same as
@@ -633,19 +683,19 @@ impl Mirror {
     /// describes, or was removed.
     #[inline]
     pub(crate) fn full_key(&self, key: u32, size: KeyedSize) {
-        self.mark(|entry| entry.key(key, KeyChange::Full, size));
+        self.mark_unless_full(|entry| entry.key(key, KeyChange::Full, size));
     }
 
     /// `key` of a keyed state was set as a whole.
     #[inline]
     pub(crate) fn base_key(&self, key: u32, base: Option<&Update>, size: KeyedSize) {
-        self.mark(|entry| entry.key(key, KeyChange::Base(base), size));
+        self.mark_unless_full(|entry| entry.key(key, KeyChange::Base(base), size));
     }
 
     /// A partial change of `key` of a keyed state.
     #[inline]
     pub(crate) fn update_key(&self, key: u32, update: Option<&Update>, size: KeyedSize) {
-        self.mark(|entry| entry.key(key, KeyChange::Update(update), size));
+        self.mark_unless_full(|entry| entry.key(key, KeyChange::Update(update), size));
     }
 
     /// A take of `key` (0 for a state without keys); `cached` when the

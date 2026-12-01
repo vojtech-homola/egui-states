@@ -450,6 +450,41 @@ fn a_captured_snapshot_is_encoded_after_the_storage_lock() {
     assert!(!cell.lock().is_full());
 }
 
+/// A change that would leave an entry waiting for a snapshot as it is does
+/// not take the entry's lock: a producer never waits for a passive thread
+/// that holds it.
+#[test]
+fn a_mark_on_an_entry_waiting_for_a_snapshot_needs_no_lock() {
+    let states = Arc::new(States::new());
+    states.data.set(u16_slice(&[]), false).unwrap();
+    states.multi.set(1, u16_slice(&[]), false).unwrap();
+    let conn = states.hub.join(viewer());
+    // A new connection waits for a snapshot of every state.
+    let held = [DATA, MULTI, LIST, MAP].map(|index| conn.entry(index).lock());
+    let producer = {
+        let states = states.clone();
+        std::thread::spawn(move || {
+            states.data.add(u16_slice(&[1]), false).unwrap();
+            states.multi.add(1, u16_slice(&[1]), false).unwrap();
+            states.list.append_item(Bytes::from_static(&[1])).unwrap();
+            states
+                .map
+                .set_item(Bytes::from_static(&[1]), Bytes::from_static(&[1]))
+                .unwrap();
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !producer.is_finished() {
+        assert!(Instant::now() < deadline, "a producer waited for an entry");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    producer.join().unwrap();
+    drop(held);
+    for index in [DATA, MULTI, LIST, MAP] {
+        assert!(conn.entry(index).lock().is_full(), "state {index}");
+    }
+}
+
 /// A change of one key flags only that key; a removed key is sent as its
 /// removal.
 #[test]
