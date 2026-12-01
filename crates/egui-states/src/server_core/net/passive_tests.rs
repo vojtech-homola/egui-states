@@ -406,6 +406,43 @@ fn placement_follows_the_role_the_policy_and_the_limit() {
     }
 }
 
+/// A passive client that leaves frees what it was still owed at once, also
+/// while the run loop has nothing else to do.
+#[test]
+fn a_departed_passive_client_frees_its_entries_at_once() {
+    block_on(async {
+        let data = Arc::new(parking_lot::Mutex::new(None));
+        let kept = data.clone();
+        let (server, connector) = PassiveServer::start(1, None, move |hub, sender, c| {
+            let data = data_state(hub, sender, c, 1 << 20);
+            *kept.lock() = Some(data.clone());
+            vec![(
+                data as Arc<dyn crate::server_core::passive::PassiveSync>,
+                Class::Bulk,
+            )]
+        });
+        // A viewer that reads nothing, owed a large set.
+        let (client, _gate) = connect_gated(&connector);
+        assert!(until(DEADLINE, || server.hub.count() == 1).await);
+        let conn = Arc::downgrade(&server.hub.conns()[0]);
+        let bytes = vec![4u8; 1 << 20];
+        let slice = DataSlice {
+            bytes: &bytes,
+            data_type: DataType::U8,
+            header: None,
+        };
+        data.lock().as_ref().unwrap().set(slice, false).unwrap();
+
+        drop(client);
+        assert!(until(DEADLINE, || server.hub.count() == 0).await);
+        assert!(
+            until(Duration::from_secs(2), || conn.upgrade().is_none()).await,
+            "the connection of a departed viewer is still held"
+        );
+        server.stop().await;
+    });
+}
+
 /// A passive client gets its role first, then the snapshot of every state.
 #[test]
 fn a_passive_client_gets_its_role_and_the_states() {

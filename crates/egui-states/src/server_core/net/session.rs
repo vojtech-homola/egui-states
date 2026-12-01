@@ -189,7 +189,11 @@ impl Default for SessionFaults {
 }
 
 /// The thread of a passive connection.
-type PassiveThread = (Arc<PassiveConn>, std::thread::JoinHandle<()>);
+///
+/// Only the connection's `done` is kept, not the connection: what a viewer
+/// that left was still owed is freed when its thread ends, not when the run
+/// loop next wakes up.
+type PassiveThread = (Event, std::thread::JoinHandle<()>);
 
 /// Where a client that passed its handshake goes.
 #[derive(Debug, PartialEq, Eq)]
@@ -306,7 +310,7 @@ fn admit_passive<L: Listener>(
     ));
     session.signals.on_connect(&client);
     conn.announced.store(true, Ordering::Release);
-    threads.push((conn.clone(), handle));
+    threads.push((conn.done.clone(), handle));
     guard.0 = None;
     conn.admitted.set();
 }
@@ -705,8 +709,8 @@ pub(crate) async fn run<L: Listener>(
     // stopped in the middle of a frame at once; the server thread joins the
     // threads once its runtime is shut down.
     let ended = async {
-        for (conn, _) in &threads {
-            conn.done.wait_async().await;
+        for (done, _) in &threads {
+            done.wait_async().await;
         }
     };
     if tokio::time::timeout(CLOSE_TIMEOUT, ended).await.is_err() {

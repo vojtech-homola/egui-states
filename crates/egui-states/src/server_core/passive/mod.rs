@@ -470,6 +470,12 @@ impl Hub {
         conn
     }
 
+    /// The registered connections, in the order they joined.
+    #[cfg(test)]
+    pub(crate) fn conns(&self) -> Vec<Arc<PassiveConn>> {
+        self.conns.read().clone()
+    }
+
     /// The clients of the registered connections, in the order they joined.
     pub(crate) fn infos(&self) -> Vec<ClientInfo> {
         self.conns
