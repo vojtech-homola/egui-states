@@ -565,6 +565,33 @@ fn disconnect_client_closes_only_the_one_named() {
     served.server.stop();
 }
 
+/// A client of one server is never taken for a client of another: their
+/// infos differ, and naming one server's client to the other disconnects
+/// nobody.
+#[test]
+fn client_infos_of_two_servers_differ() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let first = serve(ServerOptions::new(), 1);
+    let second = serve(ServerOptions::new(), 1);
+    let (_one, _one_client) = connect(first.port, Role::Active, "one");
+    let (_two, two) = connect(second.port, Role::Active, "two");
+    let (one_info, two_info) = (first.server.clients(), second.server.clients());
+    assert_ne!(one_info, two_info);
+    let infos = std::collections::HashSet::<ClientInfo>::from_iter(
+        one_info.iter().chain(&two_info).cloned(),
+    );
+    assert_eq!(infos.len(), 2);
+
+    second.server.disconnect_client(Some(&one_info[0]));
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(two.get_state(), ConnectionState::Connected);
+    assert_eq!(second.server.clients(), two_info);
+    first.server.stop();
+    second.server.stop();
+}
+
 /// A client granted the passive role stays passive after its connection
 /// ends: it changes nothing locally and its requests and uploads fail.
 #[test]

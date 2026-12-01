@@ -202,7 +202,6 @@ impl PassiveServer {
                 connected: connected.clone(),
                 close: CloseSlot::default(),
                 seat: Seat::default(),
-                serials: Arc::default(),
                 policy: ClientPolicy::Replace,
                 request_timeout: Duration::from_secs(5),
                 values: Default::default(),

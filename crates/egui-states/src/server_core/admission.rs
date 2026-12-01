@@ -45,16 +45,20 @@ impl ClientPolicy {
     }
 }
 
+/// Numbers the connections of every server in the process.
+static SERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A client connection, as the server's callbacks and its list of clients
 /// see it.
 ///
 /// Two infos are equal when they describe the same connection: a client
 /// that connects again is a new connection with a new info, even from the
-/// same address.
+/// same address, and a connection of one server never equals one of
+/// another server in the same process.
 #[derive(Clone)]
 pub struct ClientInfo {
-    /// Numbers the connections of a server, which never repeats, also across
-    /// a stop and a start.
+    /// The number of the connection, unique in the process: it never
+    /// repeats, across servers and across a stop and a start.
     serial: u64,
     address: String,
     role: Role,
@@ -69,6 +73,11 @@ impl ClientInfo {
             role,
             description,
         }
+    }
+
+    /// A number no connection of any server in the process has had.
+    pub(crate) fn next_serial() -> u64 {
+        SERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The number of the connection.

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -137,8 +137,6 @@ pub(crate) struct Session {
     pub(crate) close: CloseSlot,
     /// The connected client.
     pub(crate) seat: Seat,
-    /// Numbers the connections, across every start of the server.
-    pub(crate) serials: Arc<AtomicU64>,
     /// What happens to a client that connects while another is connected.
     pub(crate) policy: ClientPolicy,
     /// How long the connect-request callback may take to decide.
@@ -377,7 +375,6 @@ pub(crate) async fn run<L: Listener>(
         connected,
         close: close_slot,
         seat,
-        serials,
         policy,
         request_timeout,
         values,
@@ -489,7 +486,7 @@ pub(crate) async fn run<L: Listener>(
                     session.faults.release.wait_async().await;
                 }
                 let client = ClientInfo::new(
-                    serials.fetch_add(1, Ordering::Relaxed),
+                    ClientInfo::next_serial(),
                     peer_addr,
                     Role::Passive,
                     description,
@@ -574,7 +571,7 @@ pub(crate) async fn run<L: Listener>(
         }
 
         let client = ClientInfo::new(
-            serials.fetch_add(1, Ordering::Relaxed),
+            ClientInfo::next_serial(),
             peer_addr.clone(),
             Role::Active,
             description,
@@ -2021,7 +2018,6 @@ mod run_tests {
                     connected: connected.clone(),
                     close: CloseSlot::default(),
                     seat: seat.clone(),
-                    serials: Arc::default(),
                     policy,
                     request_timeout,
                     values,
@@ -2134,7 +2130,6 @@ mod run_tests {
                 connected: Arc::new(AtomicBool::new(true)),
                 close: CloseSlot::default(),
                 seat: Seat::default(),
-                serials: Arc::default(),
                 policy: ClientPolicy::default(),
                 request_timeout: Duration::from_secs(5),
                 values: Default::default(),

@@ -2,7 +2,7 @@ use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::thread;
 use std::time::Duration;
@@ -440,9 +440,6 @@ pub(crate) struct Server {
     /// cleared after it turned `false`, so it holds the client whenever
     /// `connected` is `true`.
     seat: Seat,
-    /// Numbers the connections. It lives as long as the server, so a
-    /// `ClientInfo` kept from before a stop never equals a later client's.
-    serials: Arc<AtomicU64>,
     stop_event: Event,
     sender: MessageSender,
     states: StatesList,
@@ -519,7 +516,6 @@ impl Server {
             connected,
             close: CloseSlot::default(),
             seat: Seat::default(),
-            serials: Arc::default(),
             stop_event: Event::new(),
             sender,
             states: StatesList::default(),
@@ -594,7 +590,6 @@ impl Server {
                 let connected = self.connected.clone();
                 let close = self.close.clone();
                 let seat = self.seat.clone();
-                let serials = self.serials.clone();
                 let stop_event = self.stop_event.clone();
                 let values = states_server.clone();
                 let signals = self.signals.clone();
@@ -630,7 +625,6 @@ impl Server {
                             connected,
                             close,
                             seat,
-                            serials,
                             policy,
                             request_timeout,
                             values,

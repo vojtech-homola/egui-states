@@ -56,7 +56,8 @@ class ClientInfo:
 
     It is read-only. Two infos are equal when they describe the same
     connection: a client that connects again is a new connection with a new
-    info, even from the same address.
+    info, even from the same address, and a connection of one server never
+    equals one of another server in the same process.
     """
 
     __slots__ = ("_info",)
