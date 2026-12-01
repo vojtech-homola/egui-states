@@ -600,6 +600,64 @@ fn hold_until(label: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
+/// `client-probe connect-once PORT`: makes one connection attempt in the
+/// run's role and prints `connected ROLE` with the granted role, or
+/// `refused REASON` with the reason the attempt ended.
+pub fn connect_once(port: u16) {
+    use std::io::Write as _;
+
+    let (_state, client) = builder(port).build();
+    client.connect_as(role());
+    let state = wait("the end of the attempt", || {
+        let state = client.get_state();
+        let ended = !matches!(
+            state,
+            ConnectionState::NotConnected
+                | ConnectionState::Connecting
+                | ConnectionState::WaitingForApproval
+        );
+        ended.then_some(state)
+    });
+    match state {
+        ConnectionState::Connected => println!("connected {:?}", client.role()),
+        _ => println!("refused {:?}", client.last_reason()),
+    }
+    std::io::stdout().flush().unwrap();
+    client.disconnect();
+}
+
+/// A state tree without any of the server's states.
+struct Unknown;
+
+impl egui_states::State for Unknown {
+    const NAME: &'static str = "Unknown";
+
+    fn new(_: &mut impl egui_states::StatesCreator) -> Self {
+        Self
+    }
+}
+
+/// `client-probe report PORT`: connects in the run's role with a client that
+/// knows none of the server's states, so it reports each state of the
+/// server's synchronization to the server as an error, as a client of
+/// another layout would. Prints `reported` once connected, and stays a
+/// moment so the reports go out.
+pub fn report(port: u16) {
+    use std::io::Write as _;
+
+    let (_state, client) = ClientBuilder::<Unknown>::new(egui::Context::default(), port)
+        .description(description())
+        .build();
+    let connection = Connection(client);
+    connection.0.connect_as(role());
+    wait("client connection", || {
+        (connection.0.get_state() == ConnectionState::Connected).then_some(())
+    });
+    println!("reported");
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+}
+
 /// `client-probe hold-query PORT`: shows the next question of `question`
 /// without answering it and prints `holding` once it is pending. It returns
 /// once another question is shown, which the server sends only after it

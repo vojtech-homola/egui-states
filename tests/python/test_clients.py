@@ -10,6 +10,7 @@ from egui_states_test_bindings import (  # ty: ignore[import-not-found]
     State,
     StatesServer,
 )
+from tests.python_test_helpers.network import free_port
 from tests.python_test_helpers.waiting import wait_until
 
 
@@ -88,10 +89,13 @@ def test_callbacks_and_the_client_list_describe_the_connected_client(
     assert not errors
 
 
-def test_a_client_message_reaches_its_callback_with_the_sender(
+def test_the_client_message_dispatcher_wraps_the_sender(
     local_bundle: tuple[StatesServer, State, list[Exception]],
 ) -> None:
-    """The client-message callback receives the client and the text."""
+    """The dispatcher hands a callback the sender as a ``ClientInfo`` and the text.
+
+    A unit test of the dispatcher: the server core is replaced by a stub.
+    """
     server, _states, _errors = local_bundle
     received: list[tuple[ClientInfo, str]] = []
     server.on_client_message(lambda client, text: received.append((client, text)))
@@ -109,3 +113,49 @@ def test_a_client_message_reaches_its_callback_with_the_sender(
     assert client.address == "127.0.0.1:4000"
     assert client.role is Role.Active
     assert not client.description
+
+
+@pytest.mark.parametrize("role", [Role.Active, Role.Passive])
+def test_a_client_report_reaches_its_callback_with_the_sender(request: pytest.FixtureRequest, role: Role) -> None:
+    """A real client's error report reaches ``on_client_message`` with its sender.
+
+    The probe knows none of the server's states, so it reports each state
+    the server synchronizes, as an active or as a passive client.
+    """
+    server = StatesServer(max_passive_clients=1)
+    received: list[tuple[ClientInfo, str]] = []
+    arrived = threading.Condition()
+
+    def record(client: ClientInfo, text: str) -> None:
+        with arrived:
+            received.append((client, text))
+            arrived.notify_all()
+
+    server.on_client_message(record)
+    port = free_port()
+    server.start(port, (127, 0, 0, 1))
+    try:
+        subprocess.run(
+            [
+                request.config._client_probe,  # ty: ignore[missing-attribute]
+                "--description",
+                "reporter",
+                "--role",
+                role.name.lower(),
+                "report",
+                str(port),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        with arrived:
+            assert arrived.wait_for(lambda: received, timeout=10), "no report arrived"
+        client, text = received[0]
+        assert client.role is role
+        assert client.description == "reporter"
+        assert client.address.startswith("127.0.0.1:")
+        assert "not found" in text, text
+    finally:
+        server.stop()

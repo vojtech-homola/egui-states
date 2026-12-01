@@ -93,11 +93,23 @@ def test_passive_clients_are_listed_called_back_and_disconnected(request: pytest
         assert server.is_connected()
 
         # A third passive client finds the server full.
-        full = _probe(request, port, "passive", "viewer 3")
-        time.sleep(0.5)
+        refused = subprocess.run(
+            [
+                request.config._client_probe,  # ty: ignore[missing-attribute]
+                "--description",
+                "viewer 3",
+                "--role",
+                "passive",
+                "connect-once",
+                str(port),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        assert refused.stdout.strip() == "refused Some(Full)", refused
         assert len(server.clients()) == 3
-        full.kill()
-        full.wait()
 
         # Disconnecting a passive client leaves the others.
         viewer = clients[1]

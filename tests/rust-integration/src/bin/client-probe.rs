@@ -31,7 +31,7 @@ fn main() {
     assert_eq!(
         args.len(),
         3,
-        "Usage: client-probe [--description TEXT] [--role active|passive] PORT SCENARIO | hold-query PORT | answer-notice PORT | --list-scenarios"
+        "Usage: client-probe [--description TEXT] [--role active|passive] PORT SCENARIO | hold-query PORT | answer-notice PORT | connect-once PORT | report PORT | --list-scenarios"
     );
     // Also bounds the executable when invoked directly by Cargo integration tests.
     std::thread::spawn(|| {
@@ -46,6 +46,14 @@ fn main() {
         }
         "answer-notice" => {
             egui_states_test_support::scenarios::answer_notice(args[2].parse().unwrap());
+            return;
+        }
+        "connect-once" => {
+            egui_states_test_support::scenarios::connect_once(args[2].parse().unwrap());
+            return;
+        }
+        "report" => {
+            egui_states_test_support::scenarios::report(args[2].parse().unwrap());
             return;
         }
         _ => {}
