@@ -804,9 +804,12 @@ fn a_stalled_or_leaving_passive_client_slows_nobody() {
     wait("the passive client's last update", || {
         keeping.image.header() == Some(last)
     });
-    // Within the spread of the reference runs, with room for a busy
-    // machine; a paused active connection takes seconds, not milliseconds.
-    let bound = reference[2] * 3 / 2 + Duration::from_millis(50);
+    // A blocked write to the stalled client would pause the active stream
+    // until the heartbeat or for good, and one to the leaving client until
+    // it is gone: seconds. The bound leaves a loaded machine several times
+    // the slowest reference run and a second more, so only such a pause
+    // exceeds it.
+    let bound = reference[2] * 5 + Duration::from_secs(1);
     assert!(
         took <= bound,
         "the stream took {took:?} with a stalled passive, at most {:?} without",
