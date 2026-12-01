@@ -5,14 +5,15 @@ use std::collections::VecDeque;
 
 use crate::hashing::{NoHashMap, NoHashSet};
 use crate::server_core::passive::{
-    KEY_SLACK, QUEUE_BYTES_FLOOR, TAKE_CONTROL_LIMIT, TAKE_QUEUE_BYTES, TAKE_QUEUE_LEN,
-    UPDATE_QUEUE_LIMIT, Update, update_len,
+    ITEM_QUEUE_LIMIT, KEY_SLACK, QUEUE_BYTES_FLOOR, TAKE_CONTROL_LIMIT, TAKE_QUEUE_BYTES,
+    TAKE_QUEUE_LEN, UPDATE_QUEUE_LIMIT, Update, update_len,
 };
 
 /// Why an entry gave up its queue for a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fallback {
-    /// More queued updates than `UPDATE_QUEUE_LIMIT`.
+    /// More queued updates than `UPDATE_QUEUE_LIMIT`, or `ITEM_QUEUE_LIMIT`
+    /// item changes of a collection.
     Count,
     /// The queued updates reached the state's size.
     Bytes,
@@ -126,11 +127,27 @@ impl Entry {
     /// A partial change of the whole state, queued after what the entry
     /// holds; `full_size` is the state's encoded size after the change.
     pub(crate) fn update(&mut self, update: Option<&Update>, full_size: usize) -> Option<Fallback> {
+        self.push(update, full_size, UPDATE_QUEUE_LIMIT)
+    }
+
+    /// A change of one item of a collection, queued like an update, but
+    /// only [`ITEM_QUEUE_LIMIT`] of them: a burst of item changes falls back
+    /// to one snapshot, which merges it.
+    pub(crate) fn item(&mut self, update: Option<&Update>, full_size: usize) -> Option<Fallback> {
+        self.push(update, full_size, ITEM_QUEUE_LIMIT)
+    }
+
+    fn push(
+        &mut self,
+        update: Option<&Update>,
+        full_size: usize,
+        limit: usize,
+    ) -> Option<Fallback> {
         let Self::Whole(whole) = self else {
             return self.flag();
         };
         match update {
-            Some(update) => whole.push(update, full_size),
+            Some(update) => whole.push(update, full_size, limit),
             None => {
                 whole.flag();
                 Some(Fallback::Gap)
@@ -300,15 +317,16 @@ impl Whole {
     }
 
     /// Queues `update` unless a snapshot is owed anyway, then falls back to
-    /// a snapshot when the queue holds too much.
-    fn push(&mut self, update: &Update, full_size: usize) -> Option<Fallback> {
+    /// a snapshot when the queue holds more than `count` updates or too many
+    /// bytes.
+    fn push(&mut self, update: &Update, full_size: usize, count: usize) -> Option<Fallback> {
         if self.full {
             return None;
         }
         self.bytes += update_len(update);
         self.queue.push_back(update.clone());
         let limit = full_size.max(QUEUE_BYTES_FLOOR);
-        let fallback = if self.queue.len() > UPDATE_QUEUE_LIMIT {
+        let fallback = if self.queue.len() > count {
             Fallback::Count
         } else if self.bytes >= limit {
             Fallback::Bytes
@@ -377,7 +395,7 @@ impl Keyed {
                 whole.set_base(base);
                 None
             }
-            KeyChange::Update(Some(update)) => whole.push(update, size.key),
+            KeyChange::Update(Some(update)) => whole.push(update, size.key, UPDATE_QUEUE_LIMIT),
             KeyChange::Base(None) | KeyChange::Update(None) => {
                 whole.flag();
                 Some(Fallback::Gap)

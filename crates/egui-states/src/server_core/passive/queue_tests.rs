@@ -309,6 +309,64 @@ fn sent(receiver: &mut MessageReceiver) -> Vec<SenderData> {
     messages
 }
 
+/// Item changes of a collection reach a passive client that keeps up as
+/// items, the same bytes as the active client's; a burst falls back to a
+/// snapshot after `ITEM_QUEUE_LIMIT` of them, and the rest of the burst
+/// leaves the entry alone. The active client's messages stay its own, as
+/// without passive clients.
+#[test]
+fn an_item_burst_falls_back_early_and_the_active_messages_stay_its_own() {
+    let hub = Hub::new();
+    let (sender, mut receiver) = MessageSender::new();
+    let connected = Arc::new(AtomicBool::new(true));
+    let list = ValueList::mirrored(
+        "root.list".into(),
+        31,
+        1,
+        sender,
+        connected,
+        Mirror::new(0, Some(hub.clone())),
+    );
+    hub.install(&[(list.clone() as Arc<dyn PassiveSync>, Class::Small)]);
+    let conn = hub.join(viewer());
+    list.take(conn.entry(0), &mut Turn::default()).unwrap();
+    sent(&mut receiver);
+
+    let item = |value: u8| Bytes::from(vec![value]);
+    list.append_item(item(1)).unwrap();
+    let mut out = Turn::default();
+    list.take(conn.entry(0), &mut out).unwrap();
+    assert_eq!(out.snapshots, 0);
+    let active = sent(&mut receiver);
+    assert!(matches!(&active[..], [SenderData::Owned(_)]));
+    assert_eq!(bytes(&[out.messages]), [active[0].to_vec()]);
+
+    for value in 0..ITEM_QUEUE_LIMIT as u8 {
+        list.set_item_py(0usize, item(value)).unwrap();
+    }
+    assert_eq!(conn.entry(0).lock().queued(), ITEM_QUEUE_LIMIT);
+    list.set_item_py(0usize, item(100)).unwrap();
+    assert!(
+        conn.entry(0).lock().is_full(),
+        "the burst did not fall back"
+    );
+    for value in 0..100 {
+        list.set_item_py(0usize, item(value)).unwrap();
+    }
+    assert!(conn.entry(0).lock().is_full());
+    let active = sent(&mut receiver);
+    assert_eq!(active.len(), ITEM_QUEUE_LIMIT + 101);
+    assert!(
+        active
+            .iter()
+            .all(|message| matches!(message, SenderData::Owned(_))),
+        "the active client got a shared item message"
+    );
+    let mut out = Turn::default();
+    list.take(conn.entry(0), &mut out).unwrap();
+    assert_eq!(out.snapshots, 1);
+}
+
 /// The active client and a passive one get the same bytes for a set and
 /// an update: one encoding, shared.
 #[test]
@@ -604,6 +662,19 @@ fn single_client_mode_builds_no_shared_message() {
     let data_take = DataTake::new("t".into(), 5, DataType::U8, None, s(), c());
     let multi_take = DataMultiTake::new("mt".into(), 6, DataType::U8, None, s(), c());
     let value_take = ValueTakeCore::new("vt".into(), 7, 1, s(), c());
+    let value = ValueCore::new(
+        "v".into(),
+        8,
+        1,
+        Bytes::from_static(&[0]),
+        s(),
+        c(),
+        SignalsManager::new(),
+    );
+    let statics = ValueStaticCore::new("s".into(), 9, 1, Bytes::from_static(&[0]), s(), c());
+    let list = ValueList::mirrored("l".into(), 10, 1, s(), c(), Mirror::default());
+    let map = ValueMap::mirrored("mp".into(), 11, 1, s(), c(), Mirror::default());
+    value.sync().unwrap();
     data.sync().unwrap();
     multi.sync().unwrap();
     image_state.sync().unwrap();
@@ -640,8 +711,14 @@ fn single_client_mode_builds_no_shared_message() {
         .unwrap();
     multi_take.remove_index(1).unwrap();
     multi_take.reset().unwrap();
+    value.acknowledge();
+    value.set(Bytes::from_static(&[1]), false).unwrap();
+    statics.set(Bytes::from_static(&[1])).unwrap();
+    list.append_item(Bytes::from_static(&[1])).unwrap();
+    map.set_item(Bytes::from_static(&[1]), Bytes::from_static(&[1]))
+        .unwrap();
     let messages = sent(&mut receiver);
-    assert!(messages.len() >= 13, "{} messages", messages.len());
+    assert!(messages.len() >= 18, "{} messages", messages.len());
     assert!(
         messages
             .iter()

@@ -7,9 +7,9 @@ use bytes::Bytes;
 
 use crate::protocol::collections::{MapHeader, serialize_replacement};
 use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
-use crate::server_core::net::sender::{MessageSender, SenderData};
+use crate::server_core::net::sender::MessageSender;
 use crate::server_core::passive::{
-    EntryCell, Kind, Mirror, PassiveSync, Turn, Update, share, take_whole,
+    EntryCell, Item, Kind, Mirror, PassiveSync, Turn, copy_item, take_whole_captured,
 };
 use crate::server_core::server::SyncTrait;
 
@@ -82,25 +82,39 @@ impl ValueMap {
         size + 8 * map.len()
     }
 
-    /// Queues an item message for the active client, if one is connected,
-    /// and gives the passive clients the same bytes when one is registered.
-    /// Called under the map's lock, so the order is the map's.
-    fn item_message<E>(
-        &self,
-        build: impl FnOnce() -> Result<FastVec<32>, E>,
-    ) -> Result<Option<Update>, E> {
+    /// Builds the message of an item change when the active client is
+    /// connected or a passive client is registered. Called under the map's
+    /// lock before the change is stored, so a failure stores nothing.
+    fn item_message<E>(&self, build: impl FnOnce() -> Result<FastVec<32>, E>) -> Result<Item, E> {
         let connected = self.connected.load(Ordering::Acquire);
-        if self.mirror.wants_encoding() {
-            let shared = share(vec![(build()?.into(), false)]);
+        // Without passive clients the message goes out at once, before the
+        // change is stored, as it always did: nothing else needs it.
+        if !self.mirror.exists() {
             if connected {
-                self.sender.send(SenderData::Shared(shared[0].0.clone()));
+                self.sender.send(build()?);
             }
-            return Ok(Some(shared));
+            return Ok(Item {
+                message: None,
+                connected,
+            });
         }
-        if connected {
-            self.sender.send(build()?);
+        let message = match connected || self.mirror.wants_encoding() {
+            true => Some(build()?),
+            false => None,
+        };
+        Ok(Item { message, connected })
+    }
+
+    /// Sends a stored item change, as `ValueList` does; called under the
+    /// map's lock, so the order is the map's.
+    fn item_changed(&self, item: Item, size: Option<usize>) {
+        if let Some(size) = size {
+            self.mirror
+                .item(|| item.message.as_ref().map(copy_item), size);
         }
-        Ok(None)
+        if let Some(message) = item.message.filter(|_| item.connected) {
+            self.sender.send(message);
+        }
     }
 
     pub(crate) fn set(&self, map: HashMap<Bytes, Bytes>) -> Result<(), String> {
@@ -134,7 +148,7 @@ impl ValueMap {
 
         let mut w = self.map.write();
 
-        let shared = self.item_message(|| {
+        let item = self.item_message(|| {
             let header = ServerHeader::ValueMap(
                 self.id,
                 self.type_id,
@@ -159,10 +173,8 @@ impl ValueMap {
                 change
             }
         };
-        if self.mirror.exists() {
-            let size = self.resized(&w, change);
-            self.mirror.update(shared.as_ref(), size);
-        }
+        let size = self.mirror.exists().then(|| self.resized(&w, change));
+        self.item_changed(item, size);
         Ok(())
     }
 
@@ -177,17 +189,18 @@ impl ValueMap {
             None => return Ok(None),
         };
 
-        let shared = self.item_message(|| {
+        let item = self.item_message(|| {
             let header =
                 ServerHeader::ValueMap(self.id, self.type_id, MapHeader::Remove, key.len() as u32);
             let mut data = serialize(&header)?;
             data.extend_from_slice(key);
             Ok(data)
         })?;
-        if self.mirror.exists() {
-            let size = self.resized(&w, -((key.len() + old.len()) as isize));
-            self.mirror.update(shared.as_ref(), size);
-        }
+        let size = self
+            .mirror
+            .exists()
+            .then(|| self.resized(&w, -((key.len() + old.len()) as isize)));
+        self.item_changed(item, size);
 
         drop(w);
         Ok(Some(old))
@@ -206,11 +219,14 @@ impl PassiveSync for ValueMap {
     }
 
     fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
-        take_whole(
+        // The items are cloned under the lock, which only counts up their
+        // references, and encoded after it.
+        take_whole_captured(
             entry,
             |wait| self.map.try_read_for(wait),
-            |r| {
-                let messages = self.serialize_all(r).map_err(|_| ())?;
+            |r| HashMap::<Bytes, Bytes>::clone(r),
+            |map| {
+                let messages = self.serialize_all(&map).map_err(|_| ())?;
                 Ok(messages.into_iter().map(|m| (m.into(), false)).collect())
             },
             out,

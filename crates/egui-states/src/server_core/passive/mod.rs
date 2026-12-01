@@ -62,6 +62,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use tokio::sync::Notify;
 
 use crate::event::Event;
+use crate::protocol::FastVec;
 use crate::protocol::close::Close;
 use crate::server_core::admission::ClientInfo;
 use crate::server_core::net::sender::SenderData;
@@ -78,6 +79,14 @@ pub(crate) const KEY_SLACK: usize = 16;
 /// Updates a state's entry, or a key's, may queue before it asks for a
 /// snapshot instead.
 pub(crate) const UPDATE_QUEUE_LIMIT: usize = 32;
+
+/// Item changes of a `VecState` or `MapState` an entry may queue before it
+/// asks for a snapshot instead. A collection's snapshot is built from a
+/// small state and merges any number of changes, so a burst falls back
+/// early, after which further changes cost the producer nothing for that
+/// passive client until it took the snapshot; a change now and then is
+/// queued.
+pub(crate) const ITEM_QUEUE_LIMIT: usize = 4;
 
 /// The smallest size the byte rules count a state as: below it a snapshot is
 /// cheap anyway, and a small state can still queue its updates.
@@ -136,6 +145,23 @@ pub(crate) fn share_parts(parts: VecDeque<Messages>) -> (Update, VecDeque<Messag
     let parts = parts.into_iter().map(share).collect::<Vec<_>>();
     let all = parts.iter().flat_map(|part| part.iter().cloned()).collect();
     (all, parts.iter().map(active_messages).collect())
+}
+
+/// The message of an item change of a collection, built under its lock.
+pub(crate) struct Item {
+    /// Built when the active client is connected or a passive client is
+    /// registered.
+    pub(crate) message: Option<FastVec<32>>,
+    /// Whether the active client was connected when it was built.
+    pub(crate) connected: bool,
+}
+
+/// A copy of an item change's message for the passive clients. The active
+/// client keeps the original, so its queue holds what it holds without
+/// passive clients; an item message is small, and copied once for all of
+/// them, only when one of them queues it.
+pub(crate) fn copy_item(message: &FastVec<32>) -> Update {
+    Arc::new([(Bytes::copy_from_slice(message.as_slice()), false)])
 }
 
 /// The messages of `update` for the active client's queue: the same bytes.
@@ -572,6 +598,35 @@ impl Hub {
         self.count.load(Ordering::Acquire)
     }
 
+    /// Queues an item change of the collection at `index` on every
+    /// connection whose entry does not wait for a snapshot anyway; `build`
+    /// encodes the change for them, once, and only when there is such a
+    /// connection.
+    fn mark_item(&self, index: u32, build: impl FnOnce() -> Option<Update>, full_size: usize) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut build = Some(build);
+        let mut update = None;
+        for conn in self.conns.read().iter() {
+            if conn
+                .entries
+                .get(index as usize)
+                .is_none_or(EntryCell::is_full)
+            {
+                continue;
+            }
+            let update: &Option<Update> =
+                update.get_or_insert_with(|| build.take().and_then(|build| build()));
+            let (fallback, pending) =
+                conn.mark(index, &|entry| entry.item(update.as_ref(), full_size), true);
+            #[cfg(any(test, feature = "bench"))]
+            self.stats.marked(fallback, pending);
+            #[cfg(not(any(test, feature = "bench")))]
+            let _ = (fallback, pending);
+        }
+    }
+
     /// Applies `mark` to the entry of `index` of every connection; with
     /// `skip_full` not to an entry that waits for a snapshot, on which it
     /// would change nothing.
@@ -670,6 +725,16 @@ impl Mirror {
     #[inline]
     pub(crate) fn update(&self, update: Option<&Update>, full_size: usize) {
         self.mark_unless_full(|entry| entry.update(update, full_size));
+    }
+
+    /// One item of a collection changed; `build` encodes the change for the
+    /// passive clients that would queue it, `None` when it cannot, and
+    /// `full_size` is the collection's encoded size after it.
+    #[inline]
+    pub(crate) fn item(&self, build: impl FnOnce() -> Option<Update>, full_size: usize) {
+        if let Some(hub) = &self.hub {
+            hub.mark_item(self.index, build, full_size);
+        }
     }
 
     /// Every key of a keyed state changed, as by a reset; the same as

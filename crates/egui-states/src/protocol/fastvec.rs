@@ -44,7 +44,7 @@ impl<const N: usize> FastVec<N> {
     }
 
     /// The bytes written so far.
-    #[cfg(feature = "client")]
+    #[cfg(any(feature = "client", feature = "server", feature = "python"))]
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match self {
