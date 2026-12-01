@@ -1460,7 +1460,76 @@ fn passive_clients(port: u16) {
             .then_some(())
         });
     }
+    passive_takes(s, &viewers);
     assert_eq!(connection.0.get_state(), ConnectionState::Connected);
+}
+
+/// Takes made after the passive clients joined reach each of them: value,
+/// data and data-multi takes, a cached take that replaces the cache, an
+/// uncached one, and the removals and resets of a data-multi take.
+fn passive_takes(s: &IntegrationState, viewers: &[(State, Connection)]) {
+    // Value, unit, data and data-multi takes.
+    s.command.emit(3u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        once("passive value take", String::from("payload"), || {
+            v.take.take()
+        });
+        once("passive unit take", (), || v.empty.take());
+        once("passive data take", vec![0, 1, 255], || v.data.take());
+        once("passive multi take", vec![100, 200], || v.multi.take(7));
+        once("passive empty multi take", Vec::<u16>::new(), || {
+            v.multi.take(42)
+        });
+    }
+
+    // A cached take replaces the cache; a cached key is removed and another
+    // cached. The removal comes before the new key on the client, so once
+    // the new key is there the removed one, cached when the viewer joined,
+    // is gone.
+    s.command.emit(20u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        once("passive cached replacement", vec![31, 32], || {
+            v.cached.take()
+        });
+        wait("passive new cached key", || {
+            v.cached_multi.is_some(513).then_some(())
+        });
+        assert!(!v.cached_multi.is_some(91), "a removed cached key stayed");
+    }
+
+    // An uncached take, and a reset that drops the key left untaken.
+    s.command.emit(21u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        once("passive uncached take", vec![41], || v.cached.take());
+        wait("passive reset of cached keys", || {
+            (!v.cached_multi.is_some(513)).then_some(())
+        });
+    }
+
+    // Keys set and one of them removed, then a reset of the rest.
+    s.command.emit(22u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        wait("passive multi key", || v.multi.is_some(900).then_some(()));
+        wait("passive removal of a key", || {
+            (!v.multi.is_some(7)).then_some(())
+        });
+    }
+    s.command.emit(23u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        wait("passive reset of the keys", || {
+            (!v.multi.is_some(900)).then_some(())
+        });
+    }
+    s.command.emit(22u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        once("passive take after a reset", vec![9], || v.multi.take(900));
+    }
 }
 
 /// With the `Passive` policy, a second client that asks for the active role
