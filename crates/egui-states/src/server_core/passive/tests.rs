@@ -880,5 +880,55 @@ fn stress() {
     }
 }
 
+/// Every snapshot is built with the entry released, the new round of a
+/// take state too: the entry mutex is a leaf every producer touches.
+#[cfg(debug_assertions)]
+#[test]
+fn snapshots_are_built_without_the_entry_lock() {
+    let cell = EntryCell::new(Kind::Takes);
+    let mut out = Turn::default();
+    let more = take_takes(
+        &cell,
+        |_| Some(()),
+        |_| {
+            assert_no_entry_lock();
+            Ok((Vec::new(), vec![1]))
+        },
+        |_, _| {
+            assert_no_entry_lock();
+            Ok(Vec::new())
+        },
+        false,
+        &mut out,
+    )
+    .unwrap();
+    assert!(more, "the cached key is owed after the round");
+    take_takes(
+        &cell,
+        |_| Some(()),
+        |_| unreachable!("a second round"),
+        |_, _| {
+            assert_no_entry_lock();
+            Ok(Vec::new())
+        },
+        false,
+        &mut out,
+    )
+    .unwrap();
+
+    let cell = EntryCell::new(Kind::Whole);
+    take_whole(
+        &cell,
+        |_| Some(()),
+        |_| {
+            assert_no_entry_lock();
+            Ok(Vec::new())
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.snapshots, 3);
+}
+
 #[path = "queue_tests.rs"]
 mod queues;

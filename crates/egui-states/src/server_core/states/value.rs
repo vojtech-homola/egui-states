@@ -279,8 +279,12 @@ impl ValueTakeCore {
             };
 
             let _guard = self.lock.write();
-            // Before the wait for the active client: a passive client never
-            // waits for the operator's UI.
+            // Before this set waits for the active client, so the passive
+            // clients get the take without waiting for the operator's UI.
+            // A set made while another one waits takes the lock only after
+            // it, so its take follows the previous take's acknowledgement,
+            // as the active client's does: the active client may slow the
+            // passive ones.
             self.mirror.take(0, shared.as_ref(), false);
 
             match blocking {

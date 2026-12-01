@@ -212,17 +212,34 @@ pub(crate) fn take_takes<S>(
     let Some(cache) = out.storage(lock) else {
         return Ok(true);
     };
-    let mut guard = entry.lock();
-    let Entry::Takes(takes) = &mut *guard else {
-        return Err(());
+    let full = match &*entry.lock() {
+        Entry::Takes(takes) => takes.full,
+        _ => return Err(()),
     };
-    if takes.full {
+    if full {
+        // Built with the entry released. The producers of a cached take
+        // state flag and queue under the cache lock held here, so the entry
+        // asks for this round until it is started below; a value take keeps
+        // no cache, and a take it queues meanwhile comes before the round's
+        // start, which drops it as it drops every earlier uncached take.
         let (messages, keys) = round(&cache)?;
+        let mut guard = entry.lock();
+        let Entry::Takes(takes) = &mut *guard else {
+            return Err(());
+        };
         takes.start_round(keys);
         let more = guard.has_work();
         drop(guard);
         out.snapshot(messages);
         return Ok(more);
+    }
+    let mut guard = entry.lock();
+    let Entry::Takes(takes) = &mut *guard else {
+        return Err(());
+    };
+    if takes.full {
+        // Flagged since it was read: the next turn starts the round.
+        return Ok(true);
     }
     let next = takes.next_cached();
     let more = guard.has_work();
