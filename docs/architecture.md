@@ -518,6 +518,11 @@ because the socket is registered with the server's I/O driver, which keeps
 running. When the server stops, it closes every passive client before its
 runtime goes, and the stop returns only once every passive thread has ended.
 
+The design this follows, with its reasons, and the plan it was built in are
+[multi-client.md](multi-client.md) and
+[multi-client-plan.md](multi-client-plan.md); the feature is implemented on
+branch `feat/multi-client`, and both documents stay until it is merged.
+
 What a passive client still has to receive is an entry per state. Every
 producer marks the entries of every passive connection through its state's
 `Mirror`, under the storage lock right after storing its change, and wakes
@@ -538,7 +543,10 @@ registry the marks do nothing.
   queued after it. A set that keeps the stored header does not describe the
   content on its own and asks for a snapshot, as does a forced image update
   without a header. Clears, resets and the small states (values, statics)
-  ask for a snapshot, which is as small as their message. A split image
+  ask for a snapshot, which is as small as their message.
+- **Collections.** A change of one item of a `VecState` or `MapState` (a
+  set, an append, an insert, a removal) is queued like an update, with the
+  same bytes the active client gets; a whole `set` asks for a snapshot. A split image
   update is one queued change for a viewer, all its parts back to back,
   while the active client still gets one part per acknowledgement.
 - **Keyed states** (`DataMulti`, `ImageMulti`) keep the same per key. A

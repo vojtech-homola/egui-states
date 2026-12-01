@@ -1,10 +1,12 @@
 # Multiple clients (design)
 
-**Status: design, not implemented.** This document records what was agreed
-for a server that serves more than one client.
-[multi-client-plan.md](multi-client-plan.md) says how the code changes and in
-which order. When the feature lands, its behaviour moves into
-[architecture.md](architecture.md) and the user guide.
+**Status: implemented on branch `feat/multi-client`, not yet merged.** This
+document records what was agreed for a server that serves more than one
+client. [multi-client-plan.md](multi-client-plan.md) says how the code
+changes and in which order. The behaviour is described for users in the
+README ("Clients and viewers") and for maintainers in
+[architecture.md](architecture.md) ("Passive clients"); this document and the
+plan stay for the review of the branch and are deleted when it lands.
 
 ## Goals
 

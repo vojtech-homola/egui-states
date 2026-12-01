@@ -592,6 +592,13 @@ expected network. `None`
 disables the heartbeat on both sides, for example while a debugger holds the
 client or the Rust server at a breakpoint.
 
+Viewers have the same heartbeat. A ping waits behind the frame being sent, so
+on a slow link a viewer whose frames take longer than the timeout is dropped
+as silent, as the active client would be. A viewer that the server
+disconnects or stops while one of its frames is still being written is
+dropped without a close frame and reports `ConnectionLost` instead of
+`ClosedByServer` or `ServerStopped`; with `Reconnect` it then tries again.
+
 By default a client connects only when `client.connect()` is called, also
 after a connection ended. Build it with `.reconnect(Reconnect::default())` to
 have it connect again by itself, for example while the Python server
@@ -721,6 +728,9 @@ waiting when the client leaves or the time runs out. Requests are decided one
 at a time, and the connected client is unaffected meanwhile. A waiting client
 sends nothing, and what its UI changes meanwhile is dropped, as while
 disconnected. In Rust the callback is `StateServer::on_connect_request`.
+Requests of viewers are decided in the same line, so many reconnecting viewers
+can delay the operator's request; a viewer refused as `Full` waits its
+`busy_delay` before it tries again.
 
 On the client, `get_state()` reports `Connecting` during an attempt,
 `WaitingForApproval` while the server's callback decides, then `Connected`.

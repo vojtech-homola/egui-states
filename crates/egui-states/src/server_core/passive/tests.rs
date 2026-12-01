@@ -326,7 +326,12 @@ fn a_change_flags_the_entry_and_wakes_once() {
             assert_eq!(units.len(), 2, "state {index}");
             units.remove(0);
         }
-        assert_eq!(bytes(&units), bytes(&expected), "state {index}");
+        if index == LIST || index == MAP {
+            // Both item changes are delivered, not the whole collection.
+            assert_eq!(units.iter().flatten().count(), 2, "state {index}");
+        } else {
+            assert_eq!(bytes(&units), bytes(&expected), "state {index}");
+        }
         states.hub.leave(&fresh);
 
         change(3);
@@ -689,12 +694,20 @@ enum Applied {
 }
 
 /// Applies the elements of a small `Data` message as a client does: a set
-/// replaces them, an add appends to them.
+/// replaces them, an add appends to them, a reset drops them.
 pub(super) fn apply_data(data: &mut Vec<u8>, message: &[u8]) {
     use crate::protocol::data::{DataHeader, HeaderUpdate, TransportType};
     let (header, rest) = postcard::take_from_bytes::<ServerHeader>(message).unwrap();
-    let ServerHeader::Data(_, DataHeader::All(_, transport, len, update)) = header else {
-        panic!("not a whole data message");
+    let (transport, len, update) = match header {
+        ServerHeader::Data(_, DataHeader::All(_, transport, len, update)) => {
+            (transport, len, update)
+        }
+        // The data is not set yet.
+        ServerHeader::Data(_, DataHeader::Reset) => {
+            data.clear();
+            return;
+        }
+        _ => panic!("not a whole data message"),
     };
     let skip = match update {
         HeaderUpdate::Set(header) => header.size as usize,

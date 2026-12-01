@@ -569,6 +569,13 @@ impl Mirror {
         }
     }
 
+    /// Whether the server admits passive clients at all; without them a
+    /// producer skips the bookkeeping only marks need.
+    #[inline]
+    pub(crate) fn exists(&self) -> bool {
+        self.hub.is_some()
+    }
+
     /// Whether a passive connection is registered, so a producer encodes its
     /// change for the passive clients before it takes any lock. Read before
     /// the lock it may be stale either way; every mark taking `None` turns

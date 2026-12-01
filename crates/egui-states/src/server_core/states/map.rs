@@ -1,14 +1,16 @@
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 
 use crate::protocol::collections::{MapHeader, serialize_replacement};
 use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
-use crate::server_core::net::sender::MessageSender;
-use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, Turn, take_whole};
+use crate::server_core::net::sender::{MessageSender, SenderData};
+use crate::server_core::passive::{
+    EntryCell, Kind, Mirror, PassiveSync, Turn, Update, share, take_whole,
+};
 use crate::server_core::server::SyncTrait;
 
 pub(crate) struct ValueMap {
@@ -17,6 +19,9 @@ pub(crate) struct ValueMap {
     id: u64,
     type_id: u32,
     map: RwLock<HashMap<Bytes, Bytes>>,
+    /// The bytes of the keys and values together, changed under the map's
+    /// lock; kept only when the server admits passive clients.
+    size: AtomicUsize,
     sender: MessageSender,
     connected: Arc<AtomicBool>,
     mirror: Mirror,
@@ -37,6 +42,7 @@ impl ValueMap {
             id,
             type_id,
             map: RwLock::new(HashMap::new()),
+            size: AtomicUsize::new(0),
             sender,
             connected,
             mirror,
@@ -64,6 +70,39 @@ impl ValueMap {
         }
     }
 
+    /// The encoded size of the map after a change of `change` bytes: its
+    /// keys and values and a few bytes of framing each. Called under the
+    /// map's lock.
+    fn resized(&self, map: &HashMap<Bytes, Bytes>, change: isize) -> usize {
+        let size = self
+            .size
+            .load(Ordering::Relaxed)
+            .saturating_add_signed(change);
+        self.size.store(size, Ordering::Relaxed);
+        size + 8 * map.len()
+    }
+
+    /// Queues an item message for the active client, if one is connected,
+    /// and gives the passive clients the same bytes when one is registered.
+    /// Called under the map's lock, so the order is the map's.
+    fn item_message<E>(
+        &self,
+        build: impl FnOnce() -> Result<FastVec<32>, E>,
+    ) -> Result<Option<Update>, E> {
+        let connected = self.connected.load(Ordering::Acquire);
+        if self.mirror.wants_encoding() {
+            let shared = share(vec![(build()?.into(), false)]);
+            if connected {
+                self.sender.send(SenderData::Shared(shared[0].0.clone()));
+            }
+            return Ok(Some(shared));
+        }
+        if connected {
+            self.sender.send(build()?);
+        }
+        Ok(None)
+    }
+
     pub(crate) fn set(&self, map: HashMap<Bytes, Bytes>) -> Result<(), String> {
         // the limit applies to single items, not to the whole map
         for (key, value) in map.iter() {
@@ -76,7 +115,12 @@ impl ValueMap {
             self.send_all(self.serialize_all(&map)?);
         }
 
+        if self.mirror.exists() {
+            let size = map.iter().map(|(key, value)| key.len() + value.len()).sum();
+            self.size.store(size, Ordering::Relaxed);
+        }
         *w = map;
+        // A whole map is sent as a snapshot.
         self.mirror.full();
         Ok(())
     }
@@ -90,7 +134,7 @@ impl ValueMap {
 
         let mut w = self.map.write();
 
-        if self.connected.load(Ordering::Acquire) {
+        let shared = self.item_message(|| {
             let header = ServerHeader::ValueMap(
                 self.id,
                 self.type_id,
@@ -100,16 +144,25 @@ impl ValueMap {
             let mut data = serialize(&header).map_err(|_| "Failed to serialize header")?;
             data.extend_from_slice(&key);
             data.extend_from_slice(&value);
-            self.sender.send(data);
-        }
+            Ok::<_, &'static str>(data)
+        })?;
 
-        match w.get_mut(&key) {
-            Some(v) => *v = value,
-            None => {
-                w.insert(key, value);
+        let change = match w.get_mut(&key) {
+            Some(v) => {
+                let change = value.len() as isize - v.len() as isize;
+                *v = value;
+                change
             }
+            None => {
+                let change = (key.len() + value.len()) as isize;
+                w.insert(key, value);
+                change
+            }
+        };
+        if self.mirror.exists() {
+            let size = self.resized(&w, change);
+            self.mirror.update(shared.as_ref(), size);
         }
-        self.mirror.full();
         Ok(())
     }
 
@@ -123,14 +176,17 @@ impl ValueMap {
             Some(v) => v,
             None => return Ok(None),
         };
-        self.mirror.full();
 
-        if self.connected.load(Ordering::Acquire) {
+        let shared = self.item_message(|| {
             let header =
                 ServerHeader::ValueMap(self.id, self.type_id, MapHeader::Remove, key.len() as u32);
             let mut data = serialize(&header)?;
             data.extend_from_slice(key);
-            self.sender.send(data);
+            Ok(data)
+        })?;
+        if self.mirror.exists() {
+            let size = self.resized(&w, -((key.len() + old.len()) as isize));
+            self.mirror.update(shared.as_ref(), size);
         }
 
         drop(w);
@@ -142,7 +198,8 @@ impl ValueMap {
     }
 }
 
-/// Tracked as a whole: any change resends the whole collection.
+/// A whole set is a snapshot; a change of one item is queued, as the
+/// active client gets it.
 impl PassiveSync for ValueMap {
     fn kind(&self) -> Kind {
         Kind::Whole

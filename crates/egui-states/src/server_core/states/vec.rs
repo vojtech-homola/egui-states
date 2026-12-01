@@ -1,13 +1,15 @@
 use parking_lot::RwLock;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 
 use crate::protocol::collections::{VecHeader, serialize_replacement};
 use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
-use crate::server_core::net::sender::MessageSender;
-use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, Turn, take_whole};
+use crate::server_core::net::sender::{MessageSender, SenderData};
+use crate::server_core::passive::{
+    EntryCell, Kind, Mirror, PassiveSync, Turn, Update, share, take_whole,
+};
 use crate::server_core::server::SyncTrait;
 
 /// An index into a list. It is resolved against the length of the list under
@@ -62,6 +64,9 @@ pub(crate) struct ValueList {
     id: u64,
     type_id: u32,
     list: RwLock<Vec<Bytes>>,
+    /// The bytes of the items together, changed under the list's lock; kept
+    /// only when the server admits passive clients.
+    size: AtomicUsize,
     sender: MessageSender,
     connected: Arc<AtomicBool>,
     mirror: Mirror,
@@ -93,6 +98,7 @@ impl ValueList {
             id,
             type_id,
             list: RwLock::new(Vec::new()),
+            size: AtomicUsize::new(0),
             sender,
             connected,
             mirror,
@@ -117,6 +123,38 @@ impl ValueList {
         }
     }
 
+    /// The encoded size of the list after a change of `change` bytes: its
+    /// items and a few bytes of framing each. Called under the list's lock.
+    fn resized(&self, list: &[Bytes], change: isize) -> usize {
+        let size = self
+            .size
+            .load(Ordering::Relaxed)
+            .saturating_add_signed(change);
+        self.size.store(size, Ordering::Relaxed);
+        size + 8 * list.len()
+    }
+
+    /// Queues an item message for the active client, if one is connected,
+    /// and gives the passive clients the same bytes when one is registered.
+    /// Called under the list's lock, so the order is the list's.
+    fn item_message(
+        &self,
+        build: impl FnOnce() -> Result<FastVec<32>, &'static str>,
+    ) -> Result<Option<Update>, &'static str> {
+        let connected = self.connected.load(Ordering::Acquire);
+        if self.mirror.wants_encoding() {
+            let shared = share(vec![(build()?.into(), false)]);
+            if connected {
+                self.sender.send(SenderData::Shared(shared[0].0.clone()));
+            }
+            return Ok(Some(shared));
+        }
+        if connected {
+            self.sender.send(build()?);
+        }
+        Ok(None)
+    }
+
     pub(crate) fn set(&self, list: Vec<Bytes>) -> Result<(), String> {
         // the limit applies to single items, not to the whole list
         for value in list.iter() {
@@ -129,7 +167,12 @@ impl ValueList {
             self.send_all(self.serialize_all(&list)?);
         }
 
+        if self.mirror.exists() {
+            let size = list.iter().map(Bytes::len).sum();
+            self.size.store(size, Ordering::Relaxed);
+        }
         *w = list;
+        // A whole list is sent as a snapshot.
         self.mirror.full();
         Ok(())
     }
@@ -146,7 +189,7 @@ impl ValueList {
             return Err("Index out of bounds".to_string());
         };
 
-        if self.connected.load(Ordering::Acquire) {
+        let shared = self.item_message(|| {
             let header = ServerHeader::ValueVec(
                 self.id,
                 self.type_id,
@@ -155,11 +198,15 @@ impl ValueList {
             );
             let mut message = serialize(&header).map_err(|_| "Serialization error")?;
             message.extend_from_slice(&value);
-            self.sender.send(message);
-        }
+            Ok(message)
+        })?;
 
+        let change = value.len() as isize - w[idx].len() as isize;
         w[idx] = value;
-        self.mirror.full();
+        if self.mirror.exists() {
+            let size = self.resized(&w, change);
+            self.mirror.update(shared.as_ref(), size);
+        }
         Ok(())
     }
 
@@ -181,13 +228,15 @@ impl ValueList {
             return Err("Index out of bounds");
         };
         let value = w.remove(idx);
-        self.mirror.full();
 
-        if self.connected.load(Ordering::Acquire) {
+        let shared = self.item_message(|| {
             let header =
                 ServerHeader::ValueVec(self.id, self.type_id, VecHeader::Remove(idx as u64), 0);
-            let message = serialize(&header).map_err(|_| "Serialization error")?;
-            self.sender.send(message);
+            serialize(&header).map_err(|_| "Serialization error")
+        })?;
+        if self.mirror.exists() {
+            let size = self.resized(&w, -(value.len() as isize));
+            self.mirror.update(shared.as_ref(), size);
         }
 
         Ok(value)
@@ -201,7 +250,7 @@ impl ValueList {
         let Some(idx) = idx.insert(w.len()) else {
             return Err("Index out of bounds".to_string());
         };
-        if self.connected.load(Ordering::Acquire) {
+        let shared = self.item_message(|| {
             let header = ServerHeader::ValueVec(
                 self.id,
                 self.type_id,
@@ -210,10 +259,14 @@ impl ValueList {
             );
             let mut message = serialize(&header).map_err(|_| "Serialization error")?;
             message.extend_from_slice(&value);
-            self.sender.send(message);
-        }
+            Ok(message)
+        })?;
+        let change = value.len() as isize;
         w.insert(idx, value);
-        self.mirror.full();
+        if self.mirror.exists() {
+            let size = self.resized(&w, change);
+            self.mirror.update(shared.as_ref(), size);
+        }
         Ok(())
     }
 
@@ -221,20 +274,25 @@ impl ValueList {
         check_value_size(&self.name, value.len())?;
 
         let mut w = self.list.write();
-        if self.connected.load(Ordering::Acquire) {
+        let shared = self.item_message(|| {
             let header =
                 ServerHeader::ValueVec(self.id, self.type_id, VecHeader::Add, value.len() as u32);
             let mut message = serialize(&header).map_err(|_| "Failed to serialize header")?;
             message.extend_from_slice(&value);
-            self.sender.send(message);
-        }
+            Ok(message)
+        })?;
+        let change = value.len() as isize;
         w.push(value);
-        self.mirror.full();
+        if self.mirror.exists() {
+            let size = self.resized(&w, change);
+            self.mirror.update(shared.as_ref(), size);
+        }
         Ok(())
     }
 }
 
-/// Tracked as a whole: any change resends the whole collection.
+/// A whole set is a snapshot; a change of one item is queued, as the
+/// active client gets it.
 impl PassiveSync for ValueList {
     fn kind(&self) -> Kind {
         Kind::Whole

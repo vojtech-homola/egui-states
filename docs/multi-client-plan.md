@@ -1,11 +1,11 @@
 # Multiple clients: implementation plan
 
-**Status: plan, nothing implemented.** It implements the design in
-[multi-client.md](multi-client.md), which is the specification. Read the
-design first; this document says how the code changes and in which order. It
-is deleted together with the design document when the feature has landed and
-its behaviour is in [architecture.md](architecture.md) and the README (last
-step).
+**Status: implemented on branch `feat/multi-client`, steps 1 to 8, not yet
+merged.** It implements the design in [multi-client.md](multi-client.md),
+which is the specification. Read the design first; this document says how the
+code changes and in which order. It stays, with the design document, for the
+review of the branch, and both are deleted when the feature lands; the
+behaviour is in [architecture.md](architecture.md) and the README.
 
 Paths are relative to `crates/egui-states/src/` unless they start with
 `crates/`, `egui_states/`, `tests/`, `example/`, `.github/` or `docs/`.

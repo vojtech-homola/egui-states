@@ -911,3 +911,149 @@ fn the_encoding_gap_of_take_controls_is_closed_by_the_flag() {
         assert_eq!(take_events(&states.drain(&conn, MULTI_TAKE)), ["reset"]);
     }
 }
+
+/// Applies a message of a list of one-byte items as a client does.
+fn apply_vec(list: &mut Vec<u8>, message: &[u8]) {
+    use crate::protocol::collections::VecHeader;
+    let (header, rest) = postcard::take_from_bytes::<ServerHeader>(message).unwrap();
+    let ServerHeader::ValueVec(_, _, header, size) = header else {
+        panic!("not a list message");
+    };
+    let payload = &rest[..size as usize];
+    match header {
+        VecHeader::All(_) => *list = payload.to_vec(),
+        VecHeader::Set(index) => list[index as usize] = payload[0],
+        VecHeader::Add => list.push(payload[0]),
+        VecHeader::Remove(index) => {
+            list.remove(index as usize);
+        }
+        VecHeader::Insert(index) => list.insert(index as usize, payload[0]),
+        _ => panic!("a split list in a test"),
+    }
+}
+
+/// A passive client that keeps up gets the item messages of a list and a
+/// map, not the whole collections.
+#[test]
+fn item_changes_of_collections_are_queued() {
+    use crate::protocol::collections::{MapHeader, VecHeader};
+    let states = States::new();
+    states
+        .list
+        .set((0..4).map(|v| Bytes::from(vec![v])).collect())
+        .unwrap();
+    let conn = states.hub.join(viewer());
+    states.catch_up(&conn);
+    states.list.append_item(Bytes::from_static(&[9])).unwrap();
+    states
+        .list
+        .set_item_py(0usize, Bytes::from_static(&[8]))
+        .unwrap();
+    states
+        .list
+        .insert_item(1usize, Bytes::from_static(&[7]))
+        .unwrap();
+    states.list.remove_item(2usize).unwrap();
+    states
+        .map
+        .set_item(Bytes::from_static(&[1]), Bytes::from_static(&[2]))
+        .unwrap();
+    states.map.remove_item(&Bytes::from_static(&[1])).unwrap();
+    let units = states.drain(&conn, LIST);
+    let headers = units
+        .iter()
+        .flatten()
+        .map(|(message, _)| header(message))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        headers[..],
+        [
+            ServerHeader::ValueVec(_, _, VecHeader::Add, _),
+            ServerHeader::ValueVec(_, _, VecHeader::Set(0), _),
+            ServerHeader::ValueVec(_, _, VecHeader::Insert(1), _),
+            ServerHeader::ValueVec(_, _, VecHeader::Remove(2), _),
+        ]
+    ));
+    let units = states.drain(&conn, MAP);
+    let headers = units
+        .iter()
+        .flatten()
+        .map(|(message, _)| header(message))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        headers[..],
+        [
+            ServerHeader::ValueMap(_, _, MapHeader::Set, _),
+            ServerHeader::ValueMap(_, _, MapHeader::Remove, _),
+        ]
+    ));
+    assert_eq!(states.hub.stats.counts().snapshots, 0);
+}
+
+/// A whole set of a list, and a queue that overflows, give a snapshot.
+#[test]
+fn a_whole_set_or_an_overflow_of_a_list_gives_a_snapshot() {
+    let states = States::new();
+    let conn = states.hub.join(viewer());
+    states.catch_up(&conn);
+    for v in 0..=UPDATE_QUEUE_LIMIT as u8 {
+        states.list.append_item(Bytes::from(vec![v])).unwrap();
+    }
+    assert!(conn.entry(LIST).lock().is_full());
+    states.catch_up(&conn);
+    states.list.append_item(Bytes::from_static(&[1])).unwrap();
+    assert!(!conn.entry(LIST).lock().is_full());
+    states.list.set(vec![Bytes::from_static(&[2])]).unwrap();
+    assert!(conn.entry(LIST).lock().is_full());
+    assert_eq!(conn.entry(LIST).lock().queued(), 0);
+}
+
+/// Inserts and removals reach a passive client in the list's order, while
+/// producers change the list from two threads.
+#[test]
+fn inserts_and_removals_keep_the_lists_order() {
+    let states = Arc::new(States::new());
+    let conn = states.hub.join(viewer());
+    states.catch_up(&conn);
+    let mut list = Vec::new();
+    let producers = (0..2u8)
+        .map(|thread| {
+            let states = states.clone();
+            std::thread::spawn(move || {
+                for i in 0..500u32 {
+                    let value = Bytes::from(vec![thread * 100 + (i % 100) as u8]);
+                    match i % 3 {
+                        0 | 1 => states.list.insert_item(0usize, value).unwrap(),
+                        _ => {
+                            let _ = states.list.remove_item(0usize);
+                        }
+                    }
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut done = false;
+    while !done {
+        done = producers.iter().all(std::thread::JoinHandle::is_finished);
+        for unit in states.drain(&conn, LIST) {
+            for (message, _) in &unit {
+                apply_vec(&mut list, message);
+            }
+        }
+    }
+    for producer in producers {
+        producer.join().unwrap();
+    }
+    for unit in states.drain(&conn, LIST) {
+        for (message, _) in &unit {
+            apply_vec(&mut list, message);
+        }
+    }
+    let stored = states
+        .list
+        .get()
+        .iter()
+        .map(|item| item[0])
+        .collect::<Vec<_>>();
+    assert_eq!(list, stored);
+}

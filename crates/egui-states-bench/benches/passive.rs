@@ -15,6 +15,7 @@
 //!
 //! Workloads: the idle round trip of `latency` (client `Value` -> server
 //! callback -> `Static`), the `value x1` and `static x16` bursts of `burst`,
+//! a burst of item sets of a 64-item `VecState`,
 //! a burst of 1 KiB `Data` adds, a stream of 64-line updates of a 4 MiB
 //! image as fast as the active client acknowledges them, and 4 MiB image sets
 //! at 30 per second, of which it reports each set's latency at the active
@@ -48,6 +49,8 @@ const REPEATS: usize = 5;
 const ROUND_TRIPS: usize = 200;
 /// Sets per run of the value and static bursts.
 const SMALL_BURST: u64 = 20_000;
+/// Items of the list whose items the item burst sets in turn.
+const ITEMS: usize = 64;
 /// Adds per run of the `Data` burst, of 1 KiB each.
 const DATA_ADDS: usize = 2_000;
 /// The image of the update and set streams: 1024 x 1024 RGBA, 4 MiB.
@@ -73,6 +76,7 @@ struct PassiveStates {
     data: egui_states::Data<u8>,
     image: egui_states::Image<u64>,
     frames: egui_states::Image<u64>,
+    items: egui_states::VecState<u64>,
 }
 
 impl State for PassiveStates {
@@ -87,6 +91,7 @@ impl State for PassiveStates {
             data: c.data("data"),
             image: c.image("image"),
             frames: c.image("frames"),
+            items: c.vec("items"),
         }
     }
 }
@@ -158,6 +163,7 @@ struct Server {
     data: server::Data<u8>,
     image: server::Image<u64>,
     frames: server::Image<u64>,
+    items: server::VecState<u64>,
     port: u16,
     _echo: CallbackHandle,
 }
@@ -179,6 +185,7 @@ fn start_server(case: &Case) -> Server {
     let data = server::Data::<u8>::new(&server, "root.data", false).expect("data");
     let image = server::Image::<u64>::new(&server, "root.image", false).expect("image");
     let frames = server::Image::<u64>::new(&server, "root.frames", false).expect("frames");
+    let items = server::VecState::<u64>::new(&server, "root.items").expect("items");
     server.finalize().expect("finalize");
     let pixels = vec![0x40; SIDE * SIDE * 4];
     for image in [&image, &frames] {
@@ -187,6 +194,7 @@ fn start_server(case: &Case) -> Server {
             .expect("image");
     }
     data.set(&[0], false).expect("data");
+    items.set(vec![0; ITEMS]).expect("items");
     let port = free_port();
     server
         .start(port, Some(Ipv4Addr::LOCALHOST), None)
@@ -201,6 +209,7 @@ fn start_server(case: &Case) -> Server {
         data,
         image,
         frames,
+        items,
         port,
         _echo: echo,
     }
@@ -230,6 +239,7 @@ enum Final {
     DataLen(usize),
     Image(u64),
     Frame(u64),
+    Item(usize, u64),
 }
 
 impl Final {
@@ -241,6 +251,7 @@ impl Final {
             Self::DataLen(len) => states.data.read(|data| data.map(<[u8]>::len)) == Some(len),
             Self::Image(header) => states.image.header() == Some(header),
             Self::Frame(header) => states.frames.header() == Some(header),
+            Self::Item(index, value) => states.items.get_item(index) == Some(value),
         }
     }
 }
@@ -325,6 +336,16 @@ impl Bench {
         Final::Static(last, self.next)
     }
 
+    fn item_burst(&mut self) -> Final {
+        let mut last = 0;
+        for i in 0..SMALL_BURST as usize {
+            let next = self.next();
+            last = i % ITEMS;
+            self.server.items.set_item(last, next).expect("item");
+        }
+        Final::Item(last, self.next)
+    }
+
     fn data_burst(&mut self) -> Final {
         self.server.data.set(&[0], false).expect("data");
         let add = vec![0x33; 1024];
@@ -389,10 +410,11 @@ impl Bench {
 
 type Workload = fn(&mut Bench) -> Final;
 
-const WORKLOADS: [(&str, Workload); 6] = [
+const WORKLOADS: [(&str, Workload); 7] = [
     ("round trip", Bench::round_trips),
     ("value x1", Bench::value_burst),
     ("static x16", Bench::static_burst),
+    ("vec items", Bench::item_burst),
     ("data adds", Bench::data_burst),
     ("updates", Bench::update_stream),
     ("sets", Bench::set_stream),
