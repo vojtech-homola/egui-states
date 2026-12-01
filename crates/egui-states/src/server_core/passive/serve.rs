@@ -27,7 +27,7 @@ use crate::server_core::net::heartbeat::{
 use crate::server_core::net::session::STARVATION_GUARD;
 use crate::server_core::net::socket_reader::{ClientMessage, SocketReader};
 use crate::server_core::net::transport::{FrameSink, FrameSource, Incoming, Outgoing};
-use crate::server_core::passive::{Class, Hub, Mirrored, PassiveConn, frames};
+use crate::server_core::passive::{Class, Hub, Mirrored, PassiveConn, Turn, frames};
 use crate::server_core::signals::SignalsManager;
 
 /// How long a passive connection that ends between two frames may take to
@@ -331,21 +331,23 @@ impl Turns {
     /// one bulk state, and a pending repaint.
     fn build(&mut self, conn: &PassiveConn, hub: &Hub) -> Result<VecDeque<Bytes>, ()> {
         let states = hub.states();
-        let mut out = Vec::new();
+        let mut turn = Turn::default();
         for (index, (_, class)) in states.iter().enumerate() {
             if *class == Class::Small {
-                take(conn, hub, states, index, &mut out)?;
+                take(conn, states, index, &mut turn)?;
             }
         }
         if let Some(index) = self.next_bulk(conn, states) {
-            take(conn, hub, states, index, &mut out)?;
+            take(conn, states, index, &mut turn)?;
         }
         if let Some(duration) = conn.take_repaint()
             && let Ok(update) = serialize::<_, 32>(&ServerHeader::Update(duration))
         {
-            out.push((update.into_bytes(), false));
+            turn.messages.push((update.into_bytes(), false));
         }
-        Ok(frames::frames(out))
+        #[cfg(any(test, feature = "bench"))]
+        hub.stats.snapshots(turn.snapshots);
+        Ok(frames::frames(turn.messages))
     }
 
     /// The bulk state to take one unit of: on every `STARVATION_GUARD`-th
@@ -376,27 +378,14 @@ impl Turns {
 
 /// Takes one unit of the state at `index` if it is owed, and leaves its
 /// dirty bit set when more is owed.
-fn take(
-    conn: &PassiveConn,
-    hub: &Hub,
-    states: &[Mirrored],
-    index: usize,
-    out: &mut Vec<(Bytes, bool)>,
-) -> Result<(), ()> {
+fn take(conn: &PassiveConn, states: &[Mirrored], index: usize, turn: &mut Turn) -> Result<(), ()> {
     if !conn.clear_dirty(index) {
         return Ok(());
     }
-    let before = out.len();
-    let more = states[index].0.take(conn.entry(index), out)?;
+    let more = states[index].0.take(conn.entry(index), turn)?;
     if more {
         conn.set_dirty(index);
     }
-    #[cfg(any(test, feature = "bench"))]
-    if out.len() > before {
-        hub.stats.snapshot();
-    }
-    #[cfg(not(any(test, feature = "bench")))]
-    let _ = (hub, before);
     Ok(())
 }
 

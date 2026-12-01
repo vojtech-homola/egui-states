@@ -25,6 +25,14 @@ impl HeaderType {
         self.type_id.is_some()
     }
 
+    /// Whether a set with `header` describes the whole content on its own:
+    /// the state has no header type, or the caller gave a header. A set that
+    /// keeps the stored header is valid only against a client that holds
+    /// that header.
+    pub(crate) fn is_complete(&self, header: Option<&[u8]>) -> bool {
+        !self.has_type() || header.is_some()
+    }
+
     /// Checks a header given to state `name`: the state must have a header
     /// type and the header must fit the value size limit.
     pub(crate) fn check<'a>(

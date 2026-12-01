@@ -342,6 +342,11 @@ impl StoredImage {
         }
     }
 
+    /// The bytes a snapshot of this image sends, about.
+    pub(crate) fn encoded_size(&self) -> usize {
+        self.data.len() + self.header.len()
+    }
+
     /// The stored pixels, for packing a whole-image set.
     pub(crate) fn image_data(&self) -> ImageData<'_> {
         ImageData::packed(&self.data, self.size, self.image_type)

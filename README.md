@@ -656,14 +656,19 @@ ui.add_enabled_ui(client.role() == Role::Active, |ui| {
 });
 ```
 
-A viewer receives every state the active client receives, as its latest
-content: values, statics, collections, data, images and cached takes. When the
-server changes a state faster than a viewer reads, the viewer skips to the
-newest content instead of falling behind, and a viewer never holds up the
-active client. A viewer receives no queries, no takes that were not cached
-and no file transfers. Repaint requests reach viewers too. Each viewer is
-served by a thread of its own, so a server that admits many viewers runs as
-many threads.
+A viewer receives every state the active client receives: values, statics,
+collections, data, images and takes. On a link that keeps up it sees every
+change, as the active client does; the server encodes each change once and
+shares the bytes between the active client and the viewers. When the server
+changes a state faster than a viewer reads, the viewer skips to the newest
+content instead of falling behind, and a viewer never holds up the active
+client. Takes reach viewers in order but only best effort: a viewer that
+falls far behind keeps the newest 16 of a state and then gets the cached
+ones again. A slow viewer costs the server memory of up to about three times
+each state's size (64 KiB at least) plus the frame it is writing. A viewer
+receives no queries and no file transfers. Repaint requests reach viewers
+too. Each viewer is served by a thread of its own, so a server that admits
+many viewers runs as many threads.
 
 The server describes each client with a `ClientInfo`: its `address`
 (`ip:port`), the `role` it was granted and the `description` it gave. The

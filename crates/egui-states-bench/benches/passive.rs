@@ -17,16 +17,20 @@
 //! callback -> `Static`), the `value x1` and `static x16` bursts of `burst`,
 //! a burst of 1 KiB `Data` adds, a stream of 64-line updates of a 4 MiB
 //! image as fast as the active client acknowledges them, and 4 MiB image sets
-//! at 30 per second. Each workload reports the active client's time and how
-//! much later the passive clients that keep up had the final state; the
-//! case ends with the snapshots the passive threads built and the most bytes
-//! one of them held for a turn.
+//! at 30 per second, of which it reports each set's latency at the active
+//! client. Each workload reports the active client's time and how much later
+//! the passive clients that keep up had the final state; the case ends with
+//! what the passive threads did: snapshots, the most bytes a thread held
+//! for a turn and an entry held pending, and the fallbacks to a snapshot by
+//! reason.
 //!
 //! ```sh
 //! cargo bench -p egui_states_bench --bench passive
 //! # Repeats per workload, and the links of the active client as
 //! # `Mbit/s[:one-way delay in ms]`; 0 means no relay.
 //! EGUI_PASSIVE_REPEATS=9 EGUI_PASSIVE_LINKS=0,1000:0.1 cargo bench -p egui_states_bench --bench passive
+//! # Only some cases.
+//! EGUI_PASSIVE_CASES="single,keep up x1" cargo bench -p egui_states_bench --bench passive
 //! ```
 
 use std::net::Ipv4Addr;
@@ -255,6 +259,8 @@ struct Bench {
     frame: Vec<u8>,
     /// The median of the last round-trip workload.
     round_trip: Duration,
+    /// The median latency of a set of the last set workload.
+    set_latency: Duration,
 }
 
 impl Bench {
@@ -353,12 +359,14 @@ impl Bench {
     fn set_stream(&mut self) -> Final {
         let start = Instant::now();
         let mut header = 0;
+        let mut samples = Vec::with_capacity(SETS as usize);
         for i in 0..SETS {
             let due = start + Duration::from_secs_f64(i as f64 / SET_RATE);
             if let Some(wait) = due.checked_duration_since(Instant::now()) {
                 thread::sleep(wait);
             }
             header = self.next();
+            let set = Instant::now();
             self.server
                 .frames
                 .set_with_header(
@@ -369,7 +377,12 @@ impl Bench {
                     false,
                 )
                 .expect("image set");
+            // The latency of this set at the active client.
+            wait_until("the set", || self.active.0.frames.header() == Some(header));
+            samples.push(set.elapsed());
         }
+        samples.sort();
+        self.set_latency = samples[samples.len() / 2];
         Final::Frame(header)
     }
 }
@@ -430,6 +443,7 @@ fn run_case(case: &Case, link: Option<Link>, repeats: usize) {
         update_rows: vec![0x77; UPDATE_ROWS * SIDE * 4],
         frame: vec![0x99; SIDE * SIDE * 4],
         round_trip: Duration::ZERO,
+        set_latency: Duration::ZERO,
     };
     println!("== {}", case.label);
     for (label, workload) in WORKLOADS {
@@ -437,11 +451,11 @@ fn run_case(case: &Case, link: Option<Link>, repeats: usize) {
         let mut passive = Vec::new();
         for _ in 0..repeats {
             let (took, behind) = bench.measure(workload);
-            // A round trip's own time, not that of the whole run.
-            active.push(if label == "round trip" {
-                bench.round_trip
-            } else {
-                took
+            // A round trip's or a set's own time, not that of the run.
+            active.push(match label {
+                "round trip" => bench.round_trip,
+                "sets" => bench.set_latency,
+                _ => took,
             });
             passive.extend(behind);
         }
@@ -477,10 +491,22 @@ fn run_case(case: &Case, link: Option<Link>, repeats: usize) {
         );
     }
     if let Some(counts) = passive_counts(&bench.server.server) {
+        let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
         println!(
-            "passive threads: {} snapshots, at most {:.1} MiB in flight",
+            "passive threads: {} snapshots, at most {:.1} MiB in flight, {:.1} MiB pending",
             counts.snapshots,
-            counts.peak_in_flight as f64 / (1024.0 * 1024.0)
+            mib(counts.peak_in_flight),
+            mib(counts.peak_pending),
+        );
+        println!(
+            "fallbacks: {} by count, {} by bytes, {} stale bases, {} collapses, \
+             {} control limits, {} encoding gaps",
+            counts.overflow_count,
+            counts.overflow_bytes,
+            counts.stale_base,
+            counts.keyed_collapse,
+            counts.control_limit,
+            counts.encoding_gap,
         );
     }
     bench.active.1.disconnect();
@@ -502,7 +528,15 @@ fn main() {
             "=== {}",
             link.map_or("loopback".to_string(), |link| link.label())
         );
+        // `EGUI_PASSIVE_CASES=single,keep up x1` runs only the cases named.
+        let only = std::env::var("EGUI_PASSIVE_CASES").ok();
         for case in &CASES {
+            if only
+                .as_ref()
+                .is_some_and(|only| !only.split(',').any(|name| name == case.label))
+            {
+                continue;
+            }
             run_case(case, link, repeats);
         }
     }

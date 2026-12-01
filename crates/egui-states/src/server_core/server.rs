@@ -745,7 +745,7 @@ impl Server {
     /// [`Self::is_connected`] holds.
     /// The counters of the passive connections, or `None` when the server
     /// admits no passive client.
-    #[cfg(feature = "bench")]
+    #[cfg(any(all(test, feature = "client"), feature = "bench"))]
     pub(crate) fn passive_counts(
         &self,
     ) -> Option<crate::server_core::passive::stats::PassiveCounts> {
@@ -922,13 +922,14 @@ impl Server {
 
     pub(crate) fn add_value_take(&mut self, name: &str, type_id: u32) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
-        self.register(name, "ValueTake", false, |id, _| {
-            Ok(StateRef::ValueTake(ValueTakeCore::new(
+        self.register(name, "ValueTake", false, |id, mirror| {
+            Ok(StateRef::ValueTake(ValueTakeCore::mirrored(
                 name.to_string(),
                 id,
                 type_id,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }

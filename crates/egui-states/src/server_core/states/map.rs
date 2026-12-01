@@ -8,7 +8,7 @@ use bytes::Bytes;
 use crate::protocol::collections::{MapHeader, serialize_replacement};
 use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
 use crate::server_core::net::sender::MessageSender;
-use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, take_whole};
+use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, Turn, take_whole};
 use crate::server_core::server::SyncTrait;
 
 pub(crate) struct ValueMap {
@@ -148,7 +148,7 @@ impl PassiveSync for ValueMap {
         Kind::Whole
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
             entry,
             || self.map.read(),

@@ -262,7 +262,7 @@ impl StateServer {
 
     /// The counters of the passive connections, or `None` when the server
     /// admits no passive client.
-    #[cfg(feature = "bench")]
+    #[cfg(any(all(test, feature = "client"), feature = "bench"))]
     pub(crate) fn passive_counts(
         &self,
     ) -> Option<crate::server_core::passive::stats::PassiveCounts> {

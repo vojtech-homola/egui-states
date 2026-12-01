@@ -6,8 +6,10 @@ use bytes::Bytes;
 
 use crate::event::Event;
 use crate::protocol::{ServerHeader, check_value_size};
-use crate::server_core::net::sender::MessageSender;
-use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, take_whole};
+use crate::server_core::net::sender::{MessageSender, SenderData};
+use crate::server_core::passive::{
+    EntryCell, Kind, Mirror, PassiveSync, Turn, share, take_takes, take_whole,
+};
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::signals::SignalsManager;
 use crate::server_core::transfer::Messages;
@@ -183,7 +185,7 @@ impl PassiveSync for ValueCore {
         Kind::Whole
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
             entry,
             || self.value.read(),
@@ -218,15 +220,29 @@ pub(crate) struct ValueTakeCore {
     lock: RwLock<()>,
     sender: MessageSender,
     connected: Arc<AtomicBool>,
+    mirror: Mirror,
 }
 
 impl ValueTakeCore {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
         type_id: u32,
         sender: MessageSender,
         connected: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Self::mirrored(name, id, type_id, sender, connected, Mirror::default())
+    }
+
+    /// A value take whose takes `mirror` hands to the passive clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        type_id: u32,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
     ) -> Arc<Self> {
         Arc::new(Self {
             name,
@@ -236,17 +252,36 @@ impl ValueTakeCore {
             lock: RwLock::new(()),
             sender,
             connected,
+            mirror,
         })
     }
 
     pub(crate) fn set(&self, value: Bytes, blocking: bool) -> Result<(), String> {
         check_value_size(&self.name, value.len())?;
 
+        // Encoded once for the passive clients and the active one.
+        let shared = match self.mirror.wants_encoding() {
+            true => {
+                let message =
+                    ServerHeader::serialize_value_take(self.id, self.type_id, blocking, &value)?;
+                Some(share(vec![(message.into(), false)]))
+            }
+            false => None,
+        };
+
         if self.connected.load(Ordering::Acquire) {
-            let message =
-                ServerHeader::serialize_value_take(self.id, self.type_id, blocking, &value)?;
+            let message = match &shared {
+                Some(shared) => SenderData::Shared(shared[0].0.clone()),
+                None => {
+                    ServerHeader::serialize_value_take(self.id, self.type_id, blocking, &value)?
+                        .into()
+                }
+            };
 
             let _guard = self.lock.write();
+            // Before the wait for the active client: a passive client never
+            // waits for the operator's UI.
+            self.mirror.take(0, shared.as_ref(), false);
 
             match blocking {
                 true => self.event.wait_clear(),
@@ -257,6 +292,9 @@ impl ValueTakeCore {
             }
 
             self.sender.send(message);
+        } else if shared.is_some() {
+            let _guard = self.lock.write();
+            self.mirror.take(0, shared.as_ref(), false);
         }
         Ok(())
     }
@@ -268,15 +306,24 @@ impl Acknowledge for ValueTakeCore {
     }
 }
 
-/// A value take keeps nothing, so a passive client gets none of the values
-/// set before it took its snapshot.
+/// A value take keeps nothing, so a new round sends nothing and needs no
+/// lock: the setters' lock is held across the wait for the active client,
+/// which a passive client must not wait for. The queued takes all go in one
+/// turn.
 impl PassiveSync for ValueTakeCore {
     fn kind(&self) -> Kind {
-        Kind::Whole
+        Kind::Takes
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
-        take_whole(entry, || (), |()| Ok(Vec::new()), out)
+    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+        take_takes(
+            entry,
+            || (),
+            |_| Ok((Vec::new(), Vec::new())),
+            |_, _| Ok(Vec::new()),
+            true,
+            out,
+        )
     }
 }
 
@@ -380,7 +427,7 @@ impl PassiveSync for ValueStaticCore {
         Kind::Whole
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_whole(entry, || self.value.read(), |w| self.sync_messages(w), out)
     }
 }

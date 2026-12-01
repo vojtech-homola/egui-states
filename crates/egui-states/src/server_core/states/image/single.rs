@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use bytes::Bytes;
 use parking_lot::RwLock;
 
 use crate::protocol::ServerHeader;
@@ -12,7 +11,10 @@ use crate::protocol::image::{
 use crate::protocol::{FastVec, TRANSFER_CHUNK_SIZE};
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
-use crate::server_core::passive::{EntryCell, Kind, Mirror, PassiveSync, take_whole};
+use crate::server_core::passive::{
+    EntryCell, Kind, Mirror, PassiveSync, Turn, Update, active_messages, share, share_parts,
+    take_whole,
+};
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
 pub(crate) use crate::server_core::states::image::common::ImageData;
@@ -94,11 +96,17 @@ impl Image {
         checked_stored_size(image.size)?;
         let header = self.header_type.check(&self.name, header)?;
         let id = self.scheduler.id;
-        // Prepare data to send if connected before locking
+        // Prepare data to send if connected before locking, and the passive
+        // clients' base when they are registered. A set that keeps the stored
+        // header is prepared later and does not describe the image alone.
+        let wants = self.mirror.wants_encoding();
         let to_send = match known_header(&self.header_type, header, true) {
-            Some(wire) if self.scheduler.is_connected() => Some(pack_set_data(id, &image, wire)?),
+            Some(wire) if wants || self.scheduler.is_connected() => {
+                Some(pack_set_data(id, &image, wire)?)
+            }
             _ => None,
         };
+        let (shared, to_send) = shared_set(wants, to_send);
 
         // this is main lock for set and update operation
         let lock = self.scheduler.lock(KEY);
@@ -110,7 +118,7 @@ impl Image {
         let stored = w.get_or_insert_with(StoredImage::empty);
         stored.set(&image);
         stored.store_header(header);
-        self.mirror.full();
+        self.mirror.base(shared.as_ref());
 
         // A connection sync sends the latest complete image. Do not enqueue a
         // separate mutation until that initial sync has completed.
@@ -121,12 +129,16 @@ impl Image {
         // Reuse data prepared before locking, or prepare it now if the client
         // connected while the local image was being updated or the stored
         // header goes with it.
-        let to_send = match to_send {
-            Some(data) => {
+        let to_send = match (to_send, &shared) {
+            (Some(data), _) => {
                 drop(w);
                 data
             }
-            None => {
+            (None, Some(shared)) => {
+                drop(w);
+                active_messages(shared)
+            }
+            (None, None) => {
                 let stored_header = stored.header().to_vec();
                 drop(w);
                 pack_set_data(id, &image, self.header_type.change(Some(&stored_header)))?
@@ -152,13 +164,16 @@ impl Image {
         let id = self.scheduler.id;
 
         // Prepare the compact message before locking when possible, just like
-        // set_image prepares its normal set messages.
+        // set_image prepares its normal set messages; it is the passive
+        // clients' base too.
+        let wants = self.mirror.wants_encoding();
         let to_send = match known_header(&self.header_type, header, true) {
-            Some(wire) if self.scheduler.is_connected() => {
+            Some(wire) if wants || self.scheduler.is_connected() => {
                 Some(pack_fill_data(id, wire_size, rgba, wire)?)
             }
             _ => None,
         };
+        let (shared, to_send) = shared_set(wants, to_send);
 
         // Use the same producer lock and set scheduling as set_image. This
         // keeps fill ordered with ordinary sets and updates.
@@ -171,7 +186,7 @@ impl Image {
         let stored = w.get_or_insert_with(StoredImage::empty);
         stored.fill(size, fill);
         stored.store_header(header);
-        self.mirror.full();
+        self.mirror.base(shared.as_ref());
 
         // The first sync for a connection always sends the complete stored
         // image. A compact fill is only useful after sync has completed.
@@ -179,12 +194,16 @@ impl Image {
             return Ok(());
         };
 
-        let to_send = match to_send {
-            Some(data) => {
+        let to_send = match (to_send, &shared) {
+            (Some(data), _) => {
                 drop(w);
                 data
             }
-            None => {
+            (None, Some(shared)) => {
+                drop(w);
+                active_messages(shared)
+            }
+            (None, None) => {
                 let stored_header = stored.header().to_vec();
                 drop(w);
                 let wire = self.header_type.change(Some(&stored_header));
@@ -217,13 +236,16 @@ impl Image {
         checked_max_lines(max_lines)?;
         let header = self.header_type.check(&self.name, header)?;
         let id = self.scheduler.id;
-        // Prepare data to send if connected before locking
+        // Prepare data to send if connected before locking, and the passive
+        // clients' update, all parts as one, when they are registered.
+        let wants = self.mirror.wants_encoding();
         let to_send = match known_header(&self.header_type, header, force) {
-            Some(wire) if self.scheduler.is_connected() => {
+            Some(wire) if wants || self.scheduler.is_connected() => {
                 Some(pack_update_data(id, origin, &image, max_lines, wire)?)
             }
             _ => None,
         };
+        let (shared, to_send) = shared_update(wants, to_send);
 
         // this is main lock for set and update operation
         let lock = self.scheduler.lock(KEY);
@@ -235,7 +257,7 @@ impl Image {
         // Widens the stored image first when the update has more channels.
         stored.update(&image, origin);
         stored.store_header(header);
-        self.mirror.full();
+        self.mirror.update(shared.as_ref(), stored.encoded_size());
 
         // A connection sync sends the latest complete image. Do not enqueue a
         // separate mutation until that initial sync has completed.
@@ -276,6 +298,17 @@ impl Image {
             .header_type
             .check(&self.name, Some(header))?
             .unwrap_or_default();
+        let pack = || {
+            pack_header(&self.header_type, header, |header| {
+                crate::protocol::serialize_heap(&ServerHeader::Image(self.scheduler.id, header, 0))
+            })
+        };
+        // Encoded before the locks only for the passive clients: it needs
+        // only the caller's header.
+        let shared = match self.mirror.wants_encoding() {
+            true => Some(share(vec![(pack()?.into(), false)])),
+            false => None,
+        };
         let lock = self.scheduler.lock(KEY);
         let mut w = self.image.write();
         let stored = w.as_mut().ok_or_else(|| {
@@ -285,15 +318,17 @@ impl Image {
             ))
         })?;
         stored.store_header(Some(header));
-        self.mirror.full();
+        self.mirror.update(shared.as_ref(), stored.encoded_size());
         let Some(generation) = self.scheduler.sendable() else {
             return Ok(());
         };
         drop(w);
-        let message = pack_header(&self.header_type, header, |header| {
-            crate::protocol::serialize_heap(&ServerHeader::Image(self.scheduler.id, header, 0))
-        })?;
-        self.scheduler.send_after(lock, message, generation);
+        match &shared {
+            Some(shared) => self
+                .scheduler
+                .send_after(lock, shared[0].0.clone(), generation),
+            None => self.scheduler.send_after(lock, pack()?, generation),
+        }
         Ok(())
     }
 }
@@ -316,7 +351,7 @@ impl PassiveSync for Image {
         Kind::Whole
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()> {
+    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
             entry,
             || self.image.read(),
@@ -362,6 +397,33 @@ impl Image {
         };
         let wire = self.header_type.change(Some(stored.header()));
         pack_set_data(self.scheduler.id, &stored.image_data(), wire).map_err(|_| ())
+    }
+}
+
+/// Splits a set prepared before the locks into the passive clients' base
+/// and the active client's messages: with `wants`, the same bytes for both.
+pub(super) fn shared_set(
+    wants: bool,
+    prepared: Option<Messages>,
+) -> (Option<Update>, Option<Messages>) {
+    match prepared {
+        Some(messages) if wants => (Some(share(messages)), None),
+        prepared => (None, prepared),
+    }
+}
+
+/// [`shared_set`] for the parts of an update: the passive clients get them
+/// all as one change, the active client one part per acknowledgement.
+pub(super) fn shared_update(
+    wants: bool,
+    prepared: Option<VecDeque<Messages>>,
+) -> (Option<Update>, Option<VecDeque<Messages>>) {
+    match prepared {
+        Some(parts) if wants => {
+            let (shared, parts) = share_parts(parts);
+            (Some(shared), Some(parts))
+        }
+        prepared => (None, prepared),
     }
 }
 

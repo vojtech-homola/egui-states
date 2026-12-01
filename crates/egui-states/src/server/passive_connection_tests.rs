@@ -1,6 +1,5 @@
 //! An active client and passive clients of one server, over real sockets.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +18,7 @@ struct ViewerState {
     upload: crate::Upload<()>,
     _download: crate::Download<()>,
     _query: crate::Query<i32, i32>,
+    image: crate::Image<u64>,
 }
 
 impl crate::State for ViewerState {
@@ -33,6 +33,7 @@ impl crate::State for ViewerState {
             upload: c.upload("upload"),
             _download: c.download("download"),
             _query: c.query("query"),
+            image: c.image("image"),
         }
     }
 }
@@ -47,6 +48,7 @@ struct Served {
     download: crate::server::Download<()>,
     _request: crate::server::Request<i32, i32>,
     _upload: crate::server::Upload<()>,
+    image: crate::server::Image<u64>,
     port: u16,
 }
 
@@ -79,6 +81,7 @@ fn serve(mut options: ServerOptions, max_passive: usize) -> Served {
         _upload: crate::server::Upload::new(&server, "root.upload").unwrap(),
         download: crate::server::Download::new(&server, "root.download").unwrap(),
         query: crate::server::Query::new(&server, "root.query", 4).unwrap(),
+        image: crate::server::Image::new(&server, "root.image", false).unwrap(),
         port: free_port(),
         server,
     };
@@ -136,23 +139,95 @@ impl Callbacks {
     }
 }
 
+/// An active client of the raw protocol: it records every value and the
+/// data's elements it receives, and acknowledges the data transfers.
+struct RawActive(tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>);
+
+impl RawActive {
+    fn connect(port: u16) -> Self {
+        use tokio_tungstenite::tungstenite::{self, Message};
+        let stream = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (mut socket, _) =
+            tungstenite::client(format!("ws://127.0.0.1:{port}"), stream).unwrap();
+        let handshake = crate::protocol::handshake_frame(
+            crate::PROTOCOL_VERSION,
+            None,
+            None,
+            Role::Active,
+            "operator",
+        );
+        socket.send(Message::Binary(handshake.into())).unwrap();
+        Self(socket)
+    }
+
+    /// Reads until `done` says so, recording every value in `values` and
+    /// applying every data change to `data`.
+    fn read(
+        &mut self,
+        values: &mut Vec<i32>,
+        data: &mut Vec<u8>,
+        done: impl Fn(&[i32], &[u8]) -> bool,
+    ) {
+        use crate::protocol::data::{DataHeader, TransportType};
+        use crate::protocol::{ClientHeader, ServerHeader};
+        use tokio_tungstenite::tungstenite::Message;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(values, data) {
+            assert!(Instant::now() < deadline, "the active client stalled");
+            let Message::Binary(frame) = self.0.read().unwrap() else {
+                continue;
+            };
+            let mut rest = &frame[..];
+            let mut acks = Vec::new();
+            while !rest.is_empty() {
+                let (header, size) = ServerHeader::deserialize(rest).unwrap();
+                let skip = size + header.header_len() as usize;
+                let end = skip + header.payload_len() as usize;
+                let payload = &rest[skip..end];
+                match header {
+                    ServerHeader::Value(..) => {
+                        values.push(postcard::from_bytes(payload).unwrap());
+                    }
+                    ServerHeader::Data(id, DataHeader::All(_, transport, ..)) => {
+                        match transport {
+                            TransportType::Set(_) => *data = payload.to_vec(),
+                            TransportType::Add(_) => data.extend_from_slice(payload),
+                            TransportType::Replace(..) => panic!("no replace in this test"),
+                        }
+                        acks.push(id);
+                    }
+                    _ => {}
+                }
+                rest = &rest[end..];
+            }
+            for id in acks {
+                let ack = postcard::to_stdvec(&ClientHeader::Ack(id)).unwrap();
+                self.0.send(Message::Binary(ack.into())).unwrap();
+            }
+        }
+    }
+}
+
 /// A passive client that joins during a burst of changes ends with the
-/// server's value and buffer, each `add` applied once; the active client's
-/// value never goes back.
+/// server's value and buffer, each `add` applied once; the active client
+/// receives every value of the burst, in order, and every `add`.
 #[test]
 fn a_passive_client_joins_during_a_burst() {
     if crate::test_support::isolated() {
         return;
     }
+    const SETS: i32 = 3000;
     let served = serve(ServerOptions::new(), 1);
     served.data.set(&[], false).unwrap();
-    let (active, _active_client) = connect(served.port, Role::Active, "operator");
-    let done = Arc::new(AtomicBool::new(false));
+    let mut active = RawActive::connect(served.port);
+    let (mut values, mut data) = (Vec::new(), Vec::new());
+    // The synchronization: the value and the empty data.
+    active.read(&mut values, &mut data, |values, _| !values.is_empty());
     let producer = {
-        let (value, data, done) = (served.value.clone(), served.data.clone(), done.clone());
+        let (value, data) = (served.value.clone(), served.data.clone());
         thread::spawn(move || {
             let mut buffer = Vec::new();
-            for i in 0..3000_i32 {
+            for i in 0..SETS {
                 value.set(i).unwrap();
                 data.add(&[i as u8], false).unwrap();
                 buffer.push(i as u8);
@@ -160,32 +235,25 @@ fn a_passive_client_joins_during_a_burst() {
                     thread::sleep(Duration::from_millis(1));
                 }
             }
-            done.store(true, Ordering::Release);
             buffer
         })
     };
-    let watcher = {
-        let (value, done) = (active.value.clone(), done.clone());
-        thread::spawn(move || {
-            let mut last = 0;
-            while !done.load(Ordering::Acquire) || value.get() != 2999 {
-                let seen = value.get();
-                assert!(seen >= last, "the active client went from {last} to {seen}");
-                last = seen;
-                thread::yield_now();
-            }
-        })
-    };
+    let reader = thread::spawn(move || {
+        active.read(&mut values, &mut data, |values, data| {
+            values.last() == Some(&(SETS - 1)) && data.len() == SETS as usize
+        });
+        (values, data, active)
+    });
     thread::sleep(Duration::from_millis(5));
     let (passive, _passive_client) = connect(served.port, Role::Passive, "viewer");
     let buffer = producer.join().unwrap();
-    watcher.join().unwrap();
-    wait("the passive value", || passive.value.get() == 2999);
+    let (values, data, _active) = reader.join().unwrap();
+    // The synchronized value, then every value set, in order.
+    assert_eq!(values[1..], (0..SETS).collect::<Vec<_>>()[..]);
+    assert_eq!(data, buffer, "the active client's adds");
+    wait("the passive value", || passive.value.get() == SETS - 1);
     wait("the passive buffer", || {
         passive.data.get().as_deref() == Some(&buffer[..])
-    });
-    wait("the active buffer", || {
-        active.data.get().as_deref() == Some(&buffer[..])
     });
     served.server.stop();
 }
@@ -228,7 +296,7 @@ fn passive_clients_stay_when_the_active_one_is_replaced() {
 
 /// With only passive clients, the server behaves as without a client: no
 /// call waits for them, a question finds nobody to ask, and the passive
-/// clients still get every change.
+/// clients still get every change and every take.
 #[test]
 fn a_server_with_only_passive_clients_is_not_connected() {
     if crate::test_support::isolated() {
@@ -262,8 +330,13 @@ fn a_server_with_only_passive_clients_is_not_connected() {
     wait("passive data", || {
         passive.data.get().as_deref() == Some(&[1, 2, 3][..])
     });
-    // Takes not cached are not kept for anyone.
-    assert_eq!(passive.take.take(), None);
+    // Takes reach the passive clients through their own queue; nothing
+    // waits for a client to take them.
+    let mut taken = Vec::new();
+    wait("passive takes", || {
+        taken.extend(passive.take.take());
+        taken.last().is_some_and(|last| last == &[5])
+    });
     served.server.stop();
 }
 
@@ -419,4 +492,129 @@ fn a_passive_client_connects_over_tls() {
         client.get_state() == ConnectionState::Disconnected
     });
     assert_eq!(client.last_reason(), Some(CloseReason::ServerStopped));
+}
+
+/// A passive client that completes its handshake and never reads again:
+/// the server's writes to it stay blocked once its socket buffers fill.
+fn stalled_passive(port: u16) -> std::net::TcpStream {
+    use tokio_tungstenite::tungstenite::{self, Message};
+    let stream = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let (mut socket, _) = tungstenite::client(format!("ws://127.0.0.1:{port}"), stream).unwrap();
+    let handshake = crate::protocol::handshake_frame(
+        crate::PROTOCOL_VERSION,
+        None,
+        None,
+        Role::Passive,
+        "stalled",
+    );
+    socket.send(Message::Binary(handshake.into())).unwrap();
+    socket.into_inner()
+}
+
+/// The side of the image stream, its update height and its length.
+const SIDE: usize = 256;
+const ROWS: usize = 16;
+const UPDATES: u64 = 1000;
+
+/// Streams `UPDATES` updates of the image, each sent once the active client
+/// acknowledged the one before, and returns how long the active client took
+/// to get them all.
+fn stream(served: &Served, active: &ViewerState, first: u64) -> Duration {
+    let rows = vec![120u8; ROWS * SIDE * 4];
+    let start = Instant::now();
+    let last = first + UPDATES - 1;
+    for header in first..=last {
+        let origin = [(header as usize * ROWS) % SIDE, 0];
+        served
+            .image
+            .update_with_header(
+                &rows,
+                origin,
+                [ROWS, SIDE],
+                crate::server::ImageFormat::ColorAlpha,
+                &header,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+    }
+    wait("the active client's last update", || {
+        active.image.header() == Some(last)
+    });
+    start.elapsed()
+}
+
+/// Section 4, tests 6 and 10: a passive client that never reads and one
+/// that leaves in the middle of the stream slow neither the active client
+/// nor a passive one that keeps up, and the stalled one's entry stays within
+/// its bound.
+#[test]
+fn a_stalled_or_leaving_passive_client_slows_nobody() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let served = serve(ServerOptions::new(), 3);
+    let pixels = vec![0u8; SIDE * SIDE * 4];
+    served
+        .image
+        .set_with_header(
+            &pixels,
+            [SIDE, SIDE],
+            crate::server::ImageFormat::ColorAlpha,
+            &0,
+            false,
+        )
+        .unwrap();
+    let (active, _active_client) = connect(served.port, Role::Active, "operator");
+    let (keeping, _keeping_client) = connect(served.port, Role::Passive, "viewer");
+    wait("the first image", || active.image.header() == Some(0));
+
+    // The reference: the active client and a passive one that keeps up.
+    let mut reference = Vec::new();
+    let mut next = 1;
+    for _ in 0..3 {
+        reference.push(stream(&served, &active, next));
+        next += UPDATES;
+        let last = next - 1;
+        wait("the passive client's update", || {
+            keeping.image.header() == Some(last)
+        });
+    }
+    reference.sort();
+
+    let _stalled = stalled_passive(served.port);
+    let (_leaving, leaving) = connect(served.port, Role::Passive, "leaving");
+    wait("three passive clients", || {
+        served.server.clients().len() == 4
+    });
+    let start = Instant::now();
+    let quitter = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        leaving.disconnect();
+    });
+    let took = stream(&served, &active, next);
+    quitter.join().unwrap();
+    let last = next + UPDATES - 1;
+    wait("the passive client's last update", || {
+        keeping.image.header() == Some(last)
+    });
+    // Within the spread of the reference runs, with room for a busy
+    // machine; a paused active connection takes seconds, not milliseconds.
+    let bound = reference[2] * 3 / 2 + Duration::from_millis(50);
+    assert!(
+        took <= bound,
+        "the stream took {took:?} with a stalled passive, at most {:?} without",
+        reference[2]
+    );
+    assert!(start.elapsed() < Duration::from_secs(10));
+    // A base of the image and less than its size queued, plus one unit.
+    let counts = served.server.passive_counts().unwrap();
+    let state = SIDE * SIDE * 4;
+    assert!(
+        counts.peak_pending <= 3 * state,
+        "a passive client held {} bytes",
+        counts.peak_pending
+    );
+    served.server.stop();
 }

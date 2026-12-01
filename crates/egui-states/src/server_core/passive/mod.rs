@@ -1,13 +1,26 @@
 //! What each passive client still has to receive.
 //!
 //! A passive connection keeps one [`Entry`] per state that it receives. An
-//! entry records what the connection is owed: the whole state (a flag that
-//! asks for a snapshot), or for a keyed state the keys to resend. The
-//! producers of a state mark the entries of every passive connection through
-//! the state's [`Mirror`], and the connection's thread takes the entries
-//! with [`PassiveSync::take`], which builds the messages from the storage.
-//! A flag costs no memory while it waits, and the snapshot is always the
-//! newest content.
+//! entry records what the connection is owed:
+//!
+//! - a state sent as a whole: a flag that asks for a snapshot, or a shared
+//!   encoding of the whole content (a *base*, from a set) followed by
+//!   partial updates, oldest first;
+//! - a keyed state: a flag that asks for a reset and every key, or per key
+//!   the same as a whole state;
+//! - a take state: a flag that asks for a new round (the cache), or the
+//!   takes and the removals and resets applied since, in order.
+//!
+//! The producers of a state mark the entries of every passive connection
+//! through the state's [`Mirror`] while they hold the state's storage lock.
+//! A producer that sees a passive connection registered encodes its change
+//! once, before any lock, as an [`Update`] whose bytes the active client's
+//! queue and every entry share; without one it passes `None`, which flags
+//! the entry. The connection's thread takes the entries with
+//! [`PassiveSync::take`]: a base and its updates are moved out, a flag is
+//! built from the storage. A queue that would hold more than the state is
+//! worth gives way to the flag, so a slow passive costs at most a few times
+//! the state's size, and its snapshot is always the newest content.
 //!
 //! # Lock order
 //!
@@ -33,10 +46,12 @@
 //! change is either in the snapshot or marked after it, never both and
 //! never neither.
 
+pub(crate) mod entry;
 pub(crate) mod frames;
 pub(crate) mod serve;
 #[cfg(any(test, feature = "bench"))]
 pub(crate) mod stats;
+pub(crate) mod take;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -47,20 +62,81 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use tokio::sync::Notify;
 
 use crate::event::Event;
-use crate::hashing::NoHashSet;
 use crate::protocol::close::Close;
 use crate::server_core::admission::ClientInfo;
+use crate::server_core::net::sender::SenderData;
 use crate::server_core::transfer::Messages;
 
+pub(crate) use entry::{Entry, Fallback, KeyChange, KeyedSize, Kind, TakeControl, sized};
+pub(crate) use take::{Turn, take_keyed, take_takes, take_whole};
+
 /// Keys a keyed entry may track beyond twice the keys of its state before
-/// it is reset to [`Keyed::all`]: a sliding window of keys would otherwise
-/// leave a slow passive one key to resend for every key ever set.
+/// it is reset to asking for every key: a sliding window of keys would
+/// otherwise leave a slow passive one key to resend for every key ever set.
 pub(crate) const KEY_SLACK: usize = 16;
+
+/// Updates a state's entry, or a key's, may queue before it asks for a
+/// snapshot instead.
+pub(crate) const UPDATE_QUEUE_LIMIT: usize = 32;
+
+/// The smallest size the byte rules count a state as: below it a snapshot is
+/// cheap anyway, and a small state can still queue its updates.
+pub(crate) const QUEUE_BYTES_FLOOR: usize = 64 * 1024;
+
+/// Takes a take state's entry may queue; the oldest is dropped beyond it.
+pub(crate) const TAKE_QUEUE_LEN: usize = 16;
+
+/// Bytes of takes a take state's entry may queue; the oldest are dropped
+/// beyond it, but the newest take is always kept.
+pub(crate) const TAKE_QUEUE_BYTES: usize = 64 << 20;
+
+/// Removals and resets a take state's entry may queue before it starts a
+/// new round instead. Only a slow or stalled passive client reaches it: the
+/// thread sends all leading controls whenever it serves the entry.
+pub(crate) const TAKE_CONTROL_LIMIT: usize = 4096;
+
+/// A pause a test arms in a producer, between its check whether a passive
+/// connection is registered and its storage lock: the encoding gap.
+#[cfg(test)]
+pub(crate) struct GapHook {
+    armed: AtomicBool,
+    /// Set when the producer reached the pause.
+    pub(crate) reached: Event,
+    /// The producer goes on once it is set.
+    pub(crate) release: Event,
+}
+
+#[cfg(test)]
+impl Default for GapHook {
+    fn default() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            reached: Event::new(),
+            release: Event::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl GapHook {
+    /// Makes the next producer pause.
+    pub(crate) fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Pauses once while armed.
+    pub(crate) fn pause(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.reached.set();
+            self.release.wait();
+        }
+    }
+}
 
 /// How the thread of a passive connection serves a state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
-    /// Value, static, vec and map: all of them in every turn.
+    /// Value, value take, static, vec and map: all of them in every turn.
     Small,
     /// Images, data and data takes: one unit per turn.
     Bulk,
@@ -68,105 +144,39 @@ pub(crate) enum Class {
     LowBulk,
 }
 
-/// The shape of a state's entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    /// The state is sent as a whole.
-    Whole,
-    /// The state is sent as a reset followed by its keys, one per turn.
-    Keyed,
+/// The messages of one change, encoded once and shared by the active
+/// client's queue and every passive entry; each with whether it goes in a
+/// frame of its own.
+pub(crate) type Update = Arc<[(Bytes, bool)]>;
+
+/// The bytes of `update`.
+pub(crate) fn update_len(update: &Update) -> usize {
+    update.iter().map(|(message, _)| message.len()).sum()
 }
 
-/// What a passive connection still has to receive of one state.
-pub(crate) enum Entry {
-    Whole(Whole),
-    Keyed(Keyed),
+/// Freezes `messages` into an [`Update`].
+pub(crate) fn share(messages: Messages) -> Update {
+    messages
+        .into_iter()
+        .map(|(message, single)| (message.into_bytes(), single))
+        .collect()
 }
 
-/// The entry of a state sent as a whole.
-pub(crate) struct Whole {
-    /// The connection needs the state's current content.
-    full: bool,
+/// Freezes the parts of a split image update once: passive clients get all
+/// parts as one [`Update`], one change, and the active client gets the same
+/// bytes part by part, one per acknowledgement.
+pub(crate) fn share_parts(parts: VecDeque<Messages>) -> (Update, VecDeque<Messages>) {
+    let parts = parts.into_iter().map(share).collect::<Vec<_>>();
+    let all = parts.iter().flat_map(|part| part.iter().cloned()).collect();
+    (all, parts.iter().map(active_messages).collect())
 }
 
-/// The entry of a keyed state.
-pub(crate) struct Keyed {
-    /// The connection needs a reset followed by every present key.
-    all: bool,
-    /// The keys whose current content, or removal, the connection needs.
-    flagged: NoHashSet<u32>,
-    /// `flagged`, in the order the keys are served.
-    order: VecDeque<u32>,
-}
-
-impl Entry {
-    /// An entry that asks for everything: a new connection starts with it.
-    fn new(kind: Kind) -> Self {
-        match kind {
-            Kind::Whole => Self::Whole(Whole { full: true }),
-            Kind::Keyed => Self::Keyed(Keyed {
-                all: true,
-                flagged: NoHashSet::default(),
-                order: VecDeque::new(),
-            }),
-        }
-    }
-
-    /// Whether the connection is owed anything of the state.
-    pub(crate) fn has_work(&self) -> bool {
-        match self {
-            Self::Whole(whole) => whole.full,
-            Self::Keyed(keyed) => keyed.all || !keyed.order.is_empty(),
-        }
-    }
-
-    /// Asks for the whole state: its content, or for a keyed state a reset
-    /// and every present key.
-    fn flag(&mut self) {
-        match self {
-            Self::Whole(whole) => whole.full = true,
-            Self::Keyed(keyed) => {
-                keyed.all = true;
-                keyed.flagged.clear();
-                keyed.order.clear();
-            }
-        }
-    }
-
-    /// Asks for the current content of `key`, or its removal, in a state
-    /// that now holds `keys` keys. While the whole state is owed, the key is
-    /// part of it already. An entry that would track clearly more keys than
-    /// the state holds asks for the whole state instead.
-    fn flag_key(&mut self, key: u32, keys: usize) {
-        let Self::Keyed(keyed) = self else {
-            self.flag();
-            return;
-        };
-        if keyed.all || !keyed.flagged.insert(key) {
-            return;
-        }
-        keyed.order.push_back(key);
-        if keyed.flagged.len() > 2 * keys + KEY_SLACK {
-            self.flag();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_full(&self) -> bool {
-        match self {
-            Self::Whole(whole) => whole.full,
-            Self::Keyed(keyed) => keyed.all,
-        }
-    }
-
-    /// The keys owed, in the order they are served.
-    #[cfg(test)]
-    pub(crate) fn flagged_keys(&self) -> Vec<u32> {
-        match self {
-            Self::Whole(_) => Vec::new(),
-            Self::Keyed(keyed) => keyed.order.iter().copied().collect(),
-        }
-    }
+/// The messages of `update` for the active client's queue: the same bytes.
+pub(crate) fn active_messages(update: &Update) -> Messages {
+    update
+        .iter()
+        .map(|(message, single)| (SenderData::Shared(message.clone()), *single))
+        .collect()
 }
 
 #[cfg(debug_assertions)]
@@ -240,91 +250,12 @@ pub(crate) trait PassiveSync: Send + Sync {
     /// Takes one unit of what `entry` asks for and appends its messages to
     /// `out`. Returns whether the entry still asks for more.
     ///
-    /// A unit is the whole state, or for a keyed state the reset or one key.
-    /// It is built under the state's storage lock, which keeps producers out
-    /// while the entry is cleared, so a change is either in the messages or
-    /// marked afterwards.
-    fn take(&self, entry: &EntryCell, out: &mut Vec<(Bytes, bool)>) -> Result<bool, ()>;
-}
-
-/// Appends `messages` to `out` as they go on the wire.
-fn push(out: &mut Vec<(Bytes, bool)>, messages: Messages) {
-    out.extend(
-        messages
-            .into_iter()
-            .map(|(message, single)| (message.into_bytes(), single)),
-    );
-}
-
-/// [`PassiveSync::take`] of a state sent as a whole: when the entry asks
-/// for it, `build` makes the snapshot of the storage `lock` locks.
-pub(crate) fn take_whole<G>(
-    entry: &EntryCell,
-    lock: impl FnOnce() -> G,
-    build: impl FnOnce(&G) -> Result<Messages, ()>,
-    out: &mut Vec<(Bytes, bool)>,
-) -> Result<bool, ()> {
-    if !entry.lock().has_work() {
-        return Ok(false);
-    }
-    assert_no_entry_lock();
-    let storage = lock();
-    {
-        let mut entry = entry.lock();
-        let Entry::Whole(whole) = &mut *entry else {
-            return Err(());
-        };
-        if !std::mem::take(&mut whole.full) {
-            return Ok(false);
-        }
-    }
-    // The entry is released before the copy: producers of every state lock
-    // entries, while this storage lock only keeps out this state's.
-    push(out, build(&storage)?);
-    Ok(false)
-}
-
-/// [`PassiveSync::take`] of a keyed state. When the entry asks for the
-/// whole state, the unit is the `reset` alone, and every key present then,
-/// in the order `keys` gives, is owed afterwards; otherwise it is the next
-/// owed key, whose messages `key` builds: its content, or its removal when
-/// it is gone.
-pub(crate) fn take_keyed<G>(
-    entry: &EntryCell,
-    lock: impl FnOnce() -> G,
-    keys: impl FnOnce(&G) -> Vec<u32>,
-    reset: impl FnOnce() -> Result<Messages, ()>,
-    key: impl FnOnce(&G, u32) -> Result<Messages, ()>,
-    out: &mut Vec<(Bytes, bool)>,
-) -> Result<bool, ()> {
-    if !entry.lock().has_work() {
-        return Ok(false);
-    }
-    assert_no_entry_lock();
-    let storage = lock();
-    let mut guard = entry.lock();
-    let Entry::Keyed(keyed) = &mut *guard else {
-        return Err(());
-    };
-    if keyed.all {
-        keyed.all = false;
-        for key in keys(&storage) {
-            keyed.flagged.insert(key);
-            keyed.order.push_back(key);
-        }
-        let more = guard.has_work();
-        drop(guard);
-        push(out, reset()?);
-        return Ok(more);
-    }
-    let Some(next) = keyed.order.pop_front() else {
-        return Ok(false);
-    };
-    keyed.flagged.remove(&next);
-    let more = guard.has_work();
-    drop(guard);
-    push(out, key(&storage, next)?);
-    Ok(more)
+    /// A unit is a base with the updates queued after it, a snapshot, the
+    /// reset or one key of a keyed state, or one item of a take state. A
+    /// snapshot is built under the state's storage lock, which keeps
+    /// producers out while the entry is cleared, so a change is either in
+    /// the messages or marked afterwards.
+    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()>;
 }
 
 /// One passive connection: its entries and how its thread is controlled.
@@ -447,21 +378,28 @@ impl PassiveConn {
     }
 
     /// Applies `mark` to the entry of `index` and, when it gave the entry
-    /// work, sets its dirty bit and wakes the thread.
-    fn mark(&self, index: u32, mark: &impl Fn(&mut Entry)) {
+    /// work, sets its dirty bit and wakes the thread. Returns why the entry
+    /// fell back to a snapshot, if it did, and the bytes it holds.
+    fn mark(
+        &self,
+        index: u32,
+        mark: &impl Fn(&mut Entry) -> Option<Fallback>,
+    ) -> (Option<Fallback>, usize) {
         let Some(cell) = self.entries.get(index as usize) else {
-            return;
+            return (None, 0);
         };
         let mut entry = cell.lock();
         let had_work = entry.has_work();
-        mark(&mut entry);
+        let fallback = mark(&mut entry);
         let has_work = entry.has_work();
+        let pending = entry.pending();
         drop(entry);
         // An entry that had work is owed to the thread already: its bit is
         // set, or the thread cleared it and is taking the entry now.
         if has_work && !had_work {
             self.set_dirty(index as usize);
         }
+        (fallback, pending)
     }
 
     /// Sets the dirty bit of `index`; wakes the thread if it was clear.
@@ -583,7 +521,7 @@ impl Hub {
     }
 
     /// Applies `mark` to the entry of `index` of every connection.
-    fn mark(&self, index: u32, mark: impl Fn(&mut Entry)) {
+    fn mark(&self, index: u32, mark: impl Fn(&mut Entry) -> Option<Fallback>) {
         // Read under the producer's storage lock, which orders it after a
         // join whose first snapshot of this state was taken before the
         // producer stored; see the module docs.
@@ -591,8 +529,17 @@ impl Hub {
             return;
         }
         for conn in self.conns.read().iter() {
-            conn.mark(index, &mark);
+            let (fallback, pending) = conn.mark(index, &mark);
+            #[cfg(any(test, feature = "bench"))]
+            self.stats.marked(fallback, pending);
+            #[cfg(not(any(test, feature = "bench")))]
+            let _ = (fallback, pending);
         }
+    }
+
+    /// Whether any passive connection is registered.
+    fn wants_encoding(&self) -> bool {
+        self.count.load(Ordering::Acquire) > 0
     }
 }
 
@@ -615,14 +562,41 @@ impl Mirror {
         Self { index, hub }
     }
 
+    #[inline]
+    fn mark(&self, mark: impl Fn(&mut Entry) -> Option<Fallback>) {
+        if let Some(hub) = &self.hub {
+            hub.mark(self.index, mark);
+        }
+    }
+
+    /// Whether a passive connection is registered, so a producer encodes its
+    /// change for the passive clients before it takes any lock. Read before
+    /// the lock it may be stale either way; every mark taking `None` turns
+    /// it into a snapshot.
+    #[inline]
+    pub(crate) fn wants_encoding(&self) -> bool {
+        self.hub.as_ref().is_some_and(|hub| hub.wants_encoding())
+    }
+
     /// The state changed as a whole: every connection needs its content.
     /// For a keyed state it is a reset, after which every connection needs
     /// a reset and every present key.
     #[inline]
     pub(crate) fn full(&self) {
-        if let Some(hub) = &self.hub {
-            hub.mark(self.index, Entry::flag);
-        }
+        self.mark(Entry::flag);
+    }
+
+    /// The state was set as a whole; `base` is its shared encoding, `None`
+    /// when the producer did not encode it.
+    #[inline]
+    pub(crate) fn base(&self, base: Option<&Update>) {
+        self.mark(|entry| entry.base(base));
+    }
+
+    /// A partial change; `full_size` is the state's encoded size after it.
+    #[inline]
+    pub(crate) fn update(&self, update: Option<&Update>, full_size: usize) {
+        self.mark(|entry| entry.update(update, full_size));
     }
 
     /// Every key of a keyed state changed, as by a reset; the same as
@@ -632,13 +606,36 @@ impl Mirror {
         self.full();
     }
 
-    /// `key` of a keyed state that now holds `keys` keys changed or was
-    /// removed: every connection needs its content or its removal.
+    /// `key` of a keyed state changed in a way only a snapshot of the key
+    /// describes, or was removed.
     #[inline]
-    pub(crate) fn full_key(&self, key: u32, keys: usize) {
-        if let Some(hub) = &self.hub {
-            hub.mark(self.index, |entry| entry.flag_key(key, keys));
-        }
+    pub(crate) fn full_key(&self, key: u32, size: KeyedSize) {
+        self.mark(|entry| entry.key(key, KeyChange::Full, size));
+    }
+
+    /// `key` of a keyed state was set as a whole.
+    #[inline]
+    pub(crate) fn base_key(&self, key: u32, base: Option<&Update>, size: KeyedSize) {
+        self.mark(|entry| entry.key(key, KeyChange::Base(base), size));
+    }
+
+    /// A partial change of `key` of a keyed state.
+    #[inline]
+    pub(crate) fn update_key(&self, key: u32, update: Option<&Update>, size: KeyedSize) {
+        self.mark(|entry| entry.key(key, KeyChange::Update(update), size));
+    }
+
+    /// A take of `key` (0 for a state without keys); `cached` when the
+    /// producer also cached it.
+    #[inline]
+    pub(crate) fn take(&self, key: u32, take: Option<&Update>, cached: bool) {
+        self.mark(|entry| entry.take(key, take, cached));
+    }
+
+    /// A removal or reset of a take state.
+    #[inline]
+    pub(crate) fn take_control(&self, control: TakeControl, message: Option<&Update>) {
+        self.mark(|entry| entry.take_control(control, message));
     }
 }
 

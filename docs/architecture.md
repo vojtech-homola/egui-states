@@ -518,17 +518,55 @@ because the socket is registered with the server's I/O driver, which keeps
 running. When the server stops, it closes every passive client before its
 runtime goes, and the stop returns only once every passive thread has ended.
 
-What a passive client still has to receive is an entry per state: for most
-states a flag, for keyed states (`DataMulti`, `ImageMulti`, `DataMultiTake`)
-a reset flag and the keys to resend. Every producer marks the entries of
-every passive connection through its state's `Mirror`, under the storage
-lock right after storing its change, and wakes the passive threads whose
-connection had nothing pending. A passive thread builds what an entry asks
-for from the storage when it is its turn: a snapshot, never a queue of the
-changes, so a viewer that reads slowly skips to the newest content and costs
-the producers nothing but the marks. Without a registry the marks do nothing.
-A keyed entry that would track more than twice the state's keys plus a few
-collapses to "everything", which ends in one reset and the present keys.
+What a passive client still has to receive is an entry per state. Every
+producer marks the entries of every passive connection through its state's
+`Mirror`, under the storage lock right after storing its change, and wakes
+the passive threads whose connection had nothing pending. Without a
+registry the marks do nothing.
+
+- **Encoded once.** A producer that sees a passive connection registered
+  encodes its change before it takes any lock and freezes it into `Bytes`
+  that the active client's queue and every entry share: the active client
+  gets the same bytes (`SenderData::Shared`), and no copy is made per
+  viewer. Without a passive connection nothing is shared, so the active
+  path builds its messages as before. A producer that did not encode, also
+  one that checked just before a viewer joined, passes nothing, and the
+  entry asks for a snapshot instead.
+- **Whole states.** A set of a `Data` or an image gives the entry a *base*,
+  the set's encoding, which replaces whatever the entry held; an add, a
+  replace, a removal of elements, an image update or a header change is
+  queued after it. A set that keeps the stored header does not describe the
+  content on its own and asks for a snapshot, as does a forced image update
+  without a header. Clears, resets and the small states (values, statics)
+  ask for a snapshot, which is as small as their message. A split image
+  update is one queued change for a viewer, all its parts back to back,
+  while the active client still gets one part per acknowledgement.
+- **Keyed states** (`DataMulti`, `ImageMulti`) keep the same per key. A
+  reset of the state asks for a reset and every present key, sent one key
+  per turn, so a viewer never holds the whole collection at once.
+- **Limits.** A queue gives way to a snapshot when it holds more than 32
+  updates, when its updates reach the state's size, or when a pending base
+  is more than twice the state's size because the state shrank; each limit
+  counts the state as at least 64 KiB, so small states keep queueing. A
+  keyed entry gives way to a reset and every key when it tracks clearly
+  more keys than the state has, or when its keys together hold too much. A
+  viewer that keeps up drains its queue every turn; one that reads slowly
+  costs at most a few times the state's size per state, and skips to the
+  newest content instead of falling behind.
+- **Takes** (`ValueTake`, `DataTake`, `DataMultiTake`) reach viewers in
+  rounds: a round starts with the cache (nothing for a `ValueTake`, the
+  cached take, or a reset and the cached keys one per turn) and continues
+  with every take, removal and reset applied after it, in order. The queue
+  keeps the newest 16 takes and at most 64 MiB of them (always the newest
+  one), and up to 4096 removals and resets; beyond that a new round starts.
+  A viewer gets a take even before the active client acknowledged the one
+  before it; a blocking `ValueTake` set does not wait for the viewer.
+
+The order of a viewer's changes is the storage's: a producer marks under
+the storage lock, and producers of one key are serialized by that key's
+scheduler lock, which encoding before the lock does not change.
+Changes of different keys can overtake each other, for viewers as for the
+active client.
 
 The lock order is the state's storage lock, then the registry, then the
 entry; a passive thread never holds an entry or the registry while it takes a
@@ -539,9 +577,12 @@ assert that no entry is held when a storage lock is taken.
 A passive thread sends one frame per turn of its loop and checks before every
 frame whether it should stop and whether a ping is due, so a long snapshot
 does not starve the heartbeat. A turn holds every pending small state, one
-unit of the bulk states (a whole `Data` or image, or one key of a keyed
-state, with low-priority states taking a turn when they have waited too
-long), and a pending repaint. The frames follow the rules of the active
+unit of the bulk states (a base and its queued updates, a snapshot, one key
+of a keyed state, or one take with the removals before it, with
+low-priority states taking a turn when they have waited too long), and a
+pending repaint. While data waits, a ping waits for one frame after the
+previous ping, so a viewer whose link lets through little still gets its
+states. The frames follow the rules of the active
 connection's writer. A stop between two frames sends the close frame; a stop
 while a frame is being written drops the connection after a short timeout,
 so a viewer that does not read cannot hold up `disconnect_client` or `stop`.

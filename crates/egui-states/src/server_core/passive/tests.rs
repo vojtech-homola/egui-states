@@ -96,7 +96,7 @@ impl States {
             c(),
             mirror(STATIC),
         );
-        let take = ValueTakeCore::new("root.take".into(), 12, 1, s(), c());
+        let take = ValueTakeCore::mirrored("root.take".into(), 12, 1, s(), c(), mirror(TAKE));
         let list = ValueList::mirrored("root.list".into(), 13, 1, s(), c(), mirror(LIST));
         let map = ValueMap::mirrored("root.map".into(), 14, 1, s(), c(), mirror(MAP));
         let image = Image::mirrored("root.image".into(), 15, None, s(), c(), mirror(IMAGE));
@@ -173,9 +173,9 @@ impl States {
 
     /// One unit of `index` for `conn`, and whether more is owed.
     fn take(&self, conn: &PassiveConn, index: usize) -> (Frames, bool) {
-        let mut out = Vec::new();
+        let mut out = Turn::default();
         let more = self.state(index).take(conn.entry(index), &mut out).unwrap();
-        (out, more)
+        (out.messages, more)
     }
 
     /// Every unit `conn` is owed of `index`, one per call.
@@ -224,10 +224,11 @@ fn header(message: &[u8]) -> ServerHeader {
         .0
 }
 
-/// A change sets the flag and the dirty bit and wakes the thread once; a
-/// second change before the thread took the entry does not wake it again.
-/// Taking the entry returns the snapshot and clears it; a later change
-/// flags it again. The same for every state kind.
+/// A change gives the entry work and sets the dirty bit and wakes the
+/// thread once; a second change before the thread took the entry does not
+/// wake it again. Taking the entry clears it and ends on the newest
+/// content, as a newly joined connection gets it; a later change gives it
+/// work again. The same for every state kind.
 #[test]
 fn a_change_flags_the_entry_and_wakes_once() {
     let states = States::new();
@@ -311,18 +312,21 @@ fn a_change_flags_the_entry_and_wakes_once() {
         change(2);
         assert!(conn.woken().now_or_never().is_none(), "state {index}");
 
-        // The snapshot holds the newest content, as a newly joined
-        // connection gets it.
         assert!(conn.clear_dirty(index));
-        let units = states.drain(&conn, index);
+        let mut units = states.drain(&conn, index);
         assert!(!conn.entry(index).lock().has_work(), "state {index}");
         let fresh = states.hub.join(viewer());
-        let mut expected = bytes(&states.drain(&fresh, index));
-        if index == IMAGES || index == MULTI {
+        let mut expected = states.drain(&fresh, index);
+        if index == IMAGES || index == MULTI || index == MULTI_TAKE {
             // Only the changed key is owed, not the reset before it.
             expected.remove(0);
         }
-        assert_eq!(bytes(&units), expected, "state {index}");
+        if index == DATA_TAKE || index == MULTI_TAKE {
+            // Both takes are delivered, the second is the cached one.
+            assert_eq!(units.len(), 2, "state {index}");
+            units.remove(0);
+        }
+        assert_eq!(bytes(&units), bytes(&expected), "state {index}");
         states.hub.leave(&fresh);
 
         change(3);
@@ -332,22 +336,27 @@ fn a_change_flags_the_entry_and_wakes_once() {
     }
 }
 
-/// A value take keeps nothing: its snapshot is empty and clears the entry.
+/// A value take keeps nothing: a new round is empty and clears the entry;
+/// later takes are queued and all sent in one turn.
 #[test]
-fn a_value_take_snapshot_is_empty() {
+fn a_value_take_round_is_empty_and_its_takes_are_queued() {
     let states = States::new();
     let conn = states.hub.join(viewer());
     let (out, more) = states.take(&conn, TAKE);
     assert!(out.is_empty() && !more);
     assert!(!conn.entry(TAKE).lock().has_work());
     states.take.set(Bytes::from_static(&[1]), false).unwrap();
-    assert!(!conn.entry(TAKE).lock().has_work());
+    states.take.set(Bytes::from_static(&[2]), true).unwrap();
+    assert!(!conn.entry(TAKE).lock().is_full());
+    let (out, more) = states.take(&conn, TAKE);
+    assert_eq!(out.len(), 2);
+    assert!(!more);
 }
 
-/// An uncached take is an event a passive client does not receive yet, so
-/// it flags nothing; a cached one flags the entry.
+/// Uncached and cached takes and removals reach a passive client through
+/// the queue, without a new round.
 #[test]
-fn only_cached_takes_flag_their_entry() {
+fn takes_and_removals_are_queued_without_a_new_round() {
     let states = States::new();
     let conn = states.hub.join(viewer());
     states.catch_up(&conn);
@@ -362,12 +371,13 @@ fn only_cached_takes_flag_their_entry() {
         .multi_take
         .set(1, data(), false, false, false)
         .unwrap();
-    assert!(!conn.entry(DATA_TAKE).lock().has_work());
-    assert!(!conn.entry(MULTI_TAKE).lock().has_work());
     states.data_take.set(data(), false, true, false).unwrap();
     states.multi_take.remove_index(1).unwrap();
-    assert!(conn.entry(DATA_TAKE).lock().is_full());
-    assert!(conn.entry(MULTI_TAKE).lock().is_full());
+    for index in [DATA_TAKE, MULTI_TAKE] {
+        let entry = conn.entry(index).lock();
+        assert!(!entry.is_full(), "state {index}");
+        assert_eq!(entry.queued(), 2, "state {index}");
+    }
 }
 
 /// A client write that "the server wins" drops is not stored, so it does
@@ -391,16 +401,12 @@ fn a_dropped_client_write_does_not_flag() {
     );
     hub.install(vec![(value.clone(), Class::Small)]);
     let conn = hub.join(viewer());
-    {
-        let mut out = Vec::new();
-        value.take(conn.entry(0), &mut out).unwrap();
-    }
+    value.take(conn.entry(0), &mut Turn::default()).unwrap();
     // The server's set waits for the client's acknowledgement.
     crate::server_core::server::SyncTrait::sync(&*value).unwrap();
     value.acknowledge();
     value.set(Bytes::from_static(&[1]), false).unwrap();
-    let mut out = Vec::new();
-    value.take(conn.entry(0), &mut out).unwrap();
+    value.take(conn.entry(0), &mut Turn::default()).unwrap();
     assert!(!conn.entry(0).lock().has_work());
 
     value
@@ -638,8 +644,9 @@ fn apply_keyed(model: &mut HashMap<u32, Vec<u8>>, units: &[Frames]) {
 fn without_a_hub_every_mirror_call_does_nothing() {
     let mirror = Mirror::default();
     mirror.full();
-    mirror.full_key(1, 1);
+    mirror.full_key(1, KeyedSize::default());
     mirror.full_all_keys();
+    assert!(!mirror.wants_encoding());
     let states = States::with_hub(None);
     states.value.set(Bytes::from_static(&[1]), false).unwrap();
     states.multi.set(1, u16_slice(&[1]), false).unwrap();
@@ -654,8 +661,9 @@ fn a_storage_lock_under_an_entry_lock_is_caught() {
     let states = States::new();
     let conn = states.hub.join(viewer());
     let _held = conn.entry(VALUE).lock();
-    let mut out = Vec::new();
-    let _ = states.state(DATA).take(conn.entry(DATA), &mut out);
+    let _ = states
+        .state(DATA)
+        .take(conn.entry(DATA), &mut Turn::default());
 }
 
 /// A deterministic xorshift generator.
@@ -677,11 +685,42 @@ enum Applied {
     Nothing,
     Whole(Vec<Vec<u8>>),
     Keyed(HashMap<u32, Vec<u8>>),
+    Data(Vec<u8>),
+}
+
+/// Applies the elements of a small `Data` message as a client does: a set
+/// replaces them, an add appends to them.
+pub(super) fn apply_data(data: &mut Vec<u8>, message: &[u8]) {
+    use crate::protocol::data::{DataHeader, HeaderUpdate, TransportType};
+    let (header, rest) = postcard::take_from_bytes::<ServerHeader>(message).unwrap();
+    let ServerHeader::Data(_, DataHeader::All(_, transport, len, update)) = header else {
+        panic!("not a whole data message");
+    };
+    let skip = match update {
+        HeaderUpdate::Set(header) => header.size as usize,
+        HeaderUpdate::Keep => 0,
+    };
+    let elements = &rest[skip..skip + len as usize];
+    match transport {
+        TransportType::Set(_) => *data = elements.to_vec(),
+        TransportType::Add(_) => data.extend_from_slice(elements),
+        _ => panic!("unexpected data transport"),
+    }
 }
 
 /// Applies one unit of `index` to `applied`.
 fn apply(applied: &mut Applied, index: usize, unit: &Frames) {
-    if index == IMAGES || index == MULTI {
+    if index == DATA {
+        if !matches!(applied, Applied::Data(_)) {
+            *applied = Applied::Data(Vec::new());
+        }
+        let Applied::Data(data) = applied else {
+            unreachable!()
+        };
+        for (message, _) in unit {
+            apply_data(data, message);
+        }
+    } else if index == IMAGES || index == MULTI {
         if !matches!(applied, Applied::Keyed(_)) {
             *applied = Applied::Keyed(HashMap::new());
         }
@@ -827,3 +866,6 @@ fn stress() {
         states.hub.leave(&conn);
     }
 }
+
+#[path = "queue_tests.rs"]
+mod queues;
