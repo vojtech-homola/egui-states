@@ -7,7 +7,7 @@ use std::net::Ipv6Addr;
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use egui::Context;
@@ -291,6 +291,7 @@ async fn start_gui_client(
             client.set_state(ConnectionState::NotConnected);
             continue;
         }
+        client.begin_attempt();
         client.set_state(ConnectionState::Connecting);
 
         // A description the server would refuse fails the attempt before a
@@ -1007,11 +1008,17 @@ struct ClientInner {
     // Set once, when the last `Client` handle is dropped.
     shutdown: Event,
     status: RwLock<Status>,
-    /// Set by `Client::disconnect`, so the end of the connection it closes
-    /// has no reason to report and no reconnecting follows; cleared by
-    /// `Client::connect`.
-    closed_by_user: AtomicBool,
-    /// Set by `Client::disconnect`, after `closed_by_user`: it wakes the
+    /// Counts the calls to `Client::disconnect`. An attempt or connection
+    /// that began before the last one was closed by the user: its end has
+    /// no reason to report and no reconnecting follows.
+    disconnects: AtomicU64,
+    /// The value of `disconnects` at the last call to `Client::connect`: an
+    /// attempt it starts is ended by later disconnects only.
+    requested: AtomicU64,
+    /// The value of `requested` when the current attempt or connection
+    /// began.
+    attempt: AtomicU64,
+    /// Set by `Client::disconnect`, after `disconnects`: it wakes the
     /// receive task of the connection, which then stops reading.
     disconnect_signal: Event,
     /// The role of the last effective connect call, which every attempt
@@ -1061,7 +1068,9 @@ impl ClientCore {
                 reason: None,
                 error: None,
             }),
-            closed_by_user: AtomicBool::new(false),
+            disconnects: AtomicU64::new(0),
+            requested: AtomicU64::new(0),
+            attempt: AtomicU64::new(0),
             disconnect_signal: Event::new(),
             asked: AtomicU8::new(role_code(Role::Active)),
             sender,
@@ -1103,10 +1112,23 @@ impl ClientCore {
         until(future, flush_after(&self.0.shutdown)).await
     }
 
+    /// Begins an attempt for the last call to `Client::connect`: only a
+    /// disconnect after that call ends it.
+    fn begin_attempt(&self) {
+        let requested = self.0.requested.load(Ordering::Acquire);
+        self.0.attempt.store(requested, Ordering::Release);
+    }
+
     /// Ends a connection attempt or connection: requests to connect made
-    /// during it do not start another attempt.
+    /// during it do not start another attempt, unless one came after a
+    /// disconnect that ended it.
     fn end_attempt(&self) {
         self.0.connect_signal.clear();
+        // A connect after the disconnect asks for the next attempt; read
+        // after the clear, so one made meanwhile is not lost either way.
+        if self.0.requested.load(Ordering::Acquire) != self.0.attempt.load(Ordering::Acquire) {
+            self.0.connect_signal.set();
+        }
     }
 
     pub(crate) fn set_state(&self, state: ConnectionState) {
@@ -1139,15 +1161,15 @@ impl ClientCore {
         });
     }
 
-    /// Tells whether the user called `Client::disconnect` after the last call
-    /// to `Client::connect`.
+    /// Tells whether the user called `Client::disconnect` after the call to
+    /// `Client::connect` that the current attempt or connection began for.
+    /// A later `connect` does not undo it: it asks for the next attempt.
     fn disconnect_requested(&self) -> bool {
-        self.0.closed_by_user.load(Ordering::Acquire)
+        self.0.disconnects.load(Ordering::Acquire) != self.0.attempt.load(Ordering::Acquire)
     }
 
-    /// Completes once the user called `Client::disconnect` with no
-    /// `Client::connect` after it. A disconnect that a `connect` followed is
-    /// seen by the send task instead, in the queue.
+    /// Completes once the user called `Client::disconnect` after the
+    /// current connection began.
     async fn user_disconnect(&self) {
         loop {
             self.0.disconnect_signal.wait_clear_async().await;
@@ -1303,7 +1325,10 @@ impl Client {
             inner.asked.store(role_code(role), Ordering::Release);
             inner.sender.role().ask(role);
         }
-        inner.closed_by_user.store(false, Ordering::Release);
+        // The next attempt is ended only by disconnects after this call; an
+        // attempt still running for an earlier call stays cancelled.
+        let disconnects = inner.disconnects.load(Ordering::Acquire);
+        inner.requested.store(disconnects, Ordering::Release);
         inner.connect_signal.set();
     }
 
@@ -1334,7 +1359,7 @@ impl Client {
     /// second on native targets.
     pub fn disconnect(&self) {
         let inner = &self.core().0;
-        inner.closed_by_user.store(true, Ordering::Release);
+        inner.disconnects.fetch_add(1, Ordering::AcqRel);
         // An earlier `connect` that no attempt has taken yet is withdrawn:
         // left set, it would connect again right after this disconnect.
         inner.connect_signal.clear();

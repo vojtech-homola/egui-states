@@ -565,6 +565,51 @@ fn disconnect_client_closes_only_the_one_named() {
     served.server.stop();
 }
 
+/// `disconnect` and then `connect_as` while an attempt waits for approval
+/// change the role: the waiting attempt ends, whether the server approves
+/// or refuses it, and the next attempt asks for the new role.
+#[test]
+fn connect_as_after_disconnect_replaces_an_attempt_waiting_for_approval() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    for approve in [true, false] {
+        let served = serve(ServerOptions::new(), 1);
+        let (asked_sender, asked) = mpsc::channel::<(Role, mpsc::Sender<bool>)>();
+        let asked_sender = Mutex::new(asked_sender);
+        let _decide = served.server.on_connect_request(move |request| {
+            let (answer_sender, answer) = mpsc::channel();
+            let _ = asked_sender.lock().send((request.role(), answer_sender));
+            answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+        });
+        let (_state, client) =
+            ClientBuilder::<ViewerState>::new(egui::Context::default(), served.port).build();
+        client.connect_as(Role::Active);
+        let (role, answer) = asked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(role, Role::Active);
+        wait("waiting for approval", || {
+            client.get_state() == ConnectionState::WaitingForApproval
+        });
+
+        client.disconnect();
+        client.connect_as(Role::Passive);
+        answer.send(approve).unwrap();
+        let (role, answer) = asked
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("no attempt asked for the new role (approve: {approve})"));
+        assert_eq!(role, Role::Passive, "approve: {approve}");
+        answer.send(true).unwrap();
+        wait("connected", || {
+            client.get_state() == ConnectionState::Connected
+        });
+        assert_eq!(client.role(), Role::Passive, "approve: {approve}");
+        wait("only the passive client", || {
+            served.server.clients().len() == 1 && !served.server.is_connected()
+        });
+        served.server.stop();
+    }
+}
+
 /// A client of one server is never taken for a client of another: their
 /// infos differ, and naming one server's client to the other disconnects
 /// nobody.
