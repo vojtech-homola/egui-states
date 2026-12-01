@@ -344,6 +344,9 @@ pub(crate) struct ValueStaticCore {
     sender: MessageSender,
     connected: Arc<AtomicBool>,
     mirror: Mirror,
+    /// Pauses a set between its check of the connection and its send.
+    #[cfg(test)]
+    pub(crate) gap: crate::server_core::passive::GapHook,
 }
 
 impl ValueStaticCore {
@@ -385,6 +388,8 @@ impl ValueStaticCore {
             sender,
             connected,
             mirror,
+            #[cfg(test)]
+            gap: Default::default(),
         })
     }
 
@@ -394,6 +399,8 @@ impl ValueStaticCore {
 
         if self.connected.load(Ordering::Acquire) {
             let message = ServerHeader::serialize_static(self.id, self.type_id, &value)?;
+            #[cfg(test)]
+            self.gap.pause();
             let mut w = self.value.write();
 
             *w = value;

@@ -169,6 +169,9 @@ pub(crate) struct SessionFaults {
     pub(crate) hold: AtomicBool,
     pub(crate) held: Event,
     pub(crate) release: Event,
+    /// Pauses the admission of an active client right after it cleared the
+    /// queue of the previous connection.
+    pub(crate) cleared: crate::server_core::passive::GapHook,
 }
 
 #[cfg(test)]
@@ -180,6 +183,7 @@ impl Default for SessionFaults {
             hold: AtomicBool::new(false),
             held: Event::new(),
             release: Event::new(),
+            cleared: Default::default(),
         }
     }
 }
@@ -538,6 +542,8 @@ pub(crate) async fn run<L: Listener>(
 
         // clean mesage queue and send sync signals
         rx.clear();
+        #[cfg(test)]
+        session.faults.cleared.pause_async().await;
 
         // Transfers are attached before the connection is published, so a
         // send never finds a client without them. Their control frames share
@@ -553,22 +559,9 @@ pub(crate) async fn run<L: Listener>(
             }
         }));
 
-        // The granted role is the first message, before the synchronization;
-        // nothing else is queued while disconnected. The client takes the
-        // transfer limits from the next one, before any transfer frame.
-        let granted = serialize(&ServerHeader::Role(Role::Active));
-        let mut announced = granted.map(|data| sender.send(data)).is_ok();
-        let limits = transfers.limits();
-        let limits = ServerHeader::TransferLimits(
-            u32::try_from(limits.window).unwrap_or(u32::MAX),
-            limits.chunk as u32,
-        );
-        announced &= serialize(&limits).map(|data| sender.send(data)).is_ok();
-        // The client watches the connection as long as the server does.
-        if let Some(heartbeat) = heartbeat {
-            let timeout = ServerHeader::Heartbeat(heartbeat.timeout_millis());
-            announced &= serialize(&timeout).map(|data| sender.send(data)).is_ok();
-        }
+        // The granted role, the transfer limits and the heartbeat; the
+        // writer sends them before anything of the queue.
+        let prelude = prelude(&transfers, heartbeat);
 
         let client = ClientInfo::new(
             ClientInfo::next_serial(),
@@ -578,7 +571,7 @@ pub(crate) async fn run<L: Listener>(
         );
         *seat.lock() = Some(client.clone());
         connected.store(true, Ordering::Release);
-        let failure = if !announced {
+        let failure = if prelude.is_err() {
             Some("failed to serialize the role, the transfer limits or the heartbeat")
         } else if values.sync.iter().any(|v| v.sync().is_err()) {
             Some("failed to sync value after handshake")
@@ -676,6 +669,7 @@ pub(crate) async fn run<L: Listener>(
         let handler = tokio::spawn(writer(
             rx,
             socket_tx,
+            prelude.unwrap_or_default(),
             reader_handler,
             activity,
             session.clone(),
@@ -1324,10 +1318,29 @@ fn lagging(
     }
 }
 
+/// The first frame of an active connection: the granted role, which the
+/// client requires before anything else, the transfer limits, which it needs
+/// before any transfer frame, and, with a heartbeat, its timeout.
+fn prelude(transfers: &Engine, heartbeat: Option<Heartbeat>) -> Result<Bytes, ()> {
+    let limits = transfers.limits();
+    let limits = ServerHeader::TransferLimits(
+        u32::try_from(limits.window).unwrap_or(u32::MAX),
+        limits.chunk as u32,
+    );
+    let mut frame = serialize::<_, 32>(&ServerHeader::Role(Role::Active))?;
+    frame.extend_from_data(&serialize::<_, 32>(&limits)?);
+    if let Some(heartbeat) = heartbeat {
+        let timeout = ServerHeader::Heartbeat(heartbeat.timeout_millis());
+        frame.extend_from_data(&serialize::<_, 32>(&timeout)?);
+    }
+    Ok(frame.into_bytes())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn writer<K: FrameSink>(
     rx: MessageReceiver,
     mut websocket: K,
+    prelude: Bytes,
     reader_handle: tokio::task::JoinHandle<()>,
     activity: Arc<Activity>,
     session: Session,
@@ -1378,122 +1391,138 @@ async fn writer<K: FrameSink>(
     activity.touch();
     let mut pings = heartbeat::pings(heartbeat);
 
-    loop {
-        // Taken on every turn, so answers never wait behind the lanes, and
-        // a flood of them costs one step.
-        low.answered(answers.take());
-        let due = if normal_streak >= STARVATION_GUARD {
-            normal_streak = 0;
-            let due = lagging(&mut low, &mut chunks, chunks_open, chunk_turn);
-            match due {
-                Some(Next::Low(_)) => chunk_turn = true,
-                Some(Next::Chunk(_)) => chunk_turn = false,
-                _ => {}
-            }
-            due
-        } else {
-            None
-        };
-        // Pings go first, so a long burst of state messages cannot starve
-        // the heartbeat. The low-priority lane and then file data go only
-        // when no normal message waits, apart from the starvation guard. An
-        // answer only wakes an idle writer, so answers cannot hold up a lane.
-        // Every branch is cancel safe: each only awaits a channel, a
-        // notification or a timer tick, and a missed tick is delivered by
-        // the next poll.
-        let next = match due {
-            Some(next) => next,
-            None => tokio::select! {
-                biased;
-                () = next_ping(&mut pings) => Next::Ping,
-                message = data_receiver.next() => Next::Message(message),
-                message = low.receiver.next(), if low.has_room() => Next::Low(message),
-                chunk = chunks.recv(), if chunks_open => match chunk {
-                    Some(chunk) => Next::Chunk(chunk),
-                    None => {
-                        chunks_open = false;
-                        continue;
-                    }
+    // The connection's own first frame goes before anything of the queue: a
+    // producer that saw the previous connection may still queue a message
+    // after the queue was cleared for this one.
+    'serve: {
+        if !send(
+            &mut websocket,
+            Outgoing::Binary(prelude),
+            heartbeat,
+            &activity,
+            &signals,
+        )
+        .await
+        {
+            break 'serve;
+        }
+        loop {
+            // Taken on every turn, so answers never wait behind the lanes, and
+            // a flood of them costs one step.
+            low.answered(answers.take());
+            let due = if normal_streak >= STARVATION_GUARD {
+                normal_streak = 0;
+                let due = lagging(&mut low, &mut chunks, chunks_open, chunk_turn);
+                match due {
+                    Some(Next::Low(_)) => chunk_turn = true,
+                    Some(Next::Chunk(_)) => chunk_turn = false,
+                    _ => {}
+                }
+                due
+            } else {
+                None
+            };
+            // Pings go first, so a long burst of state messages cannot starve
+            // the heartbeat. The low-priority lane and then file data go only
+            // when no normal message waits, apart from the starvation guard. An
+            // answer only wakes an idle writer, so answers cannot hold up a lane.
+            // Every branch is cancel safe: each only awaits a channel, a
+            // notification or a timer tick, and a missed tick is delivered by
+            // the next poll.
+            let next = match due {
+                Some(next) => next,
+                None => tokio::select! {
+                    biased;
+                    () = next_ping(&mut pings) => Next::Ping,
+                    message = data_receiver.next() => Next::Message(message),
+                    message = low.receiver.next(), if low.has_room() => Next::Low(message),
+                    chunk = chunks.recv(), if chunks_open => match chunk {
+                        Some(chunk) => Next::Chunk(chunk),
+                        None => {
+                            chunks_open = false;
+                            continue;
+                        }
+                    },
+                    () = answers.arrived.notified() => continue,
                 },
-                () = answers.arrived.notified() => continue,
-            },
-        };
+            };
 
-        let (message, mark) = match next {
-            Next::Message(Some(message)) => {
-                // if not connected, stop thread
-                if !connected.load(Ordering::Acquire) {
+            let (message, mark) = match next {
+                Next::Message(Some(message)) => {
+                    // if not connected, stop thread
+                    if !connected.load(Ordering::Acquire) {
+                        unless_silent(websocket.close(close()), heartbeat, &activity).await;
+                        break;
+                    }
+                    normal_streak += 1;
+                    (Outgoing::Binary(message.into_bytes()), false)
+                }
+                Next::Low(Some(message)) => {
+                    if !connected.load(Ordering::Acquire) {
+                        unless_silent(websocket.close(close()), heartbeat, &activity).await;
+                        break;
+                    }
+                    normal_streak = 0;
+                    low.sent(message.len());
+                    (Outgoing::Binary(message.into_bytes()), true)
+                }
+                Next::Low(None) => {
+                    low.open = false;
+                    continue;
+                }
+                Next::Chunk(chunk) => {
+                    if !connected.load(Ordering::Acquire) {
+                        unless_silent(websocket.close(close()), heartbeat, &activity).await;
+                        break;
+                    }
+                    normal_streak = 0;
+                    (Outgoing::Binary(chunk.into()), false)
+                }
+                // check if message is terminate signal
+                Next::Message(None) => {
+                    signals.debug("closing the connection");
                     unless_silent(websocket.close(close()), heartbeat, &activity).await;
                     break;
                 }
-                normal_streak += 1;
-                (Outgoing::Binary(message.into_bytes()), false)
-            }
-            Next::Low(Some(message)) => {
-                if !connected.load(Ordering::Acquire) {
-                    unless_silent(websocket.close(close()), heartbeat, &activity).await;
-                    break;
+                Next::Ping => {
+                    if let Some(heartbeat) = heartbeat
+                        && activity.silent_for() >= heartbeat.timeout
+                    {
+                        report_silent(&signals, heartbeat);
+                        break;
+                    }
+                    if !std::mem::take(&mut sent_message)
+                        && !send(
+                            &mut websocket,
+                            Outgoing::Binary(keep_alive.clone()),
+                            heartbeat,
+                            &activity,
+                            &signals,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    (Outgoing::Ping, false)
                 }
-                normal_streak = 0;
-                low.sent(message.len());
-                (Outgoing::Binary(message.into_bytes()), true)
-            }
-            Next::Low(None) => {
-                low.open = false;
-                continue;
-            }
-            Next::Chunk(chunk) => {
-                if !connected.load(Ordering::Acquire) {
-                    unless_silent(websocket.close(close()), heartbeat, &activity).await;
-                    break;
-                }
-                normal_streak = 0;
-                (Outgoing::Binary(chunk.into()), false)
-            }
-            // check if message is terminate signal
-            Next::Message(None) => {
-                signals.debug("closing the connection");
-                unless_silent(websocket.close(close()), heartbeat, &activity).await;
+            };
+
+            sent_message |= matches!(message, Outgoing::Binary(_));
+            if !send(&mut websocket, message, heartbeat, &activity, &signals).await {
                 break;
             }
-            Next::Ping => {
-                if let Some(heartbeat) = heartbeat
-                    && activity.silent_for() >= heartbeat.timeout
-                {
-                    report_silent(&signals, heartbeat);
-                    break;
-                }
-                if !std::mem::take(&mut sent_message)
-                    && !send(
-                        &mut websocket,
-                        Outgoing::Binary(keep_alive.clone()),
-                        heartbeat,
-                        &activity,
-                        &signals,
-                    )
-                    .await
-                {
-                    break;
-                }
-                (Outgoing::Ping, false)
+            if mark
+                && !send(
+                    &mut websocket,
+                    Outgoing::Binary(lane_mark.clone()),
+                    heartbeat,
+                    &activity,
+                    &signals,
+                )
+                .await
+            {
+                break;
             }
-        };
-
-        sent_message |= matches!(message, Outgoing::Binary(_));
-        if !send(&mut websocket, message, heartbeat, &activity, &signals).await {
-            break;
-        }
-        if mark
-            && !send(
-                &mut websocket,
-                Outgoing::Binary(lane_mark.clone()),
-                heartbeat,
-                &activity,
-                &signals,
-            )
-            .await
-        {
-            break;
         }
     }
 
@@ -1930,6 +1959,7 @@ mod run_tests {
         stop_event: Event,
         probe: Arc<ResetProbe>,
         transfers: Engine,
+        faults: Arc<SessionFaults>,
         handle: JoinHandle<(MessageReceiver, Vec<std::thread::JoinHandle<()>>)>,
     }
 
@@ -2003,6 +2033,7 @@ mod run_tests {
             values.ack.insert(1, probe.clone());
             let transfers = Engine::new(crate::file_transfer::engine::Side::Server, None);
             let seat = Seat::default();
+            let faults = Arc::<SessionFaults>::default();
             let handle = tokio::spawn(run(
                 listener,
                 rx,
@@ -2027,7 +2058,7 @@ mod run_tests {
                     low_priority: false,
                     passives: None,
                     max_passive: 0,
-                    faults: Default::default(),
+                    faults: faults.clone(),
                 },
             ));
             Self {
@@ -2037,6 +2068,7 @@ mod run_tests {
                 stop_event,
                 probe,
                 transfers,
+                faults,
                 handle,
             }
         }
@@ -2080,10 +2112,19 @@ mod run_tests {
     }
 
     /// Records the frames a writer sends.
-    struct FrameLog(mpsc::UnboundedSender<Outgoing>);
+    /// Logs the frames a writer sends after its prelude, which it checks
+    /// comes first.
+    struct FrameLog(mpsc::UnboundedSender<Outgoing>, Option<Bytes>);
+
+    /// The prelude the writer tests pass.
+    const PRELUDE: &[u8] = b"prelude";
 
     impl FrameSink for FrameLog {
         async fn send_frame(&mut self, frame: Outgoing) -> Result<(), String> {
+            if let Some(prelude) = self.1.take() {
+                assert!(matches!(&frame, Outgoing::Binary(sent) if *sent == prelude));
+                return Ok(());
+            }
             self.0
                 .send(frame)
                 .map_err(|_| "the log is gone".to_string())
@@ -2146,9 +2187,11 @@ mod run_tests {
             let handle = tokio::spawn(async move {
                 // Keeps the file lane open for the run.
                 let _chunk_tx = chunk_tx;
+                let prelude = Bytes::from_static(PRELUDE);
                 writer(
                     rx,
-                    FrameLog(log),
+                    FrameLog(log, Some(prelude.clone())),
+                    prelude,
                     idle(),
                     Activity::new(),
                     session,
@@ -2346,6 +2389,79 @@ mod run_tests {
             assert!(matches!(synced, Ok(Some(Outgoing::Binary(_)))));
             assert!(server.connected());
             assert_eq!(second.close_reason(), None);
+            server.stop().await;
+        });
+    }
+
+    /// The first `count` messages of a frame, as their headers; none of them
+    /// may carry a payload.
+    fn headers(frame: &[u8], count: usize) -> Vec<ServerHeader> {
+        let mut rest = frame;
+        let mut headers = Vec::new();
+        for _ in 0..count {
+            let (header, after) = postcard::take_from_bytes::<ServerHeader>(rest).unwrap();
+            rest = after;
+            headers.push(header);
+        }
+        headers
+    }
+
+    /// A producer that checked the connection of the replaced client and
+    /// queues its message only once the takeover has cleared the queue
+    /// still comes after the new connection's role, transfer limits and
+    /// heartbeat, which the client needs before any other message.
+    #[test]
+    fn a_late_producer_never_precedes_the_role_of_a_new_connection() {
+        use crate::server_core::states::value::ValueStaticCore;
+        block_on(async {
+            let (server, connector) =
+                TestServer::memory_with(Some(TEST_HEARTBEAT), SignalsManager::new(), Vec::new());
+            let mut first = connect(&connector);
+            let synced = tokio::time::timeout(DEADLINE, first.frames.recv()).await;
+            assert!(matches!(synced, Ok(Some(Outgoing::Binary(_)))));
+
+            let state = ValueStaticCore::new(
+                "root.static".into(),
+                77,
+                1,
+                Bytes::from_static(&[1]),
+                server.sender.clone(),
+                server.connected.clone(),
+            );
+            state.gap.arm();
+            let producer = {
+                let state = state.clone();
+                std::thread::spawn(move || state.set(Bytes::from_static(&[2])).unwrap())
+            };
+            state.gap.reached.wait_async().await;
+            server.faults.cleared.arm();
+            let mut second = connect(&connector);
+            server.faults.cleared.reached.wait_async().await;
+            state.gap.release.set();
+            producer.join().unwrap();
+            server.faults.cleared.release.set();
+
+            let Ok(Some(Outgoing::Binary(frame))) =
+                tokio::time::timeout(DEADLINE, second.frames.recv()).await
+            else {
+                panic!("the new client got no frame");
+            };
+            let headers = headers(&frame, 3);
+            assert!(
+                matches!(
+                    headers[..],
+                    [
+                        ServerHeader::Role(ClientRole::Active),
+                        ServerHeader::TransferLimits(..),
+                        ServerHeader::Heartbeat(_),
+                    ]
+                ),
+                "the new client's first messages: {:?}",
+                headers
+                    .iter()
+                    .map(std::mem::discriminant)
+                    .collect::<Vec<_>>()
+            );
             server.stop().await;
         });
     }

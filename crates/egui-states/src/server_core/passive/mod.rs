@@ -131,6 +131,14 @@ impl GapHook {
             self.release.wait();
         }
     }
+
+    /// Pauses a task once while armed.
+    pub(crate) async fn pause_async(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.reached.set();
+            self.release.wait_async().await;
+        }
+    }
 }
 
 /// How the thread of a passive connection serves a state.
