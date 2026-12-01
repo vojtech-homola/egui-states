@@ -46,7 +46,7 @@ jobs:
           # The bump and the changelog need the history and the tags.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.0
       - name: Install git-cliff
         run: |
           uv tool install "git-cliff==$GIT_CLIFF_VERSION"
