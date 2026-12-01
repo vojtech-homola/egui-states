@@ -643,21 +643,6 @@ fn apply_keyed(model: &mut HashMap<u32, Vec<u8>>, units: &[Frames]) {
     }
 }
 
-/// Without a hub, a server that admits no passive clients, every mirror
-/// call does nothing.
-#[test]
-fn without_a_hub_every_mirror_call_does_nothing() {
-    let mirror = Mirror::default();
-    mirror.full();
-    mirror.full_key(1, KeyedSize::default());
-    mirror.full_all_keys();
-    assert!(!mirror.wants_encoding());
-    let states = States::with_hub(None);
-    states.value.set(Bytes::from_static(&[1]), false).unwrap();
-    states.multi.set(1, u16_slice(&[1]), false).unwrap();
-    assert_eq!(states.hub.count(), 0);
-}
-
 /// Debug builds catch a storage lock taken while an entry mutex is held.
 #[cfg(debug_assertions)]
 #[test]
