@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::messages::{ChannelMessage, MessageSender};
 use crate::protocol::request::RequestFailure;
-use crate::protocol::{check_value_size, deserialize, to_message};
+use crate::protocol::{MessageData, check_value_size, deserialize, to_message};
 
 /// Where a [`Request`] is, as returned by [`Request::status`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,51 +343,68 @@ impl<Req: Serialize, Resp> Request<Req, Resp> {
         }
         // Encoded before the lock, unless the client is passive: then the
         // send fails without encoding. The role is checked again under the
-        // lock, where it is ordered against the connection.
+        // lock, where it is ordered against the connection. The application's
+        // conversion and serializer never run under the lock: they may use
+        // this request themselves.
         let encode = |value: V| to_message(value.into());
         let mut value = Some(value);
-        let data = match self.inner.sender.is_passive() {
+        let mut data = match self.inner.sender.is_passive() {
             true => None,
             false => value.take().map(encode),
         };
-        {
-            let mut slot = self.inner.slot.lock();
-            if self.inner.kind() == PENDING {
-                return false;
-            }
-            slot.answer = None;
-            slot.number = slot.number.wrapping_add(1);
-            // The connection first: the connection task publishes one only
-            // after it recorded the role the server granted for it, so a
-            // send that sees a connection reads that connection's role. Read
-            // the other way round, an active role of an earlier connection
-            // could pair with a passive one, which drops the message.
-            let connected = self.inner.connected.load(Ordering::SeqCst);
-            #[cfg(test)]
-            self.inner.gap.pause();
-            // A payload not encoded yet, because the client was passive at
-            // the first check, is encoded here.
-            if self.inner.sender.is_passive() {
-                self.inner.set_failed(RequestError::Passive);
-            } else if let Some(data) = data.or_else(|| value.take().map(encode)) {
-                if let Err(error) = check_value_size(&self.inner.name, data.len()) {
-                    log::warn!(target: crate::LOG_TARGET, "{error}, the request was not sent");
-                    self.inner.set_failed(RequestError::TooLarge);
-                } else if !connected {
-                    self.inner.set_failed(RequestError::NotConnected);
-                } else {
-                    self.inner.sender.send(ChannelMessage::Request(
-                        self.inner.id,
-                        self.inner.req_type,
-                        slot.number,
-                        data,
-                    ));
-                    self.inner.set_kind(PENDING);
+        loop {
+            {
+                let mut slot = self.inner.slot.lock();
+                if self.inner.kind() == PENDING {
+                    return false;
+                }
+                // The connection first: the connection task publishes one
+                // only after it recorded the role the server granted for it,
+                // so a send that sees a connection reads that connection's
+                // role. Read the other way round, an active role of an
+                // earlier connection could pair with a passive one, which
+                // drops the message.
+                let connected = self.inner.connected.load(Ordering::SeqCst);
+                #[cfg(test)]
+                self.inner.gap.pause();
+                let passive = self.inner.sender.is_passive();
+                if passive || data.is_some() {
+                    slot.answer = None;
+                    slot.number = slot.number.wrapping_add(1);
+                    match data.take() {
+                        Some(data) if !passive => self.send_encoded(slot.number, data, connected),
+                        _ => self.inner.set_failed(RequestError::Passive),
+                    }
+                    break;
                 }
             }
+            // Granted the active role since the first check: the payload is
+            // encoded outside the lock, and everything is checked again.
+            data = value.take().map(encode);
         }
         self.inner.context.request_repaint();
         true
+    }
+}
+
+impl<Req, Resp> Request<Req, Resp> {
+    /// Queues an encoded request `number`, or fails it; called under the
+    /// slot lock.
+    fn send_encoded(&self, number: u32, data: MessageData, connected: bool) {
+        if let Err(error) = check_value_size(&self.inner.name, data.len()) {
+            log::warn!(target: crate::LOG_TARGET, "{error}, the request was not sent");
+            self.inner.set_failed(RequestError::TooLarge);
+        } else if !connected {
+            self.inner.set_failed(RequestError::NotConnected);
+        } else {
+            self.inner.sender.send(ChannelMessage::Request(
+                self.inner.id,
+                self.inner.req_type,
+                number,
+                data,
+            ));
+            self.inner.set_kind(PENDING);
+        }
     }
 }
 
@@ -871,6 +888,63 @@ mod tests {
         request.inner.gap.release.set();
         assert!(sending.join().unwrap());
         assert!(encoded.load(Ordering::SeqCst));
+        assert_eq!(request.status(), RequestStatus::Pending);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Some(ChannelMessage::Request(40, 7, _, _)))
+        ));
+    }
+
+    /// A payload whose conversion clears the request it is sent with.
+    struct Clearing(Request<u32, u32>);
+
+    impl From<Clearing> for u32 {
+        fn from(value: Clearing) -> u32 {
+            value.0.clear();
+            1
+        }
+    }
+
+    /// A client granted the active role between the two role checks of a
+    /// send encodes the payload outside the slot lock: a conversion that
+    /// uses the same request does not deadlock.
+    #[test]
+    fn a_conversion_granted_the_active_role_runs_outside_the_lock() {
+        let (sender, mut rx) = MessageSender::new();
+        sender.role().grant(crate::protocol::Role::Passive);
+        let connected = Arc::new(AtomicBool::new(true));
+        let request: Request<u32, u32> = Request::new(
+            "root.request".into(),
+            40,
+            7,
+            9,
+            sender.clone(),
+            connected,
+            egui::Context::default(),
+        );
+        // A failed result, so that `clear` takes the lock.
+        assert!(request.send(Clearing(request.clone())));
+        assert_eq!(
+            request.status(),
+            RequestStatus::Failed(RequestError::Passive)
+        );
+
+        request.inner.gap.arm();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        {
+            let request = request.clone();
+            std::thread::spawn(move || {
+                let sent = request.send(Clearing(request.clone()));
+                done_tx.send(sent).unwrap();
+            });
+        }
+        request.inner.gap.reached.wait();
+        sender.role().grant(crate::protocol::Role::Active);
+        request.inner.gap.release.set();
+        let sent = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the send deadlocked");
+        assert!(sent);
         assert_eq!(request.status(), RequestStatus::Pending);
         assert!(matches!(
             rx.try_recv(),
