@@ -2,7 +2,7 @@ use std::any::Any;
 use std::collections::{VecDeque, hash_map::Entry};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -44,6 +44,61 @@ const MAX_CLIENT_MESSAGE: usize = 300;
 /// What a change carries for its callbacks besides its bytes.
 pub(crate) type Attachment = Arc<dyn Any + Send + Sync>;
 
+/// What one sender has waiting in the queue: the changes it stored that no
+/// consumer has claimed yet, and their bytes.
+#[derive(Default)]
+pub(crate) struct Outstanding {
+    count: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl Outstanding {
+    /// Reserves room for one more change of `bytes`, unless that would put
+    /// more than `max_count` changes or `max_bytes` bytes in waiting. The
+    /// room is freed when the returned hold is dropped, which the queue does
+    /// when the change is claimed or dropped.
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        bytes: usize,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Option<Hold> {
+        if self.count.fetch_add(1, Ordering::AcqRel) >= max_count {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        let before = self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        if before.saturating_add(bytes) > max_bytes {
+            self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Hold {
+            of: self.clone(),
+            bytes,
+        })
+    }
+
+    /// The changes waiting.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+}
+
+/// Room reserved in an [`Outstanding`], freed when it is dropped.
+pub(crate) struct Hold {
+    of: Arc<Outstanding>,
+    bytes: usize,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.of.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.of.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A stored change. `previous` is only ever set by a `Value`, which is the sole
 /// state that keeps a value to be replaced; a `Signal` stores nothing, so it has
 /// no previous value to report.
@@ -51,6 +106,8 @@ struct Change {
     value: Bytes,
     previous: Option<Bytes>,
     attachment: Option<Attachment>,
+    /// Dropped with the change when it is claimed or dropped unclaimed.
+    _hold: Option<Hold>,
 }
 
 enum Signal {
@@ -120,8 +177,23 @@ impl ChangedInner {
         attachment: Option<Attachment>,
         event: &Event,
     ) -> Option<Bytes> {
+        self.set_held(id, value, previous, attachment, None, event)
+            .map(|(value, _)| value)
+    }
+
+    /// Like [`Self::set`]; the change keeps `hold` until it is claimed or
+    /// dropped. Gives `value` and `hold` back if `id` is not registered.
+    fn set_held(
+        &mut self,
+        id: u64,
+        value: Bytes,
+        previous: Option<Bytes>,
+        attachment: Option<Attachment>,
+        hold: Option<Hold>,
+        event: &Event,
+    ) -> Option<(Bytes, Option<Hold>)> {
         if !self.registered.contains_key(&id) {
-            return Some(value);
+            return Some((value, hold));
         }
 
         match self.values.entry(id) {
@@ -130,6 +202,7 @@ impl ChangedInner {
                     value,
                     previous,
                     attachment,
+                    _hold: hold,
                 }));
                 self.indexes.push(id);
             }
@@ -145,6 +218,7 @@ impl ChangedInner {
                         value,
                         previous,
                         attachment,
+                        _hold: hold,
                     };
                     // Already scheduled (see `indexes`), and it keeps its place, so
                     // nothing is pushed. While a callback holds the id, a stream of
@@ -155,6 +229,7 @@ impl ChangedInner {
                         value,
                         previous,
                         attachment,
+                        _hold: hold,
                     });
                     self.indexes.push(id);
                 }
@@ -367,6 +442,12 @@ impl SignalsManager {
     /// The message is formatted only for someone who takes it: without a
     /// consumer and an enabled logger, a call costs two atomic loads.
     fn log(&self, level: log::Level, message: &dyn fmt::Display) {
+        self.log_held(level, message, None);
+    }
+
+    /// Like [`Self::log`]; the record passed to the consumer keeps `hold`
+    /// until it is claimed.
+    fn log_held(&self, level: log::Level, message: &dyn fmt::Display, hold: Option<Hold>) {
         if !self.log_consumer.load(Ordering::Relaxed) {
             log::log!(target: LOG_TARGET, level, "{message}");
             return;
@@ -383,7 +464,14 @@ impl SignalsManager {
         let mut data = FastVec::<64>::new();
         if serialize_to_data(&id, &mut data).is_ok() && serialize_to_data(&text, &mut data).is_ok()
         {
-            self.set(LOGGING_ID, data.into_bytes());
+            self.values.lock().set_held(
+                LOGGING_ID,
+                data.into_bytes(),
+                None,
+                None,
+                hold,
+                &self.event,
+            );
         }
     }
 
@@ -428,14 +516,26 @@ impl SignalsManager {
     /// callback. Without one it is logged as a warning: the message is how a
     /// client reports its errors, and they must not get lost.
     pub(crate) fn client_message(&self, client: &ClientInfo, message: Bytes) {
+        self.client_message_held(client, message, None);
+    }
+
+    /// Like [`Self::client_message`]; the message keeps `hold` until a
+    /// callback or the log consumer claims it.
+    pub(crate) fn client_message_held(
+        &self,
+        client: &ClientInfo,
+        message: Bytes,
+        hold: Option<Hold>,
+    ) {
         let attachment: Attachment = Arc::new(client.clone());
         // Checked and stored under one lock: a callback unregistered in
         // between would drop the message without a warning.
-        let Some(message) = self.values.lock().set(
+        let Some((message, hold)) = self.values.lock().set_held(
             CLIENT_MESSAGE_ID,
             message,
             None,
             Some(attachment),
+            hold,
             &self.event,
         ) else {
             return;
@@ -446,7 +546,7 @@ impl SignalsManager {
         };
         // Read only when it is logged, and shown cut: the text comes from the
         // client, which may send a whole WebSocket frame of it.
-        self.warning(fmt::from_fn(|f| {
+        let text = fmt::from_fn(|f| {
             write!(f, "the client {} ({role}) ", client.address())?;
             match postcard::take_from_bytes::<&str>(&message) {
                 Ok((text, _)) => {
@@ -461,7 +561,8 @@ impl SignalsManager {
                 }
                 Err(_) => f.write_str("sent a message that cannot be read"),
             }
-        }));
+        });
+        self.log_held(log::Level::Warn, &text, hold);
     }
 
     /// Claims the next registered change, waiting until `deadline` (`None`
@@ -586,6 +687,44 @@ mod tests {
     /// The client of the message tests.
     fn client() -> ClientInfo {
         ClientInfo::new(7, "127.0.0.1:5000".into(), Role::Active, String::new())
+    }
+
+    /// Room in an `Outstanding` is bounded by count and by bytes, and a
+    /// held change frees its room when it is claimed, also when it was
+    /// logged for want of a callback, or when it is dropped unclaimed.
+    #[test]
+    fn a_held_change_frees_its_room_when_it_leaves_the_queue() {
+        let outstanding = Arc::new(Outstanding::default());
+        let first = outstanding.reserve(60, 2, 100).unwrap();
+        assert!(outstanding.reserve(41, 2, 100).is_none(), "over the bytes");
+        let second = outstanding.reserve(40, 2, 100).unwrap();
+        assert!(outstanding.reserve(0, 2, 100).is_none(), "over the count");
+        drop(first);
+        assert_eq!(outstanding.count(), 1);
+        drop(second);
+        assert_eq!(outstanding.count(), 0);
+
+        let manager = SignalsManager::new();
+        manager.set_register(CLIENT_MESSAGE_ID, true, false);
+        manager.set_register(LOGGING_ID, true, false);
+        let client = ClientInfo::new(1, "127.0.0.1:1".into(), Role::Passive, String::new());
+        for _ in 0..2 {
+            let hold = outstanding.reserve(4, 4, 100);
+            manager.client_message_held(&client, Bytes::from_static(b"oops"), hold);
+        }
+        assert_eq!(outstanding.count(), 2);
+        let (id, _, _) = manager.try_claim(None).unwrap();
+        assert_eq!(id, CLIENT_MESSAGE_ID);
+        assert_eq!(outstanding.count(), 1);
+        manager.set_register(CLIENT_MESSAGE_ID, false, false);
+        assert_eq!(outstanding.count(), 0, "dropped unclaimed");
+
+        let hold = outstanding.reserve(4, 4, 100);
+        manager.client_message_held(&client, Bytes::from_static(b"oops"), hold);
+        assert_eq!(outstanding.count(), 1, "logged");
+        let (id, _, _) = manager.try_claim(Some(id)).unwrap();
+        assert_eq!(id, LOGGING_ID);
+        assert_eq!(outstanding.count(), 0);
     }
 
     /// A caller that fails before passing an id back to `claim` must not

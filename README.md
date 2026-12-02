@@ -760,7 +760,9 @@ receive them too.
 A client can describe itself with `ClientBuilder::description`, a label of at
 most 128 bytes sent with every handshake; a longer one fails every attempt
 with `InvalidSettings` before a connection is opened. The error reports a
-viewer sends reach `on_client_message` like those of the active client.
+viewer sends reach `on_client_message` like those of the active client, but
+at most 16 of one viewer wait for the callback, or for the log without one;
+the server drops the rest and logs how many.
 
 ## Logging
 

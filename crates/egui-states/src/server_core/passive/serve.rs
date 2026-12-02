@@ -120,6 +120,13 @@ struct Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         self.hub.leave(&self.conn);
+        let reports = self.conn.dropped_reports();
+        if reports > 1 {
+            self.signals.warning(format_args!(
+                "dropped {reports} error reports of the passive client {} in all",
+                self.conn.info().address()
+            ));
+        }
         let dropped = self.conn.dropped();
         if dropped > 0 {
             self.signals.warning(format_args!(
@@ -456,7 +463,7 @@ async fn read<S: FrameSource>(
 ) {
     loop {
         match reader.next().await {
-            Ok(ClientMessage::Message(data)) => signals.client_message(conn.info(), data),
+            Ok(ClientMessage::Message(data)) => report(&conn, &signals, &data),
             Ok(message) => dropped(&conn, &signals, &message),
             Err(error) => {
                 if let Some(error) = error {
@@ -470,6 +477,26 @@ async fn read<S: FrameSource>(
         }
     }
     conn.stop.set();
+}
+
+/// Passes an error report of a passive client to the client-message
+/// callbacks, or to the log without one, unless too many of the client's
+/// reports wait there already: then it is dropped, the first time with a
+/// warning, and counted. A report keeps a copy of its own bytes, not the
+/// frame they came in.
+fn report(conn: &PassiveConn, signals: &SignalsManager, data: &Bytes) {
+    match conn.reserve_report(data.len()) {
+        Ok(hold) => {
+            let data = Bytes::copy_from_slice(data);
+            signals.client_message_held(conn.info(), data, Some(hold));
+        }
+        Err(true) => signals.warning(format_args!(
+            "dropped an error report of the passive client {}: too many of its reports are \
+             still waiting for a callback or the log; later ones are counted",
+            conn.info().address()
+        )),
+        Err(false) => {}
+    }
 }
 
 /// Reports a message a passive client must not send: the first of each

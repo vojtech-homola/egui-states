@@ -281,7 +281,9 @@ client when it is admitted, not when its first synchronization has been sent.
 The connect and disconnect callbacks run one at a time, in the order the
 clients came and went, also with several callback workers: a client's
 `on_connect` has returned before its `on_disconnect` starts.
-`on_client_message` also says which client sent the report.
+`on_client_message` also says which client sent the report. At most 16 reports
+of one passive client (and 256 KiB of them) wait for the callback, or for the
+log without one; the rest are dropped with one warning and counted.
 
 Two `ClientInfo`s are equal when they describe the same connection of the
 same server: the identity is unique in the process, so the infos of two

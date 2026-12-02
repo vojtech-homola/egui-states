@@ -66,6 +66,7 @@ use crate::protocol::FastVec;
 use crate::protocol::close::Close;
 use crate::server_core::admission::ClientInfo;
 use crate::server_core::net::sender::SenderData;
+use crate::server_core::signals::{Hold, Outstanding};
 use crate::server_core::transfer::Messages;
 
 pub(crate) use entry::{Entry, Fallback, KeyChange, KeyedSize, Kind, TakeControl, sized};
@@ -103,6 +104,16 @@ pub(crate) const TAKE_QUEUE_BYTES: usize = 64 << 20;
 /// new round instead. Only a slow or stalled passive client reaches it: the
 /// thread sends all leading controls whenever it serves the entry.
 pub(crate) const TAKE_CONTROL_LIMIT: usize = 4096;
+
+/// Error reports of one passive client that may wait in the callback queue,
+/// for a callback or, without one, for the log consumer; later ones are
+/// dropped. A viewer that reports faster than they are handled must not
+/// grow the server's memory or hold up the active client's callbacks.
+pub(crate) const MAX_WAITING_REPORTS: usize = 16;
+
+/// Bytes of error reports of one passive client that may wait in the
+/// callback queue; a report that does not fit is dropped.
+pub(crate) const MAX_WAITING_REPORT_BYTES: usize = 256 * 1024;
 
 /// A pause a test arms in a producer, between its check whether a passive
 /// connection is registered and its storage lock: the encoding gap.
@@ -329,6 +340,10 @@ pub(crate) struct PassiveConn {
     /// Dropped client writes of a kind already logged: counted, and
     /// reported once when the connection ends.
     dropped: AtomicU64,
+    /// The client's error reports waiting in the callback queue.
+    reports: Arc<Outstanding>,
+    /// Error reports dropped because too many were waiting.
+    dropped_reports: AtomicU64,
 }
 
 impl PassiveConn {
@@ -359,6 +374,8 @@ impl PassiveConn {
             announced: AtomicBool::new(false),
             warned: AtomicU32::new(0),
             dropped: AtomicU64::new(0),
+            reports: Arc::default(),
+            dropped_reports: AtomicU64::new(0),
         }
     }
 
@@ -412,6 +429,26 @@ impl PassiveConn {
     /// The dropped client writes that were not the first of their kind.
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Reserves room in the callback queue for an error report of `bytes`
+    /// of the client. `Err` tells whether it is the first report dropped on
+    /// this connection; every dropped one is counted.
+    pub(crate) fn reserve_report(&self, bytes: usize) -> Result<Hold, bool> {
+        self.reports
+            .reserve(bytes, MAX_WAITING_REPORTS, MAX_WAITING_REPORT_BYTES)
+            .ok_or_else(|| self.dropped_reports.fetch_add(1, Ordering::Relaxed) == 0)
+    }
+
+    /// The error reports dropped because too many were waiting.
+    pub(crate) fn dropped_reports(&self) -> u64 {
+        self.dropped_reports.load(Ordering::Relaxed)
+    }
+
+    /// The error reports waiting in the callback queue.
+    #[cfg(test)]
+    pub(crate) fn waiting_reports(&self) -> usize {
+        self.reports.count()
     }
 
     /// Whether any entry may have work.

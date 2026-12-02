@@ -506,6 +506,8 @@ impl StateServer {
     /// A client reports its own errors this way, such as a value it could not
     /// send. Without a callback, the server logs each message as a warning
     /// that names the client's address and role, cut to 300 characters.
+    /// At most 16 reports of one passive client, and 256 KiB of them, wait
+    /// for the callback or the log; later ones are dropped and counted.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]

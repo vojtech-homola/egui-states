@@ -1021,6 +1021,103 @@ fn writes_of_a_passive_client_are_dropped_and_warned_once_per_kind() {
     });
 }
 
+/// Error reports of a passive client wait in the callback queue only up to
+/// a bound, for the client-message callback as for the log consumer without
+/// one: the rest is dropped with one warning and counted, and a report of
+/// the active client is still delivered once the consumer goes on.
+#[test]
+fn waiting_error_reports_of_a_passive_client_are_bounded() {
+    use crate::server_core::passive::MAX_WAITING_REPORTS;
+    const REPORTS: usize = 200;
+    block_on(async {
+        for logged in [false, true] {
+            let (server, connector) = PassiveServer::start(1, None, |_, _, _| Vec::new());
+            if logged {
+                server.signals.set_register(CLIENT_MESSAGE_ID, false, false);
+            }
+            server.recorded.paused.store(true, Ordering::Release);
+            let mut viewer = connect_passive(&connector);
+            let Some(Outgoing::Binary(_)) = viewer.frames.recv().await else {
+                panic!("no first frame");
+            };
+            let conn = server.hub.conns()[0].clone();
+            let mut reports = Vec::new();
+            for _ in 0..REPORTS {
+                reports.extend(postcard::to_stdvec(&ClientHeader::Message(7)).unwrap());
+                reports.extend(postcard::to_stdvec("viewer").unwrap());
+            }
+            viewer.send.send(Incoming::Binary(reports.into())).unwrap();
+            assert!(
+                until(DEADLINE, || conn.dropped_reports()
+                    == (REPORTS - MAX_WAITING_REPORTS) as u64)
+                .await,
+                "logged: {logged}, dropped: {}",
+                conn.dropped_reports()
+            );
+            assert_eq!(
+                conn.waiting_reports(),
+                MAX_WAITING_REPORTS,
+                "logged: {logged}"
+            );
+
+            let active = connector.connect().unwrap();
+            let handshake = crate::protocol::handshake_frame(
+                PROTOCOL_VERSION,
+                None,
+                None,
+                Role::Active,
+                "operator",
+            );
+            active
+                .send
+                .send(Incoming::Binary(handshake.into()))
+                .unwrap();
+            assert!(until(DEADLINE, || server.connected.load(Ordering::Acquire)).await);
+            let mut report = postcard::to_stdvec(&ClientHeader::Message(9)).unwrap();
+            report.extend(postcard::to_stdvec("operator").unwrap());
+            active.send.send(Incoming::Binary(report.into())).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            server.recorded.paused.store(false, Ordering::Release);
+            let viewer_serial = conn.info().serial();
+            let delivered = |client: &str| {
+                let events = server.recorded.events();
+                match logged {
+                    false => events
+                        .iter()
+                        .filter(|event| match event {
+                            Event_::Message(serial) => {
+                                (*serial == viewer_serial) == (client == "viewer")
+                            }
+                            _ => false,
+                        })
+                        .count(),
+                    true => server.recorded.logged(2, &format!("reported: {client}")),
+                }
+            };
+            assert!(
+                until(DEADLINE, || delivered("operator") == 1).await,
+                "the active client's report (logged: {logged})"
+            );
+            assert!(until(DEADLINE, || conn.waiting_reports() == 0).await);
+            assert_eq!(delivered("viewer"), MAX_WAITING_REPORTS, "logged: {logged}");
+            let warning = "dropped an error report of the passive client";
+            assert_eq!(server.recorded.logged(2, warning), 1, "logged: {logged}");
+
+            drop(viewer);
+            assert!(until(DEADLINE, || server.hub.count() == 0).await);
+            let total = format!("dropped {} error reports", REPORTS - MAX_WAITING_REPORTS);
+            assert!(
+                until(DEADLINE, || server.recorded.logged(2, &total) == 1).await,
+                "{:?}",
+                server.recorded.events()
+            );
+            drop(active);
+            server.stop().await;
+        }
+    });
+}
+
 /// A repaint reaches every passive client; of several pending ones, the
 /// client gets one with the shortest delay.
 #[test]
