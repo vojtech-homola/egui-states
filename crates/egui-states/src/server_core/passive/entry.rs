@@ -199,6 +199,16 @@ impl Entry {
         }
     }
 
+    /// The room of a keyed entry's backing stores: of its table of keys
+    /// and of their order.
+    #[cfg(test)]
+    pub(crate) fn key_capacity(&self) -> (usize, usize) {
+        match self {
+            Self::Keyed(keyed) => (keyed.keys.capacity(), keyed.order.capacity()),
+            _ => (0, 0),
+        }
+    }
+
     /// The keys owed, in the order they are served.
     #[cfg(test)]
     pub(crate) fn flagged_keys(&self) -> Vec<u32> {
@@ -350,6 +360,10 @@ impl Whole {
     }
 }
 
+/// Keys an empty keyed entry keeps room for; a larger backing store, left
+/// by a state that once held many keys, is freed.
+const KEPT_KEYS: usize = 64;
+
 /// The entry of a keyed state.
 #[derive(Default)]
 pub(crate) struct Keyed {
@@ -374,6 +388,19 @@ impl Keyed {
         self.order.clear();
         self.queued = 0;
         self.based = 0;
+        self.release();
+    }
+
+    /// Frees the backing stores of an empty entry when they are far larger
+    /// than [`KEPT_KEYS`]: each connection would otherwise keep a table
+    /// sized for the most keys the state ever had owed at once.
+    fn release(&mut self) {
+        if self.keys.capacity() > KEPT_KEYS {
+            self.keys = NoHashMap::default();
+        }
+        if self.order.capacity() > KEPT_KEYS {
+            self.order = VecDeque::new();
+        }
     }
 
     fn change(&mut self, key: u32, change: KeyChange, size: KeyedSize) -> Option<Fallback> {
@@ -420,6 +447,9 @@ impl Keyed {
         let whole = self.keys.remove(&key)?;
         self.queued -= whole.bytes;
         self.based -= whole.base_bytes;
+        if self.order.is_empty() {
+            self.release();
+        }
         Some((key, whole))
     }
 

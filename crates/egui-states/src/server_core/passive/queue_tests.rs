@@ -237,6 +237,41 @@ fn a_keyed_entry_collapses_when_its_queues_together_reach_the_state() {
     assert_eq!(units.len(), 41, "a reset and the 40 keys");
 }
 
+/// A keyed entry that runs empty, or collapses, frees a table sized for
+/// many keys: a viewer does not keep the room of the largest key set it was
+/// ever owed.
+#[test]
+fn a_keyed_entry_frees_a_large_table_once_it_is_empty() {
+    const KEYS: u32 = 1000;
+    let small = |(keys, order): (usize, usize)| keys <= 64 && order <= 64;
+    let states = States::new();
+    for key in 0..KEYS {
+        states.multi.set(key, u16_slice(&[1]), false).unwrap();
+    }
+    let conn = states.hub.join(viewer());
+    let (_, more) = states.take(&conn, MULTI);
+    assert!(more, "the reset owes every key");
+    let (keys, order) = conn.entry(MULTI).lock().key_capacity();
+    assert!(keys >= KEYS as usize && order >= KEYS as usize);
+    states.drain(&conn, MULTI);
+    let capacity = conn.entry(MULTI).lock().key_capacity();
+    assert!(small(capacity), "kept after the round: {capacity:?}");
+
+    for key in 0..KEYS {
+        states
+            .multi
+            .replace(key, 0, u16_slice(&[2]), false)
+            .unwrap();
+    }
+    let entry = conn.entry(MULTI).lock();
+    assert!(!entry.is_full());
+    assert!(entry.key_capacity().0 >= KEYS as usize);
+    drop(entry);
+    states.multi.reset().unwrap();
+    let capacity = conn.entry(MULTI).lock().key_capacity();
+    assert!(small(capacity), "kept after a collapse: {capacity:?}");
+}
+
 /// A set that keeps the stored header of a state with a header type does
 /// not describe the data alone, and a forced image update without a header
 /// needs the stored one: both flag the entry.
