@@ -1,4 +1,3 @@
-use std::collections::hash_map;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -706,24 +705,25 @@ impl DataMulti {
         let generation = {
             let mut w = self.storage.write();
             let MultiStorage { values, total } = &mut *w;
-            let (before, value) = match values.entry(index) {
-                hash_map::Entry::Occupied(entry) => {
-                    let value = entry.into_mut();
+            let before = match values.get_mut(&index) {
+                Some(value) => {
                     let before = if tracked { value.size() } else { 0 };
                     value.set(slice, elements, header);
-                    (before, value)
+                    before
                 }
-                hash_map::Entry::Vacant(entry) => {
+                None => {
                     self.header_type.require(
                         &self.name,
                         header,
                         format_args!("to create index {index}"),
                     )?;
-                    (0, entry.insert(Stored::new(slice, elements, header)))
+                    values.insert(index, Stored::new(slice, elements, header));
+                    0
                 }
             };
             if tracked {
-                let size = sized(total, before, value.size(), values.len());
+                let after = values.get(&index).map_or(0, Stored::size);
+                let size = sized(total, before, after, values.len());
                 self.mirror.base_key(index, shared.as_ref(), size);
             }
             self.scheduler.sendable()
