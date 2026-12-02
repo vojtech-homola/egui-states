@@ -804,13 +804,15 @@ fn a_panicking_passive_thread_cleans_up() {
 }
 
 /// A stop that races the admission of a passive client: the late client
-/// still gets 4007, also when its sink stalls before its first frame, and
-/// `stop` returns within its bound.
+/// still gets its stop request, and `stop` returns within its bound. Its
+/// thread looks at the request before its first frame, which is still
+/// waiting for the gate: the close frame 4007 goes first.
 #[test]
 fn a_passive_client_admitted_during_the_stop_is_stopped() {
     block_on(async {
         let faults = Arc::new(SessionFaults::default());
         faults.hold.store(true, Ordering::Release);
+        faults.passive.starting.arm();
         let (server, connector) =
             PassiveServer::start_with(2, None, faults.clone(), |_, _, _| Vec::new());
         let (mut stalled, _gate) = connect_gated(&connector);
@@ -818,15 +820,54 @@ fn a_passive_client_admitted_during_the_stop_is_stopped() {
         let start = Instant::now();
         server.begin_stop();
         faults.release.set();
+        // The run loop admits the client, then closes every passive client
+        // once more; only then does the thread go on to its first frame.
+        faults.passive.starting.reached.wait_async().await;
+        let conn = server.hub.conns()[0].clone();
+        assert!(until(DEADLINE, || conn.stop.is_set()).await);
+        faults.passive.starting.release.set();
         let recorded = server.recorded.clone();
         server.finish_stop().await;
         assert!(start.elapsed() < Duration::from_secs(7));
-        // Stopped before its first frame, which is still waiting for the
-        // gate: the close frame goes first.
         assert_eq!(
             stalled.closed().await.map(|close| close.code),
             Some(close::SERVER_STOPPED)
         );
+        assert!(matches!(
+            recorded.callbacks()[..],
+            [Event_::Connect(_), Event_::Disconnect(_)]
+        ));
+    });
+}
+
+/// The other order of the race above: the late client's thread is already
+/// sending its first frame into the stalled sink when its stop request
+/// comes. The send is interrupted, so the connection is dropped without a
+/// close frame, and `stop` still returns within its bound.
+#[test]
+fn a_passive_client_stopped_inside_its_first_frame_during_the_stop_is_dropped() {
+    block_on(async {
+        let faults = Arc::new(SessionFaults::default());
+        faults.hold.store(true, Ordering::Release);
+        faults.stopping.arm();
+        let (server, connector) =
+            PassiveServer::start_with(2, None, faults.clone(), |_, _, _| Vec::new());
+        let (mut stalled, _gate) = connect_gated(&connector);
+        faults.held.wait_async().await;
+        let start = Instant::now();
+        server.begin_stop();
+        faults.release.set();
+        // The run loop admitted the client and waits before it closes the
+        // passive clients; the thread meanwhile sends its first frame.
+        faults.stopping.reached.wait_async().await;
+        faults.passive.sending.wait_async().await;
+        let conn = server.hub.conns()[0].clone();
+        assert!(!conn.stop.is_set());
+        faults.stopping.release.set();
+        let recorded = server.recorded.clone();
+        server.finish_stop().await;
+        assert!(start.elapsed() < Duration::from_secs(7));
+        assert_eq!(stalled.closed().await.map(|close| close.code), None);
         assert!(matches!(
             recorded.callbacks()[..],
             [Event_::Connect(_), Event_::Disconnect(_)]

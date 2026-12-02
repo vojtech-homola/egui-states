@@ -172,6 +172,9 @@ pub(crate) struct SessionFaults {
     /// Pauses the admission of an active client right after it cleared the
     /// queue of the previous connection.
     pub(crate) cleared: crate::server_core::passive::GapHook,
+    /// Pauses the run loop once it admits no more clients, before it closes
+    /// the passive clients admitted during the stop.
+    pub(crate) stopping: crate::test_support::Pause,
 }
 
 #[cfg(test)]
@@ -184,6 +187,7 @@ impl Default for SessionFaults {
             held: Event::new(),
             release: Event::new(),
             cleared: Default::default(),
+            stopping: Default::default(),
         }
     }
 }
@@ -687,6 +691,8 @@ pub(crate) async fn run<L: Listener>(
 
     // No client is admitted any more. A passive client admitted after the
     // server's own close of every passive one is closed here.
+    #[cfg(test)]
+    session.faults.stopping.pause_async().await;
     if let Some(hub) = &passives {
         hub.close_all(Close::new(close::SERVER_STOPPED, "server stopped"));
     }

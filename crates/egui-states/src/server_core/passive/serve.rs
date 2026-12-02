@@ -65,7 +65,6 @@ const RETRY: Duration = Duration::from_millis(5);
 
 /// Faults a test injects into a passive thread.
 #[cfg(test)]
-#[derive(Default)]
 pub(crate) struct Faults {
     /// The thread fails to build its runtime.
     pub(crate) fail_runtime: std::sync::atomic::AtomicBool,
@@ -74,6 +73,24 @@ pub(crate) struct Faults {
     /// Pauses a connection that ends right after it left the hub, before
     /// its `on_disconnect` is queued.
     pub(crate) leaving: crate::test_support::Pause,
+    /// Pauses the thread before its first frame, before it looks at its
+    /// stop request.
+    pub(crate) starting: crate::test_support::Pause,
+    /// Set when the thread begins to send a frame of messages.
+    pub(crate) sending: crate::event::Event,
+}
+
+#[cfg(test)]
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            fail_runtime: Default::default(),
+            panic_first_turn: Default::default(),
+            leaving: Default::default(),
+            starting: Default::default(),
+            sending: crate::event::Event::new(),
+        }
+    }
 }
 
 /// The frames a passive client sends.
@@ -296,6 +313,8 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
     let mut blocked = false;
     let mut pings = heartbeat::pings(heartbeat);
     activity.touch();
+    #[cfg(test)]
+    faults.starting.pause_async().await;
 
     let ending = loop {
         // What can be sent now: a pending frame, or a turn, unless the last
@@ -373,6 +392,8 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
         let Some(frame) = pending.pop_front() else {
             continue;
         };
+        #[cfg(test)]
+        faults.sending.set();
         match send(
             &mut sink,
             Outgoing::Binary(frame),
