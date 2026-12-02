@@ -474,6 +474,11 @@ fn take(conn: &PassiveConn, states: &[Installed], index: usize, turn: &mut Turn)
     Ok(())
 }
 
+/// Messages the reader handles before it lets the writer and the heartbeat
+/// of its thread run: the messages of a frame already read come without a
+/// wait, and one frame can hold millions of small ones.
+const READ_BATCH: u32 = 64;
+
 /// Reads what a passive client sends: its error reports reach the
 /// client-message callbacks, everything else is dropped. Ends the
 /// connection when the client leaves.
@@ -482,7 +487,13 @@ async fn read<S: FrameSource>(
     mut reader: SocketReader<PassiveSource<S>>,
     signals: SignalsManager,
 ) {
+    let mut handled = 0u32;
     loop {
+        handled += 1;
+        if handled == READ_BATCH {
+            handled = 0;
+            tokio::task::yield_now().await;
+        }
         match reader.next().await {
             Ok(ClientMessage::Message(data)) => report(&conn, &signals, &data),
             Ok(message) => dropped(&conn, &signals, &message),
@@ -546,5 +557,53 @@ fn dropped(conn: &PassiveConn, signals: &SignalsManager, message: &ClientMessage
             "dropped {name} from the passive client {}; later ones are counted",
             conn.info().address()
         ));
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use crate::protocol::ClientHeader;
+    use crate::server_core::admission::ClientInfo;
+
+    /// A client that sent one frame and then stays silent.
+    struct OneFrame(Option<Incoming>);
+
+    impl FrameSource for OneFrame {
+        async fn next_frame(&mut self) -> Option<Result<Incoming, String>> {
+            match self.0.take() {
+                Some(frame) => Some(Ok(frame)),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// The reader lets the other tasks of its thread run while it works
+    /// through a frame of many messages.
+    #[test]
+    fn the_reader_yields_inside_a_frame() {
+        const MESSAGES: u64 = 10_000;
+        let mut frame = Vec::new();
+        for _ in 0..MESSAGES {
+            frame.extend(postcard::to_stdvec(&ClientHeader::Ack(1)).unwrap());
+        }
+        let info = ClientInfo::new(1, "memory".into(), Role::Passive, String::new());
+        let conn = Hub::new().join(info);
+        let reader = SocketReader::new(PassiveSource(OneFrame(Some(Incoming::Binary(
+            frame.into(),
+        )))));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let reading = tokio::spawn(read(conn.clone(), reader, SignalsManager::new()));
+            tokio::task::yield_now().await;
+            // The first acknowledgement is warned about, the later ones
+            // counted.
+            let seen = conn.dropped() + 1;
+            assert!(conn.dropped() > 0, "the reader did not run");
+            assert!(seen < MESSAGES / 2, "handled {seen} messages at once");
+            reading.abort();
+        });
     }
 }
