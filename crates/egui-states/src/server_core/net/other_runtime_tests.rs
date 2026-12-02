@@ -404,10 +404,19 @@ fn a_drop_after_a_cancelled_send_closes_the_connection(secure: bool) {
     let (opened, mut client) = connect(&runtime, secure);
     let thread = on_thread(opened.sink, opened.source, move |mut sink, reader| {
         Box::pin(async move {
-            let cancelled =
-                tokio::time::timeout(Duration::from_millis(300), sink.send_frame(frame(32 << 20)))
-                    .await;
-            assert!(cancelled.is_err(), "the large frame was sent at once");
+            // The client does not read: frames go out until the socket's
+            // buffers, however large the platform makes them, are full, and
+            // the send that does not finish is cancelled within its frame.
+            loop {
+                let sent = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    sink.send_frame(frame(1 << 20)),
+                )
+                .await;
+                if sent.is_err() {
+                    break;
+                }
+            }
             drop(sink);
             drop(reader);
         })
