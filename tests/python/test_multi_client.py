@@ -134,6 +134,40 @@ def test_passive_clients_are_listed_called_back_and_disconnected(request: pytest
             probe.wait()
 
 
+def test_a_replaced_on_connect_keeps_the_queued_connects(request: pytest.FixtureRequest) -> None:
+    """A connect queued behind a held callback reaches the one replacing it."""
+    server = StatesServer(max_passive_clients=2)
+    first: list[str] = []
+    second: list[str] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def held(client: ClientInfo) -> None:
+        first.append(client.description)
+        entered.set()
+        release.wait(10)
+
+    server.on_connect(held)
+    port = free_port()
+    server.start(port, (127, 0, 0, 1))
+    probes = []
+    try:
+        probes.append(_probe(request, port, "passive", "one"))
+        assert entered.wait(10)
+        probes.append(_probe(request, port, "passive", "two"))
+        wait_until(lambda: len(server.clients()) == 2, timeout=10)
+        server.on_connect(lambda client: second.append(client.description))
+        release.set()
+        wait_until(lambda: second == ["two"], timeout=10)
+        assert first == ["one"]
+    finally:
+        release.set()
+        server.stop()
+        for probe in probes:
+            probe.kill()
+            probe.wait()
+
+
 def test_every_on_connect_returns_before_the_matching_on_disconnect(request: pytest.FixtureRequest) -> None:
     """A disconnect callback waits for the connect callbacks queued before it.
 

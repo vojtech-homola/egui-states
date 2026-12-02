@@ -598,6 +598,9 @@ class StateServerBase[T: StatesBase]:
         the operator leaves. Keep these callbacks short, and hand long work
         to another thread.
 
+        Events still queued when a callback is replaced go to ``func``;
+        ``None`` drops them.
+
         Args:
             func (Callable[[ClientInfo], Any] | None): Callback receiving the
                 client, or ``None`` to unregister the current callback.
@@ -606,8 +609,8 @@ class StateServerBase[T: StatesBase]:
             Callable[[ClientInfo], Any] | None: ``func``, so the method also
                 works as a decorator.
         """
-        self._on_connect = func
-        self._set_dispatcher(_ON_CONNECT_ID, func, self._dispatch_connect)
+        previous, self._on_connect = self._on_connect, func
+        self._set_dispatcher(_ON_CONNECT_ID, previous, func, self._dispatch_connect)
         return func
 
     def on_disconnect[F: Callable[[ClientInfo], Any] | None](self, func: F) -> F:
@@ -619,6 +622,9 @@ class StateServerBase[T: StatesBase]:
         one at a time: a slow callback of any client delays it. Keep these
         callbacks short, and hand long work to another thread.
 
+        Events still queued when a callback is replaced go to ``func``;
+        ``None`` drops them.
+
         Args:
             func (Callable[[ClientInfo], Any] | None): Callback receiving the
                 client, or ``None`` to unregister the current callback.
@@ -627,20 +633,33 @@ class StateServerBase[T: StatesBase]:
             Callable[[ClientInfo], Any] | None: ``func``, so the method also
                 works as a decorator.
         """
-        self._on_disconnect = func
-        self._set_dispatcher(_ON_DISCONNECT_ID, func, self._dispatch_disconnect)
+        previous, self._on_disconnect = self._on_disconnect, func
+        self._set_dispatcher(_ON_DISCONNECT_ID, previous, func, self._dispatch_disconnect)
         return func
 
-    def _set_dispatcher(self, event_id: int, func: Callable[..., Any] | None, dispatcher: Callable[..., None]) -> None:
-        """Register ``dispatcher`` for a client event while ``func`` is set.
+    def _set_dispatcher(
+        self,
+        event_id: int,
+        previous: Callable[..., Any] | None,
+        func: Callable[..., Any] | None,
+        dispatcher: Callable[..., None],
+    ) -> None:
+        """Register ``dispatcher`` for a client event while a callback is set.
+
+        The dispatcher stays registered while one callback replaces another:
+        unregistering it would drop the events queued for it, and the new
+        callback receives them.
 
         Args:
             event_id (int): Native id of the server event.
+            previous (Callable[..., Any] | None): The callback replaced.
             func (Callable[..., Any] | None): The application's callback.
-            dispatcher (Callable[..., None]): Calls ``func`` with the client.
+            dispatcher (Callable[..., None]): Calls the current callback with
+                the client.
         """
-        self._signals_manager.clear_callbacks(event_id)
-        if func is not None:
+        if func is None:
+            self._signals_manager.clear_callbacks(event_id)
+        elif previous is None:
             self._signals_manager.add_callback(event_id, dispatcher)
 
     def _dispatch_client_event(self, event_id: int, func: Callable[..., Any] | None, *args: Any) -> None:
@@ -747,6 +766,8 @@ class StateServerBase[T: StatesBase]:
         that names the client's address and role, cut to 300 characters.
         At most 16 reports of one passive client, and 256 KiB of them, wait
         for the callback or the log; later ones are dropped and counted.
+        Reports still queued when a callback is replaced go to ``func``;
+        ``None`` logs the later ones and drops the queued ones.
 
         Args:
             func (Callable[[ClientInfo, str], Any] | None): Callback receiving
@@ -757,6 +778,6 @@ class StateServerBase[T: StatesBase]:
             Callable[[ClientInfo, str], Any] | None: ``func``, so the method
                 also works as a decorator.
         """
-        self._on_client_message = func
-        self._set_dispatcher(_CLIENT_MESSAGE_ID, func, self._dispatch_client_message)
+        previous, self._on_client_message = self._on_client_message, func
+        self._set_dispatcher(_CLIENT_MESSAGE_ID, previous, func, self._dispatch_client_message)
         return func
