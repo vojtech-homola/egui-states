@@ -19,7 +19,11 @@ plan stay for the review of the branch and are deleted when it lands.
   acknowledgements pace the server as today.
 - **A slow passive client slows nobody**, neither the active client nor other
   passive clients. The active client may slow passive clients, because it
-  already paces the server.
+  already paces the server. A passive client makes a producer wait only
+  while it copies a snapshot under the state's lock, when it joins or falls
+  back to a snapshot. For a `Data`, an `Image`, one key of a keyed state or
+  a cached take that copy is as large as the content, so a producer of that
+  state, and through it the active client, waits for one such copy.
 - **A passive client ends on the server's current state.** It sees every
   change when its link is fast enough and the newest state otherwise.
 - **Expected use:** a small number of clients on fairly fast links.
@@ -142,7 +146,9 @@ viewer's screen with nothing to correct it.
 | takes, every getter | work as on the active client |
 | error reports to the server | still sent |
 
-Dropped writes are silent on the client. The server enforces the role by
+Dropped `Value` and `Signal` writes are silent on the client;
+`Request::send` and `Upload::send_*` report the failure, as the table shows.
+The server enforces the role by
 itself: it drops a write that arrives on a passive connection and logs a
 warning for the first one of each kind on a connection; the later ones are
 counted and their number is logged once, when the connection ends. Disabling the widgets is the application's job, one check of
@@ -209,7 +215,9 @@ What follows from this:
   as one, also on a fast link.
 - **Memory is bounded.** Per passive connection and state, at most about
   three times the size of the state: a pending set, the updates after it, and
-  an older set that is still being written. The messages are shared between
+  an older set that is still being written. For a keyed state the entry also
+  keeps a small record per key, so a state with very many small keys costs
+  more than that. The messages are shared between
   passive connections. The take queue is bounded by count and by bytes.
 - **The client needs no new message.** A passive client applies the update
   and synchronization messages a client handles today. It sends no

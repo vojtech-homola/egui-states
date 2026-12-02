@@ -677,7 +677,12 @@ of a collection is copied once for all viewers; a `Value`, a `Static` and a
 whole `VecState` or `MapState` set are encoded by each viewer's thread from
 a snapshot of the state. When the server changes a state faster than a
 viewer reads, the viewer skips to the newest content instead of falling
-behind, and a viewer never holds up the active client. Takes reach viewers
+behind, and a slow viewer does not hold up the active client. A viewer makes
+a producer wait only while it copies a snapshot under the state's lock, when
+it joins or falls back to a snapshot. For a `Data`, an `Image`, one key of a
+keyed state or a cached take that copy is as large as the content, so a
+producer of that state, and through it the active client, waits for one
+such copy. Takes reach viewers
 in order but only best effort: a take state keeps the newest 16 takes for a
 viewer, and at most 64 MiB of them, and drops the oldest beyond that, and the
 viewer's thread sends one take of a bulk take state per turn, so a viewer
@@ -688,7 +693,9 @@ while it was made. A slow
 viewer costs the server memory of up to about three times
 each state's size (64 KiB at least) plus the frame it is writing, and for
 each take state up to 16 takes and 64 MiB of them (the newest take is kept
-however large it is) plus up to 4096 removals and resets. A viewer
+however large it is) plus up to 4096 removals and resets. For a keyed state
+each viewer also keeps a small record per key, so a state with very many
+small keys costs more than that. A viewer
 receives no queries and no file transfers. Repaint requests reach viewers
 too. Each viewer is served by a thread of its own, so a server that admits
 many viewers runs as many threads.

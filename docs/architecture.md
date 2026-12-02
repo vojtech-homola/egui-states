@@ -579,8 +579,9 @@ reads the atomic and skips the entry's lock.
   keyed entry gives way to a reset and every key when it tracks clearly
   more keys than the state has, or when its keys together hold too much. A
   viewer that keeps up drains its queue every turn; one that reads slowly
-  costs at most a few times the state's size per state, and skips to the
-  newest content instead of falling behind.
+  costs at most a few times the state's size per state, plus a small record
+  per key of a keyed state, and skips to the newest content instead of
+  falling behind.
 - **Takes** (`ValueTake`, `DataTake`, `DataMultiTake`) reach viewers in
   rounds: a round starts with the cache (nothing for a `ValueTake`, the
   cached take, or a reset and the cached keys one per turn) and continues
@@ -608,8 +609,13 @@ storage lock, and passive code takes no lock of the scheduler, so a passive
 client never waits for the active client's acknowledgements. Debug builds
 assert that no entry is held when a storage lock is taken. Every snapshot,
 the cache of a take state's new round included, is built with the entry
-released. A passive thread tries a storage lock for 1 ms; when it is not
-free, the unit stays owed, the turn goes on with the other states, and the
+released. The other way round, a viewer makes a producer wait only while
+it copies a snapshot under the state's storage lock, when it joins or falls
+back to a snapshot. For a `Data`, an `Image`, one key of a keyed state or a
+cached take that copy is as large as the content, so a producer of that
+state, and through it the active client, waits for one such copy. A
+passive thread tries a storage lock for 1 ms; when it is not free, the unit
+stays owed, the turn goes on with the other states, and the
 thread tries again after 5 ms. A read callback can hold the storage for
 long, with a producer queued behind it and the thread behind the producer;
 meanwhile the thread still reads its socket, so a viewer that leaves frees
