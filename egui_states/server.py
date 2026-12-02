@@ -1,6 +1,7 @@
 # ruff: noqa: D107
 """Base classes used by generated Python state servers."""
 
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from enum import Enum
@@ -380,6 +381,10 @@ class StateServerBase[T: StatesBase]:
         self._on_disconnect: Callable[[ClientInfo], Any] | None = None
         self._on_client_message: Callable[[ClientInfo, str], Any] | None = None
         self._on_connect_request: Callable[[ConnectRequest], bool] | None = None
+        # Serializes the callback setters: a field change and its dispatcher's
+        # registration are one step, so two threads replacing a callback
+        # cannot leave the last one set but unregistered.
+        self._callbacks_lock = threading.Lock()
 
     @property
     def states(self) -> T:
@@ -609,8 +614,9 @@ class StateServerBase[T: StatesBase]:
             Callable[[ClientInfo], Any] | None: ``func``, so the method also
                 works as a decorator.
         """
-        previous, self._on_connect = self._on_connect, func
-        self._set_dispatcher(_ON_CONNECT_ID, previous, func, self._dispatch_connect)
+        with self._callbacks_lock:
+            previous, self._on_connect = self._on_connect, func
+            self._set_dispatcher(_ON_CONNECT_ID, previous, func, self._dispatch_connect)
         return func
 
     def on_disconnect[F: Callable[[ClientInfo], Any] | None](self, func: F) -> F:
@@ -633,8 +639,9 @@ class StateServerBase[T: StatesBase]:
             Callable[[ClientInfo], Any] | None: ``func``, so the method also
                 works as a decorator.
         """
-        previous, self._on_disconnect = self._on_disconnect, func
-        self._set_dispatcher(_ON_DISCONNECT_ID, previous, func, self._dispatch_disconnect)
+        with self._callbacks_lock:
+            previous, self._on_disconnect = self._on_disconnect, func
+            self._set_dispatcher(_ON_DISCONNECT_ID, previous, func, self._dispatch_disconnect)
         return func
 
     def _set_dispatcher(
@@ -726,12 +733,13 @@ class StateServerBase[T: StatesBase]:
         """
         # The dispatcher stays registered while a callback is swapped: without
         # it, a client connecting in between would be decided by the policy.
-        registered = self._on_connect_request is not None
-        self._on_connect_request = func
-        if func is None:
-            self._signals_manager.clear_callbacks(_ON_CONNECT_REQUEST_ID)
-        elif not registered:
-            self._signals_manager.add_callback(_ON_CONNECT_REQUEST_ID, self._decide_connect_request)
+        with self._callbacks_lock:
+            registered = self._on_connect_request is not None
+            self._on_connect_request = func
+            if func is None:
+                self._signals_manager.clear_callbacks(_ON_CONNECT_REQUEST_ID)
+            elif not registered:
+                self._signals_manager.add_callback(_ON_CONNECT_REQUEST_ID, self._decide_connect_request)
         return func
 
     def _decide_connect_request(self) -> None:
@@ -780,6 +788,7 @@ class StateServerBase[T: StatesBase]:
             Callable[[ClientInfo, str], Any] | None: ``func``, so the method
                 also works as a decorator.
         """
-        previous, self._on_client_message = self._on_client_message, func
-        self._set_dispatcher(_CLIENT_MESSAGE_ID, previous, func, self._dispatch_client_message)
+        with self._callbacks_lock:
+            previous, self._on_client_message = self._on_client_message, func
+            self._set_dispatcher(_CLIENT_MESSAGE_ID, previous, func, self._dispatch_client_message)
         return func

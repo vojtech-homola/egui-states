@@ -168,6 +168,92 @@ def test_a_replaced_on_connect_keeps_the_queued_connects(request: pytest.Fixture
             probe.wait()
 
 
+@pytest.mark.parametrize(
+    ("setter", "event_id"),
+    [("on_connect", 1), ("on_disconnect", 2), ("on_client_message", 3), ("on_connect_request", 4)],
+)
+def test_two_threads_replacing_a_callback_leave_the_last_one_registered(
+    monkeypatch: pytest.MonkeyPatch, setter: str, event_id: int
+) -> None:
+    """A removal and a replacement racing each other are two whole steps.
+
+    The thread removing the callback stops inside the unregistration, long
+    enough for the other thread to set and register a new callback if it
+    could; the new callback must end up set and registered once.
+    """
+    server = StatesServer(max_passive_clients=1)
+    manager = server._signals_manager
+    clearing = threading.Event()
+    added = threading.Event()
+    clear, add = manager.clear_callbacks, manager.add_callback
+
+    def held_clear(value_id: int) -> None:
+        clearing.set()
+        added.wait(0.5)
+        clear(value_id)
+
+    def marked_add(value_id: int, callback: object) -> None:
+        add(value_id, callback)
+        added.set()
+
+    monkeypatch.setattr(manager, "clear_callbacks", held_clear)
+    monkeypatch.setattr(manager, "add_callback", marked_add)
+    set_callback = getattr(server, setter)
+    set_callback(lambda *args: None)
+    added.clear()
+
+    def last(*args: object) -> None:
+        return None
+
+    removing = threading.Thread(target=set_callback, args=(None,))
+    removing.start()
+    assert clearing.wait(10)
+    replacing = threading.Thread(target=set_callback, args=(last,))
+    replacing.start()
+    removing.join(10)
+    replacing.join(10)
+    assert getattr(server, f"_{setter}") is last
+    assert len(manager._callbacks[event_id]) == 1
+
+
+def test_a_callback_set_by_racing_threads_runs_once_per_event(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a removal and a replacement race, the replacement runs once per connect."""
+    server = StatesServer(max_passive_clients=1)
+    manager = server._signals_manager
+    clearing = threading.Event()
+    clear = manager.clear_callbacks
+
+    def held_clear(value_id: int) -> None:
+        clearing.set()
+        time.sleep(0.3)
+        clear(value_id)
+
+    monkeypatch.setattr(manager, "clear_callbacks", held_clear)
+    first: list[str] = []
+    last: list[str] = []
+    server.on_connect(lambda client: first.append(client.description))
+    removing = threading.Thread(target=server.on_connect, args=(None,))
+    removing.start()
+    assert clearing.wait(10)
+    server.on_connect(lambda client: last.append(client.description))
+    removing.join(10)
+
+    port = free_port()
+    server.start(port, (127, 0, 0, 1))
+    probe = _probe(request, port, "passive", "viewer")
+    try:
+        wait_until(lambda: last == ["viewer"], timeout=10)
+        time.sleep(0.2)
+        assert last == ["viewer"]
+        assert first == []
+    finally:
+        server.stop()
+        probe.kill()
+        probe.wait()
+
+
 def test_every_on_connect_returns_before_the_matching_on_disconnect(request: pytest.FixtureRequest) -> None:
     """A disconnect callback waits for the connect callbacks queued before it.
 
