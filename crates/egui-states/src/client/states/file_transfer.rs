@@ -2295,6 +2295,10 @@ mod tests {
         let (frame, reason) = f.frame();
         assert!(matches!(frame, TransferFrame::Reject { serial: 1, .. }));
         assert_eq!(&reason[..], b"I/O error: picking the destination panicked");
+        // The picker's thread sends the frame before it records the failure.
+        until("the offer fails", || {
+            download.status() != TransferStatus::Pending
+        });
         let failed = TransferError::Io("picking the destination panicked".to_string());
         assert_eq!(download.status(), TransferStatus::Failed(failed));
         assert!(!download.is_busy());
