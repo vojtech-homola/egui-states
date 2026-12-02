@@ -293,7 +293,9 @@ client admitted into the room another one left is announced after that one's
 `max_passive_clients`.
 `on_client_message` also says which client sent the report. At most 16 reports
 of one passive client (and 256 KiB of them) wait for the callback, or for the
-log without one; the rest are dropped with one warning and counted.
+log without one, and at most 64 reports (and 1 MiB) of all passive clients
+together: a report outlives its connection, so viewers that reconnect share
+this bound. The rest are dropped with one warning per connection and counted.
 
 Two `ClientInfo`s are equal when they describe the same connection of the
 same server: the identity is unique in the process, so the infos of two

@@ -1142,7 +1142,7 @@ fn waiting_error_reports_of_a_passive_client_are_bounded() {
 
             drop(viewer);
             assert!(until(DEADLINE, || server.hub.count() == 0).await);
-            let total = format!("dropped {} error reports", REPORTS - MAX_WAITING_REPORTS);
+            let total = format!("{} in all", REPORTS - MAX_WAITING_REPORTS);
             assert!(
                 until(DEADLINE, || server.recorded.logged(2, &total) == 1).await,
                 "{:?}",
@@ -1151,6 +1151,111 @@ fn waiting_error_reports_of_a_passive_client_are_bounded() {
             drop(active);
             server.stop().await;
         }
+    });
+}
+
+/// An error report of `len` payload bytes, a string as a client sends it.
+fn report_of(len: usize) -> Vec<u8> {
+    // The string's length prefix takes one to three bytes.
+    let text = (1..=3)
+        .map(|prefix| postcard::to_stdvec(&"r".repeat(len - prefix)).unwrap())
+        .find(|text| text.len() == len)
+        .unwrap();
+    let mut report = postcard::to_stdvec(&ClientHeader::Message(len as u32)).unwrap();
+    report.extend(text);
+    report
+}
+
+/// Connects a viewer to a server that admits one, waits for its first
+/// frame, sends `frame`, waits until `dropped` of its reports were dropped
+/// and `waiting` reports of all viewers wait, and lets it leave.
+async fn report_and_leave(
+    server: &PassiveServer,
+    connector: &MemoryConnector,
+    frame: Vec<u8>,
+    dropped: u64,
+    waiting: usize,
+) {
+    let mut viewer = connect_passive(connector);
+    let Some(Outgoing::Binary(_)) = viewer.frames.recv().await else {
+        panic!("no first frame");
+    };
+    let conn = server.hub.conns()[0].clone();
+    viewer.send.send(Incoming::Binary(frame.into())).unwrap();
+    assert!(
+        until(DEADLINE, || conn.dropped_reports() == dropped
+            && server.hub.waiting_reports().0 == waiting)
+        .await,
+        "expected {dropped} dropped and {waiting} waiting, got {} and {}",
+        conn.dropped_reports(),
+        server.hub.waiting_reports().0
+    );
+    drop(viewer);
+    assert!(until(DEADLINE, || server.hub.count() == 0).await);
+}
+
+/// Error reports outlive their connection, so viewers that reconnect while
+/// the consumer is stalled share one server-wide bound, by count and by
+/// bytes, besides each connection's own.
+#[test]
+fn waiting_error_reports_of_reconnecting_viewers_are_bounded() {
+    use crate::server_core::passive::{
+        MAX_ALL_WAITING_REPORT_BYTES, MAX_ALL_WAITING_REPORTS, MAX_WAITING_REPORTS,
+    };
+    const REPORTS: usize = 200;
+    block_on(async {
+        let (server, connector) = PassiveServer::start(1, None, |_, _, _| Vec::new());
+        server.recorded.paused.store(true, Ordering::Release);
+        let mut reports = Vec::new();
+        for _ in 0..REPORTS {
+            reports.extend(report_of(8));
+        }
+        let mut waiting = 0;
+        for _ in 0..MAX_ALL_WAITING_REPORTS / MAX_WAITING_REPORTS + 2 {
+            let accepted = MAX_WAITING_REPORTS.min(MAX_ALL_WAITING_REPORTS - waiting);
+            waiting += accepted;
+            let dropped = (REPORTS - accepted) as u64;
+            report_and_leave(&server, &connector, reports.clone(), dropped, waiting).await;
+            let (count, bytes) = server.hub.waiting_reports();
+            assert_eq!(count, waiting);
+            assert!(count <= MAX_ALL_WAITING_REPORTS);
+            assert!(bytes <= MAX_ALL_WAITING_REPORT_BYTES);
+        }
+        assert_eq!(waiting, MAX_ALL_WAITING_REPORTS);
+        server.recorded.paused.store(false, Ordering::Release);
+        assert!(until(DEADLINE, || server.hub.waiting_reports() == (0, 0)).await);
+        server.stop().await;
+    });
+}
+
+/// A report larger than a connection's byte bound is dropped and counted,
+/// one at the bound is accepted; reports of viewers that left fill the
+/// server-wide byte bound, and the next one beyond it is dropped.
+#[test]
+fn waiting_error_reports_are_bounded_by_bytes() {
+    use crate::server_core::passive::{MAX_ALL_WAITING_REPORT_BYTES, MAX_WAITING_REPORT_BYTES};
+    block_on(async {
+        let (server, connector) = PassiveServer::start(1, None, |_, _, _| Vec::new());
+        server.recorded.paused.store(true, Ordering::Release);
+        let mut frame = report_of(MAX_WAITING_REPORT_BYTES + 1);
+        frame.extend(report_of(MAX_WAITING_REPORT_BYTES));
+        report_and_leave(&server, &connector, frame, 1, 1).await;
+        assert_eq!(server.hub.waiting_reports(), (1, MAX_WAITING_REPORT_BYTES));
+
+        let fitting = MAX_ALL_WAITING_REPORT_BYTES / MAX_WAITING_REPORT_BYTES;
+        for waiting in 2..=fitting {
+            let report = report_of(MAX_WAITING_REPORT_BYTES);
+            report_and_leave(&server, &connector, report, 0, waiting).await;
+        }
+        let report = report_of(MAX_WAITING_REPORT_BYTES);
+        report_and_leave(&server, &connector, report, 1, fitting).await;
+        assert_eq!(
+            server.hub.waiting_reports(),
+            (fitting, MAX_ALL_WAITING_REPORT_BYTES)
+        );
+        server.recorded.paused.store(false, Ordering::Release);
+        assert!(until(DEADLINE, || server.hub.waiting_reports() == (0, 0)).await);
+        server.stop().await;
     });
 }
 

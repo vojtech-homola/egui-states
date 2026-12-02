@@ -115,6 +115,16 @@ pub(crate) const MAX_WAITING_REPORTS: usize = 16;
 /// callback queue; a report that does not fit is dropped.
 pub(crate) const MAX_WAITING_REPORT_BYTES: usize = 256 * 1024;
 
+/// Error reports of all passive clients of a server, connected or gone,
+/// that may wait in the callback queue. A report must fit this and its
+/// client's own bound: a report outlives its connection, so viewers that
+/// reconnect must not each bring a fresh budget.
+pub(crate) const MAX_ALL_WAITING_REPORTS: usize = 4 * MAX_WAITING_REPORTS;
+
+/// Bytes of error reports of all passive clients of a server that may wait
+/// in the callback queue.
+pub(crate) const MAX_ALL_WAITING_REPORT_BYTES: usize = 4 * MAX_WAITING_REPORT_BYTES;
+
 /// A pause a test arms in a producer, between its check whether a passive
 /// connection is registered and its storage lock: the encoding gap.
 #[cfg(test)]
@@ -342,13 +352,19 @@ pub(crate) struct PassiveConn {
     dropped: AtomicU64,
     /// The client's error reports waiting in the callback queue.
     reports: Arc<Outstanding>,
+    /// The error reports of all passive clients waiting there; the hub's.
+    all_reports: Arc<Outstanding>,
     /// Error reports dropped because too many were waiting.
     dropped_reports: AtomicU64,
 }
 
 impl PassiveConn {
     /// A connection owed everything of every state of `kinds`.
-    fn new(info: ClientInfo, kinds: impl ExactSizeIterator<Item = Kind>) -> Self {
+    fn new(
+        info: ClientInfo,
+        kinds: impl ExactSizeIterator<Item = Kind>,
+        all_reports: Arc<Outstanding>,
+    ) -> Self {
         let count = kinds.len();
         let entries = kinds.map(EntryCell::new).collect::<Box<_>>();
         let dirty = (0..count.div_ceil(64))
@@ -375,6 +391,7 @@ impl PassiveConn {
             warned: AtomicU32::new(0),
             dropped: AtomicU64::new(0),
             reports: Arc::default(),
+            all_reports,
             dropped_reports: AtomicU64::new(0),
         }
     }
@@ -432,11 +449,20 @@ impl PassiveConn {
     }
 
     /// Reserves room in the callback queue for an error report of `bytes`
-    /// of the client. `Err` tells whether it is the first report dropped on
-    /// this connection; every dropped one is counted.
+    /// of the client, within the client's bound and the bound of all
+    /// passive clients. `Err` tells whether it is the first report dropped
+    /// on this connection; every dropped one is counted.
     pub(crate) fn reserve_report(&self, bytes: usize) -> Result<Hold, bool> {
         self.reports
             .reserve(bytes, MAX_WAITING_REPORTS, MAX_WAITING_REPORT_BYTES)
+            .and_then(|hold| {
+                let all = self.all_reports.reserve(
+                    bytes,
+                    MAX_ALL_WAITING_REPORTS,
+                    MAX_ALL_WAITING_REPORT_BYTES,
+                )?;
+                Some(hold.and(all))
+            })
             .ok_or_else(|| self.dropped_reports.fetch_add(1, Ordering::Relaxed) == 0)
     }
 
@@ -539,6 +565,9 @@ pub(crate) struct Hub {
     conns: RwLock<Vec<Arc<PassiveConn>>>,
     /// The mirrored states by mirror index, with their class.
     states: OnceLock<Box<[Installed]>>,
+    /// The error reports of all connections, present and past, waiting
+    /// in the callback queue.
+    reports: Arc<Outstanding>,
     /// What the connections did.
     #[cfg(any(test, feature = "bench"))]
     pub(crate) stats: stats::PassiveStats,
@@ -575,11 +604,19 @@ impl Hub {
         let conn = Arc::new(PassiveConn::new(
             info,
             self.states().iter().map(|state| state.kind),
+            self.reports.clone(),
         ));
         let mut conns = self.conns.write();
         conns.push(conn.clone());
         self.count.store(conns.len(), Ordering::Release);
         conn
+    }
+
+    /// The error reports of all connections waiting in the callback queue,
+    /// and their bytes.
+    #[cfg(test)]
+    pub(crate) fn waiting_reports(&self) -> (usize, usize) {
+        (self.reports.count(), self.reports.bytes())
     }
 
     /// The registered connections, in the order they joined.

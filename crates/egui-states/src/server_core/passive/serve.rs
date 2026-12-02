@@ -142,9 +142,9 @@ impl Drop for Cleanup {
             }
         });
         let reports = self.conn.dropped_reports();
-        if reports > 1 {
+        if reports > 0 {
             self.signals.warning(format_args!(
-                "dropped {reports} error reports of the passive client {} in all",
+                "dropped error reports of the passive client {}: {reports} in all",
                 self.conn.info().address()
             ));
         }
@@ -502,9 +502,10 @@ async fn read<S: FrameSource>(
 
 /// Passes an error report of a passive client to the client-message
 /// callbacks, or to the log without one, unless too many of the client's
-/// reports wait there already: then it is dropped, the first time with a
-/// warning, and counted. A report keeps a copy of its own bytes, not the
-/// frame they came in.
+/// reports, or of all passive clients', wait there already: then it is
+/// dropped, the first time with a warning, and counted; the count is
+/// logged when the connection ends. A report keeps a copy of its own
+/// bytes, not the frame they came in.
 fn report(conn: &PassiveConn, signals: &SignalsManager, data: &Bytes) {
     match conn.reserve_report(data.len()) {
         Ok(hold) => {
@@ -512,8 +513,9 @@ fn report(conn: &PassiveConn, signals: &SignalsManager, data: &Bytes) {
             signals.client_message_held(conn.info(), data, Some(hold));
         }
         Err(true) => signals.warning(format_args!(
-            "dropped an error report of the passive client {}: too many of its reports are \
-             still waiting for a callback or the log; later ones are counted",
+            "dropped an error report of the passive client {}: too many reports of it or of \
+             all passive clients are still waiting for a callback or the log; later ones are \
+             counted",
             conn.info().address()
         )),
         Err(false) => {}

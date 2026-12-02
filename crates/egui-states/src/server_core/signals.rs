@@ -76,6 +76,7 @@ impl Outstanding {
         Some(Hold {
             of: self.clone(),
             bytes,
+            also: None,
         })
     }
 
@@ -84,12 +85,29 @@ impl Outstanding {
     pub(crate) fn count(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
+
+    /// The bytes of the changes waiting.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Acquire)
+    }
 }
 
 /// Room reserved in an [`Outstanding`], freed when it is dropped.
 pub(crate) struct Hold {
     of: Arc<Outstanding>,
     bytes: usize,
+    /// Room reserved in another one, freed with this.
+    also: Option<Box<Hold>>,
+}
+
+impl Hold {
+    /// One hold that frees the room of both.
+    pub(crate) fn and(mut self, other: Hold) -> Hold {
+        debug_assert!(self.also.is_none());
+        self.also = Some(Box::new(other));
+        self
+    }
 }
 
 impl Drop for Hold {

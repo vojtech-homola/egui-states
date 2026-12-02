@@ -661,10 +661,13 @@ What a passive client sends is read only for its error reports, which reach
 `on_client_message`, as the active client's do: one callback, or one
 warning without a callback, per report. At most 16 reports of one viewer,
 and 256 KiB of them, wait in the callback queue for the callback or, without
-one, for the log consumer; a report beyond that is dropped, the first with a
-warning, and the number dropped is logged when the connection ends. A viewer
-that reports faster than the callback runs can neither grow the server's
-memory nor hold up the active client's callbacks. A waiting report keeps a
+one, for the log consumer, and at most 64 reports, and 1 MiB, of all viewers
+together, the hub's budget: a waiting report outlives its connection, so
+viewers that reconnect do not each bring a fresh budget. A report must fit
+both; one beyond them is dropped, the first of a connection with a warning,
+and the number dropped is logged when the connection ends. A viewer that
+reports faster than the callback runs can neither grow the server's memory
+nor hold up the active client's callbacks. A waiting report keeps a
 copy of its own bytes, not the frame it came in. Anything else is dropped: the first
 of each kind is logged as a warning naming the client; the rest are only
 counted, and their number is logged once, when the connection ends, so a
