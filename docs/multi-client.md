@@ -119,6 +119,11 @@ write locally while it is away. A refusal as `Full` is retried with a wait,
 like `Busy`. `disconnect()` ends the attempt or connection running when it
 is called, also one still connecting or waiting for approval and also when
 `connect_as` follows at once: the next attempt then asks for the new role.
+A `connect_as` while an attempt or connection runs that no `disconnect`
+ended changes nothing, neither the role nor the next attempt; it decides
+this under the lock that orders it against `disconnect` and against the
+begin and end of an attempt, so a call racing either is one of the two
+orders, never a mix.
 A write checks the role where it is ordered against the server's values, so
 a write racing the passive grant changes nothing either.
 

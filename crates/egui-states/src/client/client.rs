@@ -1018,11 +1018,12 @@ struct ClientInner {
     /// The value of `requested` when the current attempt or connection
     /// began.
     attempt: AtomicU64,
-    /// Orders the user's connect and disconnect calls against the end of an
-    /// attempt: each updates its counter and the connect signal under it,
-    /// so the end of an attempt sees the signal and the counters of the
-    /// same call.
-    requests: Mutex<()>,
+    /// Orders the user's connect and disconnect calls against the begin
+    /// and the end of an attempt: each updates its counter and the connect
+    /// signal under it, so the end of an attempt sees the signal and the
+    /// counters of the same call. Holds whether an attempt or connection
+    /// runs, from `begin_attempt` to `end_attempt`.
+    requests: Mutex<bool>,
     /// Set by `Client::disconnect`, after `disconnects`: it wakes the
     /// receive task of the connection, which then stops reading.
     disconnect_signal: Event,
@@ -1030,6 +1031,10 @@ struct ClientInner {
     /// asks for.
     asked: AtomicU8,
     sender: MessageSender,
+    /// A pause a test arms in `Client::connect_as`, before it decides
+    /// whether the client is busy.
+    #[cfg(test)]
+    connecting: crate::test_support::Pause,
 }
 
 /// How long a shut-down client, or one whose connection ended, keeps writing
@@ -1076,10 +1081,12 @@ impl ClientCore {
             disconnects: AtomicU64::new(0),
             requested: AtomicU64::new(0),
             attempt: AtomicU64::new(0),
-            requests: Mutex::new(()),
+            requests: Mutex::new(false),
             disconnect_signal: Event::new(),
             asked: AtomicU8::new(role_code(Role::Active)),
             sender,
+            #[cfg(test)]
+            connecting: Default::default(),
         };
 
         Self(Arc::new(inner))
@@ -1121,8 +1128,10 @@ impl ClientCore {
     /// Begins an attempt for the last call to `Client::connect`: only a
     /// disconnect after that call ends it.
     fn begin_attempt(&self) {
+        let mut running = self.0.requests.lock();
         let requested = self.0.requested.load(Ordering::Acquire);
         self.0.attempt.store(requested, Ordering::Release);
+        *running = true;
     }
 
     /// Ends a connection attempt or connection: requests to connect made
@@ -1130,7 +1139,8 @@ impl ClientCore {
     /// disconnect that ended it and no disconnect came after it.
     fn end_attempt(&self) {
         let inner = &self.0;
-        let _requests = inner.requests.lock();
+        let mut running = inner.requests.lock();
+        *running = false;
         let requested = inner.requested.load(Ordering::Acquire);
         let pending = requested != inner.attempt.load(Ordering::Acquire)
             && requested == inner.disconnects.load(Ordering::Acquire);
@@ -1321,23 +1331,25 @@ impl Client {
     ///
     /// While connected, or while an attempt runs, a call does nothing, and
     /// the role asked for stays: to change the role, call
-    /// [`Self::disconnect`] first. A call in any other state, also right
-    /// after `disconnect`, sets the role the next attempts ask for.
+    /// [`Self::disconnect`] first. A call at any other time, also right
+    /// after `disconnect` or once an attempt has ended but
+    /// [`Self::get_state`] does not show it yet, sets the role the next
+    /// attempts ask for.
     pub fn connect_as(&self, role: Role) {
         let inner = &self.core().0;
-        let busy = matches!(
-            self.get_state(),
-            ConnectionState::Connected
-                | ConnectionState::Connecting
-                | ConnectionState::WaitingForApproval
-        );
-        if !busy || self.core().disconnect_requested() {
-            inner.asked.store(role_code(role), Ordering::Release);
-            inner.sender.role().ask(role);
+        #[cfg(test)]
+        inner.connecting.pause();
+        // Decided under the lock that orders this call against `disconnect`
+        // and the begin and end of an attempt: a call while an attempt or
+        // connection runs that no disconnect ended changes nothing.
+        let running = inner.requests.lock();
+        if *running && !self.core().disconnect_requested() {
+            return;
         }
+        inner.asked.store(role_code(role), Ordering::Release);
+        inner.sender.role().ask(role);
         // The next attempt is ended only by disconnects after this call; an
         // attempt still running for an earlier call stays cancelled.
-        let _requests = inner.requests.lock();
         let disconnects = inner.disconnects.load(Ordering::Acquire);
         inner.requested.store(disconnects, Ordering::Release);
         inner.connect_signal.set();
@@ -2218,6 +2230,65 @@ mod tests {
             let repeated = |client: &Client| client.connect_as(Role::Passive);
             assert!(!next_attempt_requested(repeated, end), "{end:?}");
         }
+    }
+
+    /// A connection task's core with an attempt that began for an active
+    /// `connect` and reached `state`.
+    fn running_attempt(state: ConnectionState) -> (Client, ClientCore) {
+        let (sender, _rx) = MessageSender::new();
+        let core = ClientCore::new(egui::Context::default(), sender);
+        let client = Client::new(core.clone());
+        client.connect_as(Role::Active);
+        core.0.connect_signal.clear();
+        core.begin_attempt();
+        core.set_state(state);
+        (client, core)
+    }
+
+    /// A `connect_as` that started while the client was connected, and a
+    /// `disconnect` that completed before it decided anything: the
+    /// `connect_as` comes after the `disconnect`, so the next attempt asks
+    /// for its role, never for the old one.
+    #[test]
+    fn a_connect_as_racing_a_disconnect_asks_for_its_role() {
+        let (client, core) = running_attempt(ConnectionState::Connected);
+        core.0.connecting.arm();
+        let connecting = {
+            let client = client.clone();
+            std::thread::spawn(move || client.connect_as(Role::Passive))
+        };
+        core.0.connecting.reached.wait();
+        client.disconnect();
+        core.0.connecting.release.set();
+        connecting.join().unwrap();
+        // The connection closed by the user ends without `end_attempt`.
+        core.disconnected(None, None);
+        assert!(core.0.connect_signal.is_set());
+        assert_eq!(core.asked(), Role::Passive);
+    }
+
+    /// A `connect_as` after an attempt ended, before the connection task
+    /// changed the status, asks for the next attempt, with its role.
+    #[test]
+    fn a_connect_as_right_after_an_attempt_ends_asks_for_its_role() {
+        let (client, core) = running_attempt(ConnectionState::Connecting);
+        core.end_attempt();
+        client.connect_as(Role::Passive);
+        assert!(core.0.connect_signal.is_set());
+        assert_eq!(core.asked(), Role::Passive);
+        assert_eq!(client.role(), Role::Passive);
+    }
+
+    /// A `connect_as` while an attempt runs that no disconnect ended changes
+    /// nothing: neither the role nor the next attempt.
+    #[test]
+    fn a_connect_as_during_an_attempt_changes_nothing() {
+        let (client, core) = running_attempt(ConnectionState::Connecting);
+        client.connect_as(Role::Passive);
+        assert!(!core.0.connect_signal.is_set());
+        assert_eq!(core.asked(), Role::Active);
+        core.end_attempt();
+        assert!(!core.0.connect_signal.is_set());
     }
 
     /// A `connect` repeated while an attempt opens asked for that attempt.
