@@ -280,7 +280,10 @@ the operator leaves must check `client.role`. `on_connect` runs for a passive
 client when it is admitted, not when its first synchronization has been sent.
 The connect and disconnect callbacks run one at a time, in the order the
 clients came and went, also with several callback workers: a client's
-`on_connect` has returned before its `on_disconnect` starts.
+`on_connect` has returned before its `on_disconnect` starts. A passive
+client admitted into the room another one left is announced after that one's
+`on_disconnect`, so the callbacks never show more passive clients than
+`max_passive_clients`.
 `on_client_message` also says which client sent the report. At most 16 reports
 of one passive client (and 256 KiB of them) wait for the callback, or for the
 log without one; the rest are dropped with one warning and counted.

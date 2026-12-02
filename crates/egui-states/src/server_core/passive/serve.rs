@@ -67,6 +67,9 @@ pub(crate) struct Faults {
     pub(crate) fail_runtime: std::sync::atomic::AtomicBool,
     /// The thread panics in its first turn.
     pub(crate) panic_first_turn: std::sync::atomic::AtomicBool,
+    /// Pauses a connection that ends right after it left the hub, before
+    /// its `on_disconnect` is queued.
+    pub(crate) leaving: crate::test_support::Pause,
 }
 
 /// The frames a passive client sends.
@@ -109,17 +112,31 @@ pub(crate) struct Passive<K, S> {
 }
 
 /// Cleans up after a passive thread, however it ends, also when it
-/// panics: the connection leaves the hub, its `on_disconnect` is queued if
-/// its `on_connect` was, and `done` is set, in that order.
+/// panics: the connection leaves the hub and its `on_disconnect` is queued
+/// if its `on_connect` was, as one step for the run loop's admission, then
+/// `done` is set.
+///
+/// A client admitted into the room this connection leaves gets its
+/// `on_connect` queued only after this `on_disconnect`, so the callbacks
+/// never show more passive clients than the server admits.
 struct Cleanup {
     conn: Arc<PassiveConn>,
     hub: Arc<Hub>,
     signals: SignalsManager,
+    #[cfg(test)]
+    faults: Arc<Faults>,
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        self.hub.leave(&self.conn);
+        let announced = self.conn.announced.load(Ordering::Acquire);
+        self.hub.leave_then(&self.conn, || {
+            #[cfg(test)]
+            self.faults.leaving.pause();
+            if announced {
+                self.signals.on_disconnect(self.conn.info());
+            }
+        });
         let reports = self.conn.dropped_reports();
         if reports > 1 {
             self.signals.warning(format_args!(
@@ -134,13 +151,11 @@ impl Drop for Cleanup {
                 self.conn.info().address()
             ));
         }
-        if self.conn.announced.load(Ordering::Acquire) {
-            let info = self.conn.info();
+        if announced {
             self.signals.info(format_args!(
                 "passive client disconnected ({})",
-                info.address()
+                self.conn.info().address()
             ));
-            self.signals.on_disconnect(info);
         }
         self.conn.done.set();
     }
@@ -156,6 +171,8 @@ pub(crate) fn run<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
         conn: passive.conn.clone(),
         hub: passive.hub.clone(),
         signals: passive.signals.clone(),
+        #[cfg(test)]
+        faults: passive.faults.clone(),
     };
     // A connection stopped before its thread ran still gets its close
     // frame: `serve` checks the stop request before its first frame.

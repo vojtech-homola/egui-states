@@ -638,7 +638,12 @@ full socket. Either way a viewer that does not read cannot hold up
 panics; a thread that never started queues neither. The callback workers
 deliver the connect and disconnect events of all clients as one stream, one
 at a time in the order they were queued, so a client's `on_disconnect` never
-runs before or alongside its `on_connect`. The run loop keeps only each
+runs before or alongside its `on_connect`. The guard queues `on_disconnect`
+while it holds the registry's write lock, in the step that removes the
+connection, and the run loop needs that lock to admit a passive client: a
+viewer admitted into the room another one left is announced after that one's
+`on_disconnect`, so the callbacks never show more viewers than the limit
+allows. The run loop keeps only each
 thread's handle and its end event, so what a viewer that left was still owed
 is freed when its thread ends.
 

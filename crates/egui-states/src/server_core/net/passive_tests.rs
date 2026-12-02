@@ -592,6 +592,42 @@ fn a_passive_client_waiting_for_a_storage_lock_can_leave() {
     });
 }
 
+/// A passive client admitted into the room another one leaves gets its
+/// `on_connect` after the `on_disconnect` of the one that left: the
+/// callbacks never show more passive clients than the server admits.
+#[test]
+fn a_viewer_taking_a_freed_slot_is_announced_after_the_one_that_left() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    block_on(async {
+        let faults = Arc::new(SessionFaults::default());
+        let (server, connector) =
+            PassiveServer::start_with(1, None, faults.clone(), |_, _, _| Vec::new());
+        let first = connect_passive(&connector);
+        assert!(until(DEADLINE, || server.recorded.callbacks().len() == 1).await);
+        let gone = server.hub.infos()[0].serial();
+
+        faults.passive.leaving.arm();
+        drop(first);
+        faults.passive.leaving.reached.wait_async().await;
+        assert_eq!(server.hub.count(), 0);
+        let _second = connect_passive(&connector);
+        // The run loop admits the second viewer meanwhile, or waits to.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        faults.passive.leaving.release.set();
+
+        assert!(until(DEADLINE, || server.recorded.callbacks().len() == 3).await);
+        let callbacks = server.recorded.callbacks();
+        assert_eq!(
+            callbacks[..2],
+            [Event_::Connect(gone), Event_::Disconnect(gone)]
+        );
+        assert!(matches!(callbacks[2], Event_::Connect(serial) if serial != gone));
+        server.stop().await;
+    });
+}
+
 /// A passive client gets its role first, then the snapshot of every state.
 #[test]
 fn a_passive_client_gets_its_role_and_the_states() {

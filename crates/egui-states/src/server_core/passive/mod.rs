@@ -625,9 +625,18 @@ impl Hub {
 
     /// Removes `conn`; producers stop marking it.
     pub(crate) fn leave(&self, conn: &Arc<PassiveConn>) {
+        self.leave_then(conn, || {});
+    }
+
+    /// Like [`Self::leave`], and runs `then` before the run loop can admit
+    /// a connection into the room this one leaves: `join` waits for it.
+    /// `then` must take no lock of the hub and run no code of the
+    /// application, which may ask the hub for its clients.
+    pub(crate) fn leave_then(&self, conn: &Arc<PassiveConn>, then: impl FnOnce()) {
         let mut conns = self.conns.write();
         conns.retain(|joined| !Arc::ptr_eq(joined, conn));
         self.count.store(conns.len(), Ordering::Release);
+        then();
     }
 
     /// The number of registered connections.
