@@ -236,7 +236,8 @@ enum Final {
     Echo(u64),
     Value(u64),
     Static(usize, u64),
-    DataLen(usize),
+    /// The data's length and its first byte, which marks the repetition.
+    Data(usize, u8),
     Image(u64),
     Frame(u64),
     Item(usize, u64),
@@ -248,7 +249,9 @@ impl Final {
             Self::Echo(echo) => states.echo.get() == echo,
             Self::Value(value) => states.value.get() == value,
             Self::Static(index, value) => states.statics[index].get() == value,
-            Self::DataLen(len) => states.data.read(|data| data.map(<[u8]>::len)) == Some(len),
+            Self::Data(len, marker) => states
+                .data
+                .read(|data| data.is_some_and(|data| data.len() == len && data[0] == marker)),
             Self::Image(header) => states.image.header() == Some(header),
             Self::Frame(header) => states.frames.header() == Some(header),
             Self::Item(index, value) => states.items.get_item(index) == Some(value),
@@ -347,12 +350,15 @@ impl Bench {
     }
 
     fn data_burst(&mut self) -> Final {
-        self.server.data.set(&[0], false).expect("data");
+        // Every repetition starts with a byte of its own, so a client that
+        // still holds the previous one has not caught up.
+        let marker = self.next() as u8;
+        self.server.data.set(&[marker], false).expect("data");
         let add = vec![0x33; 1024];
         for _ in 0..DATA_ADDS {
             self.server.data.add(&add, false).expect("data add");
         }
-        Final::DataLen(1 + DATA_ADDS * 1024)
+        Final::Data(1 + DATA_ADDS * 1024, marker)
     }
 
     fn update_stream(&mut self) -> Final {
