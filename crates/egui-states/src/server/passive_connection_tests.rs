@@ -610,6 +610,50 @@ fn connect_as_after_disconnect_replaces_an_attempt_waiting_for_approval() {
     }
 }
 
+/// `disconnect`, `connect_as` and `disconnect` again while an attempt waits
+/// for approval end with the client not connected: the `connect_as` is
+/// withdrawn, so no second attempt reaches the server.
+///
+/// The client usually notices the disconnect before the refusal; the unit
+/// test `a_final_disconnect_withdraws_a_connect_made_while_an_attempt_ends`
+/// in `client.rs` covers both orders.
+#[test]
+fn a_final_disconnect_withdraws_a_connect_as_during_approval() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    let served = serve(ServerOptions::new(), 1);
+    let (asked_sender, asked) = mpsc::channel::<(Role, mpsc::Sender<bool>)>();
+    let asked_sender = Mutex::new(asked_sender);
+    let _decide = served.server.on_connect_request(move |request| {
+        let (answer_sender, answer) = mpsc::channel();
+        let _ = asked_sender.lock().send((request.role(), answer_sender));
+        answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+    });
+    let (_state, client) =
+        ClientBuilder::<ViewerState>::new(egui::Context::default(), served.port).build();
+    client.connect_as(Role::Active);
+    let (_, answer) = asked.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait("waiting for approval", || {
+        client.get_state() == ConnectionState::WaitingForApproval
+    });
+
+    client.disconnect();
+    client.connect_as(Role::Passive);
+    client.disconnect();
+    answer.send(false).unwrap();
+    wait("not connected", || {
+        client.get_state() == ConnectionState::NotConnected
+    });
+    if let Ok((role, answer)) = asked.recv_timeout(Duration::from_millis(500)) {
+        let _ = answer.send(false);
+        panic!("a withdrawn connect reached the server asking for {role:?}");
+    }
+    assert_eq!(client.get_state(), ConnectionState::NotConnected);
+    assert!(served.server.clients().is_empty());
+    served.server.stop();
+}
+
 /// A client of one server is never taken for a client of another: their
 /// infos differ, and naming one server's client to the other disconnects
 /// nobody.

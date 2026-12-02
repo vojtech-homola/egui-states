@@ -13,7 +13,7 @@ use std::time::Duration;
 use egui::Context;
 use futures_util::FutureExt;
 use futures_util::future::{AbortHandle, Abortable, Either, select};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::LOG_TARGET;
@@ -1018,6 +1018,11 @@ struct ClientInner {
     /// The value of `requested` when the current attempt or connection
     /// began.
     attempt: AtomicU64,
+    /// Orders the user's connect and disconnect calls against the end of an
+    /// attempt: each updates its counter and the connect signal under it,
+    /// so the end of an attempt sees the signal and the counters of the
+    /// same call.
+    requests: Mutex<()>,
     /// Set by `Client::disconnect`, after `disconnects`: it wakes the
     /// receive task of the connection, which then stops reading.
     disconnect_signal: Event,
@@ -1071,6 +1076,7 @@ impl ClientCore {
             disconnects: AtomicU64::new(0),
             requested: AtomicU64::new(0),
             attempt: AtomicU64::new(0),
+            requests: Mutex::new(()),
             disconnect_signal: Event::new(),
             asked: AtomicU8::new(role_code(Role::Active)),
             sender,
@@ -1121,13 +1127,17 @@ impl ClientCore {
 
     /// Ends a connection attempt or connection: requests to connect made
     /// during it do not start another attempt, unless one came after a
-    /// disconnect that ended it.
+    /// disconnect that ended it and no disconnect came after it.
     fn end_attempt(&self) {
-        self.0.connect_signal.clear();
-        // A connect after the disconnect asks for the next attempt; read
-        // after the clear, so one made meanwhile is not lost either way.
-        if self.0.requested.load(Ordering::Acquire) != self.0.attempt.load(Ordering::Acquire) {
-            self.0.connect_signal.set();
+        let inner = &self.0;
+        let _requests = inner.requests.lock();
+        let requested = inner.requested.load(Ordering::Acquire);
+        let pending = requested != inner.attempt.load(Ordering::Acquire)
+            && requested == inner.disconnects.load(Ordering::Acquire);
+        if pending {
+            inner.connect_signal.set();
+        } else {
+            inner.connect_signal.clear();
         }
     }
 
@@ -1327,6 +1337,7 @@ impl Client {
         }
         // The next attempt is ended only by disconnects after this call; an
         // attempt still running for an earlier call stays cancelled.
+        let _requests = inner.requests.lock();
         let disconnects = inner.disconnects.load(Ordering::Acquire);
         inner.requested.store(disconnects, Ordering::Release);
         inner.connect_signal.set();
@@ -1359,10 +1370,14 @@ impl Client {
     /// second on native targets.
     pub fn disconnect(&self) {
         let inner = &self.core().0;
-        inner.disconnects.fetch_add(1, Ordering::AcqRel);
-        // An earlier `connect` that no attempt has taken yet is withdrawn:
-        // left set, it would connect again right after this disconnect.
-        inner.connect_signal.clear();
+        {
+            let _requests = inner.requests.lock();
+            inner.disconnects.fetch_add(1, Ordering::AcqRel);
+            // An earlier `connect` that no attempt has taken yet is
+            // withdrawn: left set, it would connect again right after this
+            // disconnect.
+            inner.connect_signal.clear();
+        }
         inner.disconnect_signal.set();
         inner.sender.close();
     }
@@ -2141,6 +2156,68 @@ mod tests {
         assert_eq!(client.core().asked(), Role::Active);
         assert_eq!(client.role(), Role::Passive, "the grant was replaced");
         client.disconnect();
+    }
+
+    /// How an attempt waiting for approval ends.
+    #[derive(Clone, Copy, Debug)]
+    enum AttemptEnd {
+        /// The client noticed the user's disconnect first.
+        Cancelled,
+        /// The server's refusal came first.
+        Refused,
+    }
+
+    /// Runs the connection task's steps for an attempt waiting for
+    /// approval, with the user's calls `calls` made while it waits, and ends
+    /// the attempt by `end`. Returns whether a next attempt was requested.
+    fn next_attempt_requested(calls: impl FnOnce(&Client), end: AttemptEnd) -> bool {
+        let (sender, mut rx) = MessageSender::new();
+        let core = ClientCore::new(egui::Context::default(), sender);
+        let client = Client::new(core.clone());
+        client.connect_as(Role::Active);
+        assert!(core.0.connect_signal.is_set());
+        core.0.connect_signal.clear();
+        core.begin_attempt();
+        core.set_state(ConnectionState::WaitingForApproval);
+
+        calls(&client);
+        match end {
+            AttemptEnd::Cancelled => {
+                core.end_attempt();
+                core.set_state(ConnectionState::NotConnected);
+            }
+            AttemptEnd::Refused => {
+                let error = "refused".to_string();
+                let next =
+                    Retry::new(None).attempt_failed(&mut rx, &core, CloseReason::Refused, error);
+                assert_eq!(next, None);
+            }
+        }
+        core.0.connect_signal.is_set()
+    }
+
+    /// A final `disconnect` withdraws a `connect_as` made after an earlier
+    /// `disconnect`, however the waiting attempt ends; without the final
+    /// `disconnect` the `connect_as` asks for the next attempt.
+    #[test]
+    fn a_final_disconnect_withdraws_a_connect_made_while_an_attempt_ends() {
+        for end in [AttemptEnd::Cancelled, AttemptEnd::Refused] {
+            let withdrawn = |client: &Client| {
+                client.disconnect();
+                client.connect_as(Role::Passive);
+                client.disconnect();
+            };
+            assert!(!next_attempt_requested(withdrawn, end), "{end:?}");
+
+            let kept = |client: &Client| {
+                client.disconnect();
+                client.connect_as(Role::Passive);
+            };
+            assert!(next_attempt_requested(kept, end), "{end:?}");
+
+            let repeated = |client: &Client| client.connect_as(Role::Passive);
+            assert!(!next_attempt_requested(repeated, end), "{end:?}");
+        }
     }
 
     /// A `connect` repeated while an attempt opens asked for that attempt.
