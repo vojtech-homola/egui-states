@@ -1,3 +1,4 @@
+use std::collections::hash_map;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -556,7 +557,8 @@ impl Data {
 // DataMulti --------------------------------------------------
 struct MultiStorage {
     values: NoHashMap<u32, Stored>,
-    /// The sizes of `values` together.
+    /// The sizes of `values` together, kept only when the state has a
+    /// mirror (`Mirror::exists`): only its keyed marks need it.
     total: usize,
 }
 
@@ -632,7 +634,9 @@ impl DataMulti {
         let lock = self.scheduler.lock(index);
         let mut w = self.storage.write();
         let removed = w.values.remove(&index);
-        if let Some(value) = &removed {
+        if let Some(value) = &removed
+            && self.mirror.exists()
+        {
             w.total -= value.size();
             let size = KeyedSize {
                 key: 0,
@@ -697,29 +701,31 @@ impl DataMulti {
             false => None,
         };
 
+        let tracked = self.mirror.exists();
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
             let MultiStorage { values, total } = &mut *w;
-            let before = values.get(&index).map_or(0, Stored::size);
-            let value = match values.get_mut(&index) {
-                Some(value) => {
+            let (before, value) = match values.entry(index) {
+                hash_map::Entry::Occupied(entry) => {
+                    let value = entry.into_mut();
+                    let before = if tracked { value.size() } else { 0 };
                     value.set(slice, elements, header);
-                    value
+                    (before, value)
                 }
-                None => {
+                hash_map::Entry::Vacant(entry) => {
                     self.header_type.require(
                         &self.name,
                         header,
                         format_args!("to create index {index}"),
                     )?;
-                    values
-                        .entry(index)
-                        .or_insert(Stored::new(slice, elements, header))
+                    (0, entry.insert(Stored::new(slice, elements, header)))
                 }
             };
-            let size = sized(total, before, value.size(), values.len());
-            self.mirror.base_key(index, shared.as_ref(), size);
+            if tracked {
+                let size = sized(total, before, value.size(), values.len());
+                self.mirror.base_key(index, shared.as_ref(), size);
+            }
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -756,18 +762,21 @@ impl DataMulti {
             false => None,
         };
 
+        let tracked = self.mirror.exists();
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
             let MultiStorage { values, total } = &mut *w;
             let keys = values.len();
             let value = values.get_mut(&index).ok_or_else(|| missing_key(index))?;
-            let before = value.size();
+            let before = if tracked { value.size() } else { 0 };
             value.bytes.extend_from_slice(slice);
             value.count += elements;
             value.store_header(header);
-            let size = sized(total, before, value.size(), keys);
-            self.mirror.update_key(index, shared.as_ref(), size);
+            if tracked {
+                let size = sized(total, before, value.size(), keys);
+                self.mirror.update_key(index, shared.as_ref(), size);
+            }
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -810,6 +819,7 @@ impl DataMulti {
             false => None,
         };
 
+        let tracked = self.mirror.exists();
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
@@ -825,12 +835,14 @@ impl DataMulti {
                     index, data_index, elements, value.count
                 ).into());
             }
-            let before = value.size();
+            let before = if tracked { value.size() } else { 0 };
             let byte_index = data_index * self.item_size;
             value.bytes[byte_index..byte_index + slice.len()].copy_from_slice(slice);
             value.store_header(header);
-            let size = sized(total, before, value.size(), keys);
-            self.mirror.update_key(index, shared.as_ref(), size);
+            if tracked {
+                let size = sized(total, before, value.size(), keys);
+                self.mirror.update_key(index, shared.as_ref(), size);
+            }
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -870,6 +882,7 @@ impl DataMulti {
             false => None,
         };
 
+        let tracked = self.mirror.exists();
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
@@ -885,15 +898,17 @@ impl DataMulti {
                     index, data_index, size, value.count
                 ).into());
             }
-            let before = value.size();
+            let before = if tracked { value.size() } else { 0 };
             let byte_index = data_index * self.item_size;
             value
                 .bytes
                 .drain(byte_index..byte_index + size * self.item_size);
             value.count -= size;
             value.store_header(header);
-            let sizes = sized(total, before, value.size(), keys);
-            self.mirror.update_key(index, shared.as_ref(), sizes);
+            if tracked {
+                let sizes = sized(total, before, value.size(), keys);
+                self.mirror.update_key(index, shared.as_ref(), sizes);
+            }
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -917,12 +932,15 @@ impl DataMulti {
         let MultiStorage { values, total } = &mut *w;
         let keys = values.len();
         let value = values.get_mut(&index).ok_or_else(|| missing_key(index))?;
-        let before = value.size();
+        let tracked = self.mirror.exists();
+        let before = if tracked { value.size() } else { 0 };
         value.bytes.clear();
         value.count = 0;
         value.store_header(header);
-        let size = sized(total, before, value.size(), keys);
-        self.mirror.full_key(index, size);
+        if tracked {
+            let size = sized(total, before, value.size(), keys);
+            self.mirror.full_key(index, size);
+        }
 
         // Not acknowledged by the client: queued at once.
         if let Some(generation) = self.scheduler.sendable() {
@@ -960,10 +978,13 @@ impl DataMulti {
         let MultiStorage { values, total } = &mut *w;
         let keys = values.len();
         let value = values.get_mut(&index).ok_or_else(|| missing_key(index))?;
-        let before = value.size();
+        let tracked = self.mirror.exists();
+        let before = if tracked { value.size() } else { 0 };
         value.store_header(Some(header));
-        let size = sized(total, before, value.size(), keys);
-        self.mirror.update_key(index, shared.as_ref(), size);
+        if tracked {
+            let size = sized(total, before, value.size(), keys);
+            self.mirror.update_key(index, shared.as_ref(), size);
+        }
 
         if let Some(generation) = self.scheduler.sendable()
             && let Some(bytes) = self.header_type.bytes(header)

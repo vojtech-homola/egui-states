@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{VecDeque, hash_map};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -27,7 +27,8 @@ use crate::server_core::transfer::Messages;
 
 struct ImageMultiInner {
     images: NoHashMap<u32, StoredImage>,
-    /// The encoded sizes of `images` together.
+    /// The encoded sizes of `images` together, kept only when the state has
+    /// a mirror (`Mirror::exists`): only its keyed marks need it.
     total: usize,
 }
 
@@ -142,22 +143,31 @@ impl ImageMulti {
             _ => None,
         };
         let (shared, to_send) = shared_set(wants, to_send);
+        let tracked = self.mirror.exists();
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        if !inner.images.contains_key(&index) {
-            self.require_header(index, header)?;
-        }
         let ImageMultiInner { images, total } = &mut *inner;
-        let before = images.get(&index).map_or(0, StoredImage::encoded_size);
-        let stored = images.entry(index).or_insert_with(StoredImage::empty);
+        let mut keys = images.len();
+        let (before, stored) = match images.entry(index) {
+            hash_map::Entry::Occupied(entry) => {
+                let stored = entry.into_mut();
+                (if tracked { stored.encoded_size() } else { 0 }, stored)
+            }
+            hash_map::Entry::Vacant(entry) => {
+                self.require_header(index, header)?;
+                keys += 1;
+                (0, entry.insert(StoredImage::empty()))
+            }
+        };
         stored.set(&image);
         stored.store_header(header);
-        let size = sized(total, before, stored.encoded_size(), images.len());
-        self.mirror.base_key(index, shared.as_ref(), size);
+        if tracked {
+            let size = sized(total, before, stored.encoded_size(), keys);
+            self.mirror.base_key(index, shared.as_ref(), size);
+        }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
-        let stored = &inner.images[&index];
         let to_send = match (to_send, &shared) {
             (Some(messages), _) => {
                 drop(inner);
@@ -202,22 +212,31 @@ impl ImageMulti {
             _ => None,
         };
         let (shared, to_send) = shared_set(wants, to_send);
+        let tracked = self.mirror.exists();
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        if !inner.images.contains_key(&index) {
-            self.require_header(index, header)?;
-        }
         let ImageMultiInner { images, total } = &mut *inner;
-        let before = images.get(&index).map_or(0, StoredImage::encoded_size);
-        let stored = images.entry(index).or_insert_with(StoredImage::empty);
+        let mut keys = images.len();
+        let (before, stored) = match images.entry(index) {
+            hash_map::Entry::Occupied(entry) => {
+                let stored = entry.into_mut();
+                (if tracked { stored.encoded_size() } else { 0 }, stored)
+            }
+            hash_map::Entry::Vacant(entry) => {
+                self.require_header(index, header)?;
+                keys += 1;
+                (0, entry.insert(StoredImage::empty()))
+            }
+        };
         stored.fill(size, fill);
         stored.store_header(header);
-        let sizes = sized(total, before, stored.encoded_size(), images.len());
-        self.mirror.base_key(index, shared.as_ref(), sizes);
+        if tracked {
+            let sizes = sized(total, before, stored.encoded_size(), keys);
+            self.mirror.base_key(index, shared.as_ref(), sizes);
+        }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
-        let stored = &inner.images[&index];
         let to_send = match (to_send, &shared) {
             (Some(messages), _) => {
                 drop(inner);
@@ -276,16 +295,18 @@ impl ImageMulti {
         if !stored.contains(origin, image.size) {
             return Err(format!("ImageMulti index {} update exceeds bounds", index).into());
         }
-        let before = stored.encoded_size();
+        let tracked = self.mirror.exists();
+        let before = if tracked { stored.encoded_size() } else { 0 };
         // Widens the stored image first when the update has more channels.
         stored.update(&image, origin);
         stored.store_header(header);
-        let size = sized(total, before, stored.encoded_size(), keys);
-        self.mirror.update_key(index, shared.as_ref(), size);
+        if tracked {
+            let size = sized(total, before, stored.encoded_size(), keys);
+            self.mirror.update_key(index, shared.as_ref(), size);
+        }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
-        let stored = &inner.images[&index];
         let to_send = match to_send {
             Some(messages) => {
                 drop(inner);
@@ -332,10 +353,13 @@ impl ImageMulti {
         let stored = images
             .get_mut(&index)
             .ok_or_else(|| CoreError::from("ImageMulti index not found."))?;
-        let before = stored.encoded_size();
+        let tracked = self.mirror.exists();
+        let before = if tracked { stored.encoded_size() } else { 0 };
         stored.store_header(Some(header));
-        let size = sized(total, before, stored.encoded_size(), keys);
-        self.mirror.update_key(index, shared.as_ref(), size);
+        if tracked {
+            let size = sized(total, before, stored.encoded_size(), keys);
+            self.mirror.update_key(index, shared.as_ref(), size);
+        }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
@@ -355,9 +379,11 @@ impl ImageMulti {
         let Some(removed) = inner.images.remove(&index) else {
             return Ok(());
         };
-        let ImageMultiInner { images, total } = &mut *inner;
-        let size = sized(total, removed.encoded_size(), 0, images.len());
-        self.mirror.full_key(index, size);
+        if self.mirror.exists() {
+            let ImageMultiInner { images, total } = &mut *inner;
+            let size = sized(total, removed.encoded_size(), 0, images.len());
+            self.mirror.full_key(index, size);
+        }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
