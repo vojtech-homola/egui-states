@@ -174,7 +174,7 @@ impl StateServer {
                 callbacks: CallbackRegistry::new(),
                 names: Mutex::new(
                     [
-                        (ON_CONNECT_ID, "server event on_connect", true),
+                        (ON_CONNECT_ID, "server event on_connect", false),
                         (ON_DISCONNECT_ID, "server event on_disconnect", false),
                         (CLIENT_MESSAGE_ID, "server event on_client_message", true),
                         (
