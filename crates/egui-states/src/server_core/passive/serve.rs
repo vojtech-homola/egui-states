@@ -50,6 +50,15 @@ pub(crate) const PASSIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// active client's bursts with three viewers kept up only in some runs.
 const LINGER: Duration = Duration::from_millis(2);
 
+/// How long the thread of a passive connection waits before it tries again
+/// a storage lock that was not free.
+///
+/// Meanwhile its runtime reads the socket, so the thread notices a client
+/// that leaves, and sends the pings. A reader of a storage, such as a read
+/// callback, can hold it for long, with a producer waiting behind it, and
+/// the thread behind that producer.
+const RETRY: Duration = Duration::from_millis(5);
+
 /// Faults a test injects into a passive thread.
 #[cfg(test)]
 #[derive(Default)]
@@ -254,16 +263,22 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
     // The last turn had work: look again after `LINGER` before waiting for
     // a wake-up.
     let mut linger = false;
+    // A storage lock was not free in the last turn: the next turn comes
+    // after `RETRY`, not at once.
+    let mut blocked = false;
     let mut pings = heartbeat::pings(heartbeat);
     activity.touch();
 
     let ending = loop {
-        let work = !pending.is_empty() || conn.any_dirty() || conn.has_repaint();
+        // What can be sent now: a pending frame, or a turn, unless the last
+        // one waits for a storage lock.
+        let work = !pending.is_empty() || (!blocked && (conn.any_dirty() || conn.has_repaint()));
         // The stop request and a due ping go first, before every frame; a
         // ping waits for one frame after the previous ping when there is
         // work, and the heartbeat watches every send meanwhile. The wake-up
         // only ends a wait for work; after a turn with work the thread
-        // lingers instead (`LINGER`), raced against the same stop and ping.
+        // lingers instead (`LINGER`), and after a turn that found a storage
+        // lock taken it waits `RETRY`, raced against the same stop and ping.
         tokio::select! {
             biased;
             () = conn.stop.wait_async() => break Ending::Between,
@@ -292,11 +307,15 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
                 }
             }
             () = std::future::ready(()), if work => {}
-            () = tokio::time::sleep(LINGER), if linger => {
+            () = tokio::time::sleep(RETRY), if blocked => {
+                (blocked, linger) = (false, false);
+                continue;
+            }
+            () = tokio::time::sleep(LINGER), if linger && !blocked => {
                 linger = false;
                 continue;
             }
-            () = conn.woken(), if !linger => continue,
+            () = conn.woken(), if !linger && !blocked => continue,
         }
 
         if pending.is_empty() {
@@ -305,11 +324,12 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
                 panic!("injected panic in the first turn of a passive thread");
             }
             match turns.build(&conn, &hub) {
-                Ok(frames) => {
+                Ok((frames, waits)) => {
                     #[cfg(any(test, feature = "bench"))]
                     hub.stats
                         .in_flight(frames.iter().map(Bytes::len).sum::<usize>());
                     linger = !frames.is_empty();
+                    blocked = waits;
                     pending = frames;
                 }
                 Err(()) => {
@@ -360,13 +380,11 @@ struct Turns {
 
 impl Turns {
     /// Builds the frames of one turn: every owed small state, one unit of
-    /// one bulk state, and a pending repaint.
-    fn build(&mut self, conn: &PassiveConn, hub: &Hub) -> Result<VecDeque<Bytes>, ()> {
+    /// one bulk state, and a pending repaint; and whether a state stayed
+    /// owed because its storage lock was not free.
+    fn build(&mut self, conn: &PassiveConn, hub: &Hub) -> Result<(VecDeque<Bytes>, bool), ()> {
         let states = hub.states();
-        let mut turn = Turn {
-            stop: Some(conn.stop.clone()),
-            ..Turn::default()
-        };
+        let mut turn = Turn::default();
         for (index, state) in states.iter().enumerate() {
             if state.class == Class::Small {
                 take(conn, states, index, &mut turn)?;
@@ -382,7 +400,7 @@ impl Turns {
         }
         #[cfg(any(test, feature = "bench"))]
         hub.stats.snapshots(turn.snapshots);
-        Ok(frames::frames(turn.messages))
+        Ok((frames::frames(turn.messages), turn.blocked))
     }
 
     /// The bulk state to take one unit of: on every `STARVATION_GUARD`-th

@@ -500,6 +500,98 @@ fn stop_returns_while_a_passive_thread_waits_for_a_storage_lock() {
     });
 }
 
+/// A passive thread whose snapshot waits for a storage lock, behind a
+/// producer that waits behind a reader, still serves its connection: it
+/// pings its client, and when the client leaves, the connection leaves the
+/// hub and another viewer takes its place, all before the reader lets go.
+#[test]
+fn a_passive_client_waiting_for_a_storage_lock_can_leave() {
+    if crate::test_support::isolated() {
+        return;
+    }
+    block_on(async {
+        let data = Arc::new(parking_lot::Mutex::new(None));
+        let kept = data.clone();
+        let (server, connector) =
+            PassiveServer::start(1, Some(HEARTBEAT), move |hub, sender, c| {
+                let data = data_state(hub, sender, c, 16);
+                *kept.lock() = Some(data.clone());
+                vec![(
+                    data as Arc<dyn crate::server_core::passive::PassiveSync>,
+                    Class::Bulk,
+                )]
+            });
+        let data = data.lock().clone().unwrap();
+        let (reading, done) = (Event::new(), Event::new());
+        let reader = {
+            let (data, reading, done) = (data.clone(), reading.clone(), done.clone());
+            std::thread::spawn(move || {
+                let _storage = data.storage.read();
+                reading.set();
+                done.wait();
+            })
+        };
+        reading.wait_async().await;
+        let producer = {
+            let data = data.clone();
+            std::thread::spawn(move || {
+                let bytes = [5u8; 16];
+                let slice = DataSlice {
+                    bytes: &bytes,
+                    data_type: DataType::U8,
+                    header: None,
+                };
+                data.set(slice, false).unwrap();
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut client = connect_passive(&connector);
+        assert!(until(DEADLINE, || server.hub.count() == 1).await);
+        let first = server.hub.conns()[0].info().serial();
+
+        // The role, then pings: the snapshot of the state is still owed.
+        let mut pings = 0;
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        while pings < 2 {
+            let frame = tokio::time::timeout_at(deadline, client.frames.recv()).await;
+            match frame.expect("no ping while the snapshot waits") {
+                Some(Outgoing::Ping) => {
+                    pings += 1;
+                    let _ = client.send.send(Incoming::KeepAlive);
+                }
+                Some(Outgoing::Binary(frame)) => assert!(
+                    headers(&frame)
+                        .iter()
+                        .all(|header| !matches!(header, ServerHeader::Data(..))),
+                    "a snapshot was built under a held storage lock"
+                ),
+                None => panic!("the connection ended"),
+            }
+        }
+
+        drop(client);
+        assert!(
+            until(DEADLINE, || server.hub.count() == 0).await,
+            "the departed viewer is still listed"
+        );
+        let _again = connect_passive(&connector);
+        assert!(
+            until(DEADLINE, || {
+                let conns = server.hub.conns();
+                conns.len() == 1 && conns[0].info().serial() != first
+            })
+            .await,
+            "no other viewer took the slot"
+        );
+        assert!(!producer.is_finished(), "the reader let go");
+
+        done.set();
+        reader.join().unwrap();
+        producer.join().unwrap();
+        server.stop().await;
+    });
+}
+
 /// A passive client gets its role first, then the snapshot of every state.
 #[test]
 fn a_passive_client_gets_its_role_and_the_states() {

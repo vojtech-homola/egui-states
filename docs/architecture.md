@@ -602,11 +602,13 @@ storage lock, and passive code takes no lock of the scheduler, so a passive
 client never waits for the active client's acknowledgements. Debug builds
 assert that no entry is held when a storage lock is taken. Every snapshot,
 the cache of a take state's new round included, is built with the entry
-released. A passive thread waits for a storage lock in steps of 10 ms and
-gives up once its connection is stopped, leaving the unit owed: a read
-callback that holds the storage, with a producer queued behind it and the
-thread behind the producer, may itself stop the server, which joins the
-thread.
+released. A passive thread tries a storage lock for 1 ms; when it is not
+free, the unit stays owed, the turn goes on with the other states, and the
+thread tries again after 5 ms. A read callback can hold the storage for
+long, with a producer queued behind it and the thread behind the producer;
+meanwhile the thread still reads its socket, so a viewer that leaves frees
+its slot, it still sends its pings, and a stop of the server, which joins the
+thread, does not wait for the callback.
 
 A passive thread sends one frame per turn of its loop and checks before every
 frame whether it should stop and whether a ping is due, so a long snapshot

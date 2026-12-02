@@ -9,23 +9,25 @@
 //! under the storage lock. The entry mutex, which every producer of every
 //! state touches, is never held during a copy.
 //!
-//! The wait for a storage lock gives up once the connection is stopped, and
-//! the unit stays owed. A reader of the storage, such as a read callback,
-//! may hold it while a producer waits behind it, and this thread behind the
-//! producer; if that reader stops the server, the stop joins this thread.
+//! A storage lock is tried for a short time only. When it is not free the
+//! unit stays owed, the turn goes on with the other states, and the thread
+//! tries again after a short asynchronous wait, during which its runtime
+//! reads the socket and sends the pings: a reader of the storage, such as a
+//! read callback, may hold it for long while a producer waits behind it,
+//! and this thread behind the producer, and meanwhile the client may leave
+//! or the server stop, which joins this thread.
 
 use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::event::Event;
 use crate::server_core::passive::entry::{Entry, Whole};
 use crate::server_core::passive::{EntryCell, Update, assert_no_entry_lock};
 use crate::server_core::transfer::Messages;
 
-/// How long a passive thread waits for a storage lock before it checks
-/// whether its connection was stopped.
-const LOCK_STEP: Duration = Duration::from_millis(10);
+/// How long a passive thread tries a storage lock before it leaves the
+/// unit owed for a later turn.
+const LOCK_STEP: Duration = Duration::from_millis(1);
 
 /// The messages of one turn of a passive connection.
 #[derive(Default)]
@@ -34,9 +36,8 @@ pub(crate) struct Turn {
     pub(crate) messages: Vec<(Bytes, bool)>,
     /// The units built from a state's storage.
     pub(crate) snapshots: usize,
-    /// The stop request of the connection; a wait for a storage lock gives
-    /// up once it is set. Without it the wait does not end.
-    pub(crate) stop: Option<Event>,
+    /// A storage lock was not free: a unit stays owed for a later turn.
+    pub(crate) blocked: bool,
 }
 
 impl Turn {
@@ -56,26 +57,22 @@ impl Turn {
     }
 
     /// Locks a state's storage with `lock`, which tries for at most the
-    /// time it is given; `None` once the connection is stopped.
-    fn storage<G>(&self, mut lock: impl FnMut(Duration) -> Option<G>) -> Option<G> {
-        loop {
-            if let Some(guard) = lock(LOCK_STEP) {
-                return Some(guard);
-            }
-            if self.stop.as_ref().is_some_and(Event::is_set) {
-                return None;
-            }
-        }
+    /// time it is given; `None`, and the turn is blocked, when the lock was
+    /// not free meanwhile.
+    fn storage<G>(&mut self, lock: impl FnOnce(Duration) -> Option<G>) -> Option<G> {
+        let guard = lock(LOCK_STEP);
+        self.blocked |= guard.is_none();
+        guard
     }
 }
 
 /// [`PassiveSync::take`](super::PassiveSync::take) of a state sent as a
 /// whole: its base and queue, or when it is flagged the snapshot `build`
 /// makes of the storage `lock` locks. Returns that the entry is still owed
-/// when the connection was stopped while it waited for the storage.
+/// when the storage was not free.
 pub(crate) fn take_whole<G>(
     entry: &EntryCell,
-    lock: impl FnMut(Duration) -> Option<G>,
+    lock: impl FnOnce(Duration) -> Option<G>,
     build: impl FnOnce(&G) -> Result<Messages, ()>,
     out: &mut Turn,
 ) -> Result<bool, ()> {
@@ -89,7 +86,7 @@ pub(crate) fn take_whole<G>(
 /// for the encoding.
 pub(crate) fn take_whole_captured<G, C>(
     entry: &EntryCell,
-    lock: impl FnMut(Duration) -> Option<G>,
+    lock: impl FnOnce(Duration) -> Option<G>,
     capture: impl FnOnce(&G) -> C,
     build: impl FnOnce(C) -> Result<Messages, ()>,
     out: &mut Turn,
@@ -138,7 +135,7 @@ pub(crate) fn take_whole_captured<G, C>(
 /// flagged the messages `key` builds, its content or its removal.
 pub(crate) fn take_keyed<G>(
     entry: &EntryCell,
-    lock: impl FnMut(Duration) -> Option<G>,
+    lock: impl FnOnce(Duration) -> Option<G>,
     keys: impl FnOnce(&G) -> Vec<u32>,
     reset: impl FnOnce() -> Result<Messages, ()>,
     key: impl FnOnce(&G, u32) -> Result<Messages, ()>,
@@ -206,7 +203,7 @@ pub(crate) fn take_keyed<G>(
 /// cached.
 pub(crate) fn take_takes<S>(
     entry: &EntryCell,
-    lock: impl FnMut(Duration) -> Option<S>,
+    lock: impl FnOnce(Duration) -> Option<S>,
     round: impl FnOnce(&S) -> Result<(Messages, Vec<u32>), ()>,
     key: impl FnOnce(&S, u32) -> Result<Messages, ()>,
     all: bool,
