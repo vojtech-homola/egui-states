@@ -484,6 +484,22 @@ fn stop_ends_every_client_and_a_restart_starts_empty() {
     }
     let served = serve(ServerOptions::new(), 2);
     let callbacks = Callbacks::record(&served.server);
+    // Content every client shows once its first synchronization arrived;
+    // the image is the last state a viewer's thread sends. A stop while a
+    // viewer's thread is still writing a frame drops its socket, which the
+    // client reports as `ConnectionLost`.
+    served.value.set(7).unwrap();
+    let pixels = [9u8; 4];
+    served
+        .image
+        .set_with_header(
+            &pixels,
+            [1, 1],
+            crate::server::ImageFormat::ColorAlpha,
+            &11,
+            false,
+        )
+        .unwrap();
     let clients = [
         connect(served.port, Role::Active, "operator"),
         connect(served.port, Role::Passive, "viewer 1"),
@@ -491,6 +507,12 @@ fn stop_ends_every_client_and_a_restart_starts_empty() {
     ];
     for _ in 0..3 {
         assert_eq!(callbacks.next().0, "connect");
+    }
+    for (state, client) in &clients {
+        wait("the first synchronization", || {
+            state.value.get() == 7 && state.image.header() == Some(11)
+        });
+        assert_eq!(client.get_state(), ConnectionState::Connected);
     }
     let started = Instant::now();
     served.server.stop();
