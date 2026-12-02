@@ -664,18 +664,28 @@ ui.add_enabled_ui(client.role() == Role::Active, |ui| {
 ```
 
 A viewer receives every state the active client receives: values, statics,
-collections, data, images and takes. On a link that keeps up it follows the
-active client up to about 2 ms behind: it gets every change made more than
-2 ms after the previous one, and of a faster burst the newest content every
-2 ms, always ending on the final one; every take arrives. The server
-encodes each change once and
-shares the bytes between the active client and the viewers (a single-item
-change of a collection is copied once for the viewers). When the server
-changes a state faster than a viewer reads, the viewer skips to the newest
-content instead of falling behind, and a viewer never holds up the active
-client. Takes reach viewers in order but only best effort: a viewer that
-falls far behind keeps the newest 16 of a state and then gets the cached
-ones again. A slow viewer costs the server memory of up to about three times
+collections, data, images and takes. Its thread sends the first change after
+a quiet time at once. After a turn that sent something it starts the next
+turn at once when more is already waiting, and otherwise looks again 2 ms
+later instead of waiting to be woken, so the changes of a burst go out
+together: of a state sent as a whole a viewer may see the newest content
+instead of every intermediate one, always ending on the final one, while
+partial updates are queued and arrive in order. The server encodes a bulk
+set, a partial update, a take or a take's removal or reset once and shares
+the bytes between the active client and the viewers; a single-item change
+of a collection is copied once for all viewers; a `Value`, a `Static` and a
+whole `VecState` or `MapState` set are encoded by each viewer's thread from
+a snapshot of the state. When the server changes a state faster than a
+viewer reads, the viewer skips to the newest content instead of falling
+behind, and a viewer never holds up the active client. Takes reach viewers
+in order but only best effort: a take state keeps the newest 16 takes for a
+viewer, and at most 64 MiB of them, and drops the oldest beyond that, and the
+viewer's thread sends one take of a bulk take state per turn, so a viewer
+that falls behind loses the oldest takes. It starts again from the cached
+takes only after 4096 waiting removals and resets, or after a cached take,
+a removal or a reset that was not encoded for the viewers because one joined
+while it was made. A slow
+viewer costs the server memory of up to about three times
 each state's size (64 KiB at least) plus the frame it is writing, and for
 each take state up to 16 takes and 64 MiB of them (the newest take is kept
 however large it is) plus up to 4096 removals and resets. A viewer

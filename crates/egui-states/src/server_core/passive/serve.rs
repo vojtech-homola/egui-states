@@ -35,16 +35,20 @@ use crate::server_core::signals::SignalsManager;
 pub(crate) const PASSIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long the thread of a passive connection that just had work waits
-/// before it looks for more, instead of waiting for a wake-up.
+/// before it looks for more, instead of waiting for a wake-up, when no work
+/// is there already.
 ///
 /// During a burst a viewer that keeps up drains its entries between two
 /// changes, so without it every change would find the thread waiting and
 /// pay for waking it, and the thread would build and write a frame per
 /// change. Lingering, the thread is not waiting for the wake-up, so the
 /// producers' marks cost no wake, and the changes of the last two
-/// milliseconds go out in one turn. A thread whose last turn had no work
-/// waits for the wake-up, so the first change after a quiet time goes out
-/// at once.
+/// milliseconds go out in one turn. Work that is there after a turn, a
+/// change that came during the send or more units of a keyed or bulk
+/// state, starts the next turn at once: a pause before every turn would
+/// slow a keyed snapshot to one key per two milliseconds. A thread whose
+/// last turn had no work waits for the wake-up, so the first change after a
+/// quiet time goes out at once.
 ///
 /// Two milliseconds, the timer's resolution being one: with one, the
 /// active client's bursts with three viewers kept up only in some runs.

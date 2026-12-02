@@ -587,8 +587,14 @@ reads the atomic and skips the entry's lock.
   with every take, removal and reset applied after it, in order. The queue
   keeps the newest 16 takes and at most 64 MiB of them (always the newest
   one), and up to 4096 removals and resets; beyond that a new round starts.
-  A viewer gets a take even before the active client acknowledged the one
-  before it; a blocking `ValueTake` set does not wait for the viewer.
+  A take is marked for the viewers when it is stored, which is not always
+  before the active client acknowledged the take before it. A `ValueTake`
+  or `DataTake` set marks before it waits for the active client, but it
+  first waits for the set before it: while one take waits for its
+  acknowledgement and a second for its turn, a third is marked only once
+  the second goes out. A `DataMultiTake` set stores and marks its take only
+  after the wait for its key. A blocking `ValueTake` set does not wait for
+  the viewer.
 
 The order of a viewer's changes is the storage's: a producer marks under
 the storage lock, and producers of one key are serialized by that key's
@@ -618,15 +624,19 @@ of a keyed state, or one take with the removals before it, with
 low-priority states taking a turn when they have waited too long), and a
 pending repaint. While data waits, a ping waits for one frame after the
 previous ping, so a viewer whose link lets through little still gets its
-states. After a turn that had work the thread does not wait for a wake-up:
-it waits 2 ms (`LINGER`), raced against the stop request and the ping as
-every other wait of the loop, and then looks at its dirty bits. Producers
-that mark it meanwhile find no waiter and pay for no wake-up, and the
-changes of those 2 ms go out in one turn; only a turn without work sends
-the thread back to waiting for the wake-up, so the first change after a
-quiet time goes out at once. A viewer thus gets a state at most about 500
-times a second and up to about 2 ms later; takes are queued, so none is
-lost. The frames follow the rules of the active
+states. After a turn that sent something, the next turn starts at once when
+work is already there: a change arrived during the send, or a keyed or bulk
+state has more units. Otherwise the thread does not wait for a wake-up: it
+waits 2 ms (`LINGER`), raced against the stop request and the ping as every
+other wait of the loop, and then looks at its dirty bits. Producers that
+mark it meanwhile find no waiter and pay for no wake-up, and the changes of
+those 2 ms go out in one turn. Only a turn without work sends the thread
+back to waiting for the wake-up, so the first change after a quiet time goes
+out at once. A pause before every turn would slow a keyed snapshot to one
+key per 2 ms; so there is no fixed rate: a viewer that keeps up gets a state
+as often as its turns go out, and a change at most about 2 ms after it was
+made plus the time of the turn before. Takes are queued, not merged. The
+frames follow the rules of the active
 connection's writer. A stop between two frames sends the close frame and
 drops the connection if the frame has not gone out within a second; a stop
 while a frame is being written drops the connection at once, without a close

@@ -68,7 +68,7 @@ answer stays a `bool`: accepted in the role asked for, or refused.
 client and stay when it leaves. The server then behaves towards the seat as
 it does today without a client: a set stores its value and waits for nobody,
 `Query.ask` returns `NotConnected`, a `Download` fails. Passive clients still
-receive every change.
+receive the states.
 
 **One token.** A configured token is required from every connection. Passive
 is a convenience, not a permission: whoever may connect as a viewer may also
@@ -97,8 +97,10 @@ an identity.
 `blocking` take waits only for the active client, and a passive client that
 falls behind loses the oldest takes that wait for it. A passive client that
 joins receives only cached numeric takes (`cache = true`), as a new client
-does today. A passive client that fell far behind on a `DataMultiTake` is
-treated like one that joins: it gets the cached takes again.
+does today. A passive client that fell behind loses the oldest takes; it
+starts again from the cached takes, as one that joins, only after 4096
+waiting removals and resets, or after a cached take, a removal or a reset
+that was not encoded for it.
 
 ## A passive client in the UI
 
@@ -212,18 +214,21 @@ What follows from this:
 small states before bulk ones and in turn, so a state that changes constantly
 cannot starve the others, and writes to its own socket. Passive work never
 runs on the server runtime's two workers, which serve the active client.
-After a turn that had work the thread does not wait for a wake-up but looks
-again 2 ms later; only after a turn without work does it wait to be woken.
-During a burst the producers then pay no wake-up per change, and the
-changes of those 2 ms go out in one turn. A viewer therefore gets a state at
-most about 500 times a second, up to about 2 ms later than without the
-pause; in a faster burst it sees fewer intermediate values and still ends on
-the final one. Takes are queued, not merged, so none is lost this way. The
+After a turn that had work the thread starts the next turn at once when more
+work is already there (a change arrived during the send, or a keyed or bulk
+state has more units); otherwise it does not wait for a wake-up but looks
+again 2 ms later, and only after a turn without work does it wait to be
+woken. During a burst the producers then pay no wake-up per change, and the
+changes of those 2 ms go out in one turn. There is no fixed rate: a pause
+before every turn would slow a keyed snapshot to one key per 2 ms. A change
+reaches a viewer that keeps up at most about 2 ms after it was made, plus
+the turn before; in a burst it sees fewer intermediate values of a state sent
+as a whole and still ends on the final one. Takes are queued, not merged. The
 first change after a quiet time goes out at once.
 
-**Encode once.** A bulk set, a partial update or a take is encoded into
-messages that the active client's queue and the passive
-entries share, so a passive client costs no second copy and no extra time
+**Encode once.** A bulk set, a partial update, a take or a take's removal
+or reset is encoded into messages that the active client's queue and the
+passive entries share, so a passive client costs no second copy and no extra time
 under the state's lock. The message container on the active path therefore
 becomes one that can also hold shared bytes; single-client mode never creates
 shared ones, and the benchmarks must show it as neutral. With no active
@@ -234,9 +239,11 @@ client's writer a copy when it merges small messages into a frame, so the
 active client keeps its own message and the passive clients get one copy of
 it, made only when one of them queues it.
 
-**No rate cap** in the first version beyond the 2 ms pause above. A passive
-client that keeps up receives every change that is more than 2 ms apart; one
-that does not skips by itself through the fallback.
+**No rate cap** in the first version. A passive client that keeps up gets
+each change of a state sent as a whole unless a newer one came before its
+next turn; one that does not keep up skips by itself through the fallback.
+A `Value`, a `Static` and a whole `VecState` or `MapState` set are not shared:
+each viewer's thread encodes them from a snapshot.
 
 ## Server API
 
