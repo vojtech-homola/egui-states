@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.18.0] - 2026-12-03
+
+### 🚀 Features
+
+- [**breaking**] Route diagnostics through logging and explain callback errors [#89](https://github.com/vojtech-homola/egui-states/pull/89)
+- [**breaking**] Add Request, a client-to-server request with an answer [#90](https://github.com/vojtech-homola/egui-states/pull/90)
+- Add Query, a server-to-client question answered by the client UI [#91](https://github.com/vojtech-homola/egui-states/pull/91)
+- [**breaking**] Make the client Upload and Download the transfer, like Request [#92](https://github.com/vojtech-homola/egui-states/pull/92)
+- Update egui and eframe to 0.38 [#96](https://github.com/vojtech-homola/egui-states/pull/96)
+
 ## [0.17.0] - 2026-11-26
 
 ### 🚀 Features
