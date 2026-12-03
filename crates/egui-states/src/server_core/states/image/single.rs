@@ -1167,8 +1167,8 @@ mod packing_tests {
         let changes = &delta[&client.get_id().unwrap()];
         assert_eq!(changes.len(), 1);
         let egui::ImageData::Color(pixels) = &changes[0].image;
-        let bytes = pixels.pixels.iter().flat_map(|p| p.to_array()).collect();
-        (changes[0].pos, pixels.size, bytes)
+        let bytes = pixels.pixels().iter().flat_map(|p| p.to_array()).collect();
+        (changes[0].pos, pixels.resolution(), bytes)
     }
 
     const FORMATS: [ImageType; 4] = [
@@ -1230,12 +1230,12 @@ mod packing_tests {
         let delta = crate::test_support::texture_updates(context);
         for change in &delta[&client.get_id().unwrap()] {
             let egui::ImageData::Color(pixels) = &change.image;
-            let bytes: Vec<u8> = pixels.pixels.iter().flat_map(|p| p.to_array()).collect();
+            let bytes: Vec<u8> = pixels.pixels().iter().flat_map(|p| p.to_array()).collect();
             let Some([x, y]) = change.pos else {
                 *texture = bytes;
                 continue;
             };
-            let row = pixels.size[0] * 4;
+            let row = pixels.resolution()[0] * 4;
             for (i, source) in bytes.chunks_exact(row).enumerate() {
                 let start = ((y + i) * width + x) * 4;
                 texture[start..start + row].copy_from_slice(source);
@@ -1389,10 +1389,10 @@ mod packing_tests {
             let changes = &delta[&client.get_id().unwrap()];
             assert_eq!(changes.len(), 1);
             let egui::ImageData::Color(pixels) = &changes[0].image;
-            assert_eq!(pixels.size, [width, height]);
+            assert_eq!(pixels.resolution(), [width, height]);
             assert_eq!(
                 pixels
-                    .pixels
+                    .pixels()
                     .iter()
                     .flat_map(|p| p.to_array())
                     .collect::<Vec<_>>(),

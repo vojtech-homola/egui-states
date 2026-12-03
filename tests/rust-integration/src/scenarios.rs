@@ -1145,10 +1145,13 @@ fn apply_texture_deltas(
                 }
                 Some([x, y]) => {
                     let texture = textures.get_mut(&id).expect("patch for a missing texture");
-                    for row in 0..image.size[1] {
-                        for column in 0..image.size[0] {
-                            texture.pixels[(y + row) * texture.size[0] + x + column] =
-                                image.pixels[row * image.size[0] + column];
+                    let [width, height] = image.resolution();
+                    let texture_width = texture.width();
+                    let texture_pixels = texture.pixels_mut();
+                    for row in 0..height {
+                        for column in 0..width {
+                            texture_pixels[(y + row) * texture_width + x + column] =
+                                image.pixels()[row * width + column];
                         }
                     }
                 }
@@ -1161,7 +1164,7 @@ fn apply_texture_deltas(
 
 fn rgba(texture: &egui::ColorImage) -> Vec<[u8; 4]> {
     texture
-        .pixels
+        .pixels()
         .iter()
         .map(|pixel| pixel.to_array())
         .collect()
@@ -1191,7 +1194,7 @@ fn images_wire(port: u16) {
     apply_texture_deltas(&context, &mut textures);
     let pixel = |r: u8| [r, r + 1, r + 2, 255];
     let image = &textures[&state.image.image.get_id().unwrap()];
-    assert_eq!(image.size, [3, 2]);
+    assert_eq!(image.resolution(), [3, 2]);
     assert_eq!(
         rgba(image),
         [
