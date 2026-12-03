@@ -2,9 +2,9 @@ name: PR title
 
 # Pull requests are squash-merged, so the title becomes the commit message on
 # `main`, and git-cliff silently drops messages that are not Conventional
-# Commits. Only the title is read, so `pull_request_target` is safe here.
+# Commits. Only the title is read, so `pull_request` is enough.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
 
 permissions:
