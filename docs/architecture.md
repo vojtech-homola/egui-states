@@ -47,8 +47,8 @@ an application library imported by a separate GUI launcher package.
 
 ## Admitting a client
 
-The server serves one client at a time. A new connection goes through these
-steps; the first that refuses it closes the connection with a WebSocket close
+The server serves one active client and up to `max_passive_clients` passive
+ones. A new connection goes through these steps; the first that refuses it closes the connection with a WebSocket close
 code from the application range and a readable reason, which the client reports
 as a `CloseReason`.
 
@@ -58,7 +58,13 @@ as a `CloseReason`.
    application version (4001). The token comes before the application version,
    and the reason sent to the client does not say what the server expects, so a
    client without the token learns nothing about the version. The server's log
-   has the details.
+   has the details. In the same frame as its handshake the client sends a
+   `Join` message with the role it asks for, active or passive, and an optional
+   description of at most 128 bytes. The handshake keeps its layout, so a
+   client of another protocol version is still told so (4000). A handshake
+   without `Join` in its frame is dropped at once, and a description that is
+   longer or not UTF-8 is refused with 4004; the client checks its description
+   itself before it connects and reports `InvalidSettings` instead.
 3. If a connect-request callback is registered, the server sends
    `ConnectPending` with the time the decision may take, and the client reports
    `WaitingForApproval` and waits that long. Requests are decided one at a
@@ -68,13 +74,31 @@ as a `CloseReason`.
    the while: one that leaves ends its request, also while it waits for its
    turn, and a later answer is ignored. A waiting client sends nothing until
    the server's first synchronization message; one that does is refused.
-4. Without a callback, `ClientPolicy::Reject` refuses the client with 4003 while
-   another client is connected. The check is made where the run loop publishes
-   connections, so no other client can connect in between.
-5. The connected client, if any, is closed with 4005, and the new one is
-   synchronized.
+4. The role is decided. A client that asks for the passive role becomes
+   passive while the server has room for one more passive client, and is
+   refused with 4008 otherwise, which it reports as `Full`. A client that
+   asks for the active role gets it when no active client is connected or
+   the connect-request callback approved it; otherwise the policy decides:
+   `ClientPolicy::Replace` gives it the active role, `ClientPolicy::Reject`
+   refuses it with 4003, and `ClientPolicy::Passive` makes it passive, or
+   refuses it with 4008 at the limit. An approval means "accepted in the role
+   asked for": it never lifts the limit of passive clients. The decision is
+   made where the run loop publishes connections, so no other client can
+   take the seat in between.
+5. An active client: the connected one, if any, is closed with 4005, and the
+   new one is synchronized. The first message of the accepted connection is
+   `Role`, the role the server granted; the transfer limits, the heartbeat
+   timeout and the synchronization follow. The connection's writer sends the
+   first three in its first frame, before anything of the shared queue, so a
+   producer that still saw the replaced client and queued after the queue
+   was cleared cannot get ahead of them. The client records the granted role
+   before it applies any state message.
+6. A passive client is handed to a thread of its own (see "Passive
+   clients"), which sends `Role` and the heartbeat timeout first and then a
+   snapshot of every state. If the thread cannot start, the client is closed
+   with 4006 and no callback runs for it.
 
-The server also closes with 4006 when it disconnects the client or fails to
+The server also closes with 4006 when it disconnects a client or fails to
 synchronize a new client, and with 4007 when it stops. A client that stops
 answering is dropped by the heartbeat without a close frame, as it no longer
 reads; the client then reports `ConnectionLost`, as it does when the server
@@ -84,9 +108,11 @@ answer at all fails with `Timeout` after the client's connect timeout.
 A client built with reconnecting starts a new attempt by itself only after
 causes that can pass: an unreachable server, a timeout, a lost connection or a
 stopped server (4007), with a wait that doubles up to a maximum, and a busy
-server (4003), with a wait of its own. A busy server frees its place once the
-heartbeat drops a client that vanished. The client does not retry 4006: the
-server disconnecting it would otherwise be undone at once.
+server (4003) or one that admits no more passive clients (4008), with a wait
+of its own. A busy server frees its place once the heartbeat drops a client
+that vanished. The client does not retry 4006: the server disconnecting it
+would otherwise be undone at once. An automatic attempt asks for the role of
+the last `connect` or `connect_as` call.
 
 ## State directions
 
@@ -482,6 +508,187 @@ waiting frame of the low-priority lane or one chunk of file data, taking turns
 between the two, so a busy normal lane slows the other lanes down but never
 stops them.
 
+## Passive clients
+
+The active client has the seat: the session of the run loop, its message
+queue, its scheduler and its acknowledgements. Passive clients have none of
+that. The server keeps them in a registry, the `Hub` of
+`server_core/passive`, which exists only when `max_passive_clients` is above
+0, and every passive connection is served by a thread of its own
+(`StatesPassive`) with a current-thread runtime. The socket was accepted on
+the server's runtime; reading and writing it from another runtime works,
+because the socket is registered with the server's I/O driver, which keeps
+running. When the server stops, it closes every passive client before its
+runtime goes, and the stop returns only once every passive thread has ended.
+
+The design this follows, with its reasons, and the plan it was built in are
+[multi-client.md](multi-client.md) and
+[multi-client-plan.md](multi-client-plan.md); the feature is implemented on
+branch `feat/multi-client`, and both documents stay until it is merged.
+
+What a passive client still has to receive is an entry per state. Every
+producer marks the entries of every passive connection through its state's
+`Mirror`, under the storage lock right after storing its change, and wakes
+the passive threads whose connection had nothing pending. Without a
+registry the marks do nothing. Each entry also keeps in an atomic whether it
+waits for a snapshot; that flag only changes under the state's storage lock,
+so a mark that would change nothing on such an entry (an update, a flag)
+reads the atomic and skips the entry's lock.
+
+- **Encoded once.** A producer that sees a passive connection registered
+  encodes its change once, before it takes any lock, and freezes it into
+  `Bytes` that the active client's queue and every entry share. The active
+  client gets the same bytes (`SenderData::Shared`), and no copy is made per
+  viewer. Without a passive connection nothing is shared, so the active
+  path builds its messages as before. A producer that did not encode, also
+  one that checked just before a viewer joined, passes nothing, and the
+  entry asks for a snapshot instead.
+- **Whole states.** A set of a `Data` or an image gives the entry a *base*,
+  the set's encoding, which replaces whatever the entry held; an add, a
+  replace, a removal of elements, an image update or a header change is
+  queued after it. A set that keeps the stored header does not describe the
+  content on its own and asks for a snapshot, as does a forced image update
+  without a header. Clears and resets ask for a snapshot, which is as small
+  as their message. A split image update is one queued change for a viewer,
+  all its parts back to back, while the active client still gets one part
+  per acknowledgement.
+- **Values and statics.** A set, and an edit of the active client that the
+  server stores, asks for a snapshot. The viewer's thread clones the value
+  under its lock and encodes it after releasing it, so the producer's next
+  set waits for no encoding; a shared message per set was measured to cost
+  the active client more.
+- **Collections.** A change of one item of a `VecState` or `MapState` (a
+  set, an append, an insert, a removal) is encoded under the collection's
+  lock, where its index is known, as the active client's message always
+  was. The active client keeps that message, as without viewers: a shared
+  message would cost its writer a copy when it merges small messages into a
+  frame. The viewers get one copy, made only when an entry would queue it,
+  and an entry queues at most four item changes before it asks for a
+  snapshot, which merges the rest of a burst; until the viewer took that
+  snapshot, further changes cost the producer nothing for it. A whole `set`
+  asks for a snapshot. A snapshot clones the items under the collection's
+  lock and is encoded after it.
+- **Keyed states** (`DataMulti`, `ImageMulti`) keep the same per key. A
+  reset of the state asks for a reset and every present key, sent one key
+  per turn, so a viewer never holds the whole collection at once.
+- **Limits.** A queue gives way to a snapshot when it holds more than 32
+  updates (4 item changes of a collection), when its updates reach the
+  state's size, or when a pending base
+  is more than twice the state's size because the state shrank; each limit
+  counts the state as at least 64 KiB, so small states keep queueing. A
+  keyed entry gives way to a reset and every key when it tracks clearly
+  more keys than the state has, or when its keys together hold too much. A
+  viewer that keeps up drains its queue every turn; one that reads slowly
+  costs at most a few times the state's size per state, plus a small record
+  per key of a keyed state, and skips to the newest content instead of
+  falling behind.
+- **Takes** (`ValueTake`, `DataTake`, `DataMultiTake`) reach viewers in
+  rounds: a round starts with the cache (nothing for a `ValueTake`, the
+  cached take, or a reset and the cached keys one per turn) and continues
+  with every take, removal and reset applied after it, in order. The queue
+  keeps the newest 16 takes and at most 64 MiB of them (always the newest
+  one), and up to 4096 removals and resets; beyond that a new round starts.
+  A take is marked for the viewers when it is stored, which is not always
+  before the active client acknowledged the take before it. A `ValueTake`
+  or `DataTake` set marks before it waits for the active client, but it
+  first waits for the set before it: while one take waits for its
+  acknowledgement and a second for its turn, a third is marked only once
+  the second goes out. A `DataMultiTake` set stores and marks its take only
+  after the wait for its key. A blocking `ValueTake` set does not wait for
+  the viewer.
+
+The order of a viewer's changes is the storage's: a producer marks under
+the storage lock, and producers of one key are serialized by that key's
+scheduler lock, which encoding before the lock does not change.
+Changes of different keys can overtake each other, for viewers as for the
+active client.
+
+The lock order is the state's storage lock, then the registry, then the
+entry; a passive thread never holds an entry or the registry while it takes a
+storage lock, and passive code takes no lock of the scheduler, so a passive
+client never waits for the active client's acknowledgements. Debug builds
+assert that no entry is held when a storage lock is taken. Every snapshot,
+the cache of a take state's new round included, is built with the entry
+released. The other way round, a viewer makes a producer wait only while
+it copies a snapshot under the state's storage lock, when it joins or falls
+back to a snapshot. For a `Data`, an `Image`, one key of a keyed state or a
+cached take that copy is as large as the content, so a producer of that
+state, and through it the active client, waits for one such copy. A
+passive thread tries a storage lock for 1 ms; when it is not free, the unit
+stays owed, the turn goes on with the other states, and the
+thread tries again after 5 ms. A read callback can hold the storage for
+long, with a producer queued behind it and the thread behind the producer;
+meanwhile the thread still reads its socket, so a viewer that leaves frees
+its slot, it still sends its pings, and a stop of the server, which joins the
+thread, does not wait for the callback.
+
+A passive thread sends one frame per turn of its loop and checks before every
+frame whether it should stop and whether a ping is due, so a long snapshot
+does not starve the heartbeat. A turn holds every pending small state, one
+unit of the bulk states (a base and its queued updates, a snapshot, one key
+of a keyed state, or one take with the removals before it, with
+low-priority states taking a turn when they have waited too long), and a
+pending repaint. While data waits, a ping waits for one frame after the
+previous ping, so a viewer whose link lets through little still gets its
+states. After a turn that sent something, the next turn starts at once when
+work is already there: a change arrived during the send, or a keyed or bulk
+state has more units. Otherwise the thread does not wait for a wake-up: it
+waits 2 ms (`LINGER`), raced against the stop request and the ping as every
+other wait of the loop, and then looks at its dirty bits. Producers that
+mark it meanwhile find no waiter and pay for no wake-up, and the changes of
+those 2 ms go out in one turn. Only a turn without work sends the thread
+back to waiting for the wake-up, so the first change after a quiet time goes
+out at once. A pause before every turn would slow a keyed snapshot to one
+key per 2 ms; so there is no fixed rate: a viewer that keeps up gets a state
+as often as its turns go out, and a change at most about 2 ms after it was
+made plus the time of the turn before. Takes are queued, not merged. The
+frames follow the rules of the active
+connection's writer. A stop between two frames sends the close frame and
+drops the connection if the frame has not gone out within a second; a stop
+while a frame is being written drops the connection at once, without a close
+frame, because closing would first flush the partial frame onto the same
+full socket. Either way a viewer that does not read cannot hold up
+`disconnect_client` or `stop`.
+`on_connect` of a passive client is queued once its thread is admitted, and
+`on_disconnect` by a guard the thread drops when it ends, also when it
+panics; a thread that never started queues neither. The callback workers
+deliver the connect and disconnect events of all clients as one stream, one
+at a time in the order they were queued, so a client's `on_disconnect` never
+runs before or alongside its `on_connect`. The guard queues `on_disconnect`
+while it holds the registry's write lock, in the step that removes the
+connection, and the run loop needs that lock to admit a passive client: a
+viewer admitted into the room another one left is announced after that one's
+`on_disconnect`, so the callbacks never show more viewers than the limit
+allows. The run loop keeps only each
+thread's handle and its end event, so what a viewer that left was still owed
+is freed when its thread ends.
+
+What a passive client sends is read only for its error reports, which reach
+`on_client_message`, as the active client's do: one callback, or one
+warning without a callback, per report. At most 16 reports of one viewer,
+and 256 KiB of them, wait in the callback queue for the callback or, without
+one, for the log consumer, and at most 64 reports, and 1 MiB, of all viewers
+together, the hub's budget: a waiting report outlives its connection, so
+viewers that reconnect do not each bring a fresh budget. A report must fit
+both; one beyond them is dropped, the first of a connection with a warning,
+and the number dropped is logged when the connection ends. A viewer that
+reports faster than the callback runs can neither grow the server's memory
+nor hold up the active client's callbacks. A waiting report keeps a
+copy of its own bytes, not the frame it came in. Anything else is dropped: the first
+of each kind is logged as a warning naming the client; the rest are only
+counted, and their number is logged once, when the connection ends, so a
+client that sends millions of them in one frame cannot flood the log or the
+queue of a log consumer. The connection stays open. The client already
+sends nothing else on a passive connection, so this only catches a client
+that misbehaves.
+
+None of this touches the active path. The active session writes as before,
+its serializer loop has no check per message, and "server wins" of
+concurrent `Value` writes is unchanged: it decides between the server and
+the active client, the only client that writes, and a passive client's
+writes never reach a state. A passive connection that ends resets nothing of
+the active client's: no signals, no transfers, no pending acknowledgements.
+
 ## File transfers
 
 `Download<M>` and `Upload<M>` move files and buffers that are not state. They
@@ -507,8 +714,8 @@ filling memory. The window also caps throughput at about one window per round
 trip, which matters only over long round trips.
 
 **Profiles.** The window and the chunk size come from the server's transfer
-profile, which the server announces as the first message of every connection,
-so both peers use the same:
+profile, which the server announces right after the granted role, before any
+transfer frame, so both peers use the same:
 
 | Profile | Window | Chunk | For |
 | --- | --- | --- | --- |

@@ -1,6 +1,7 @@
 //! Identical client assertions for the generated Python and Rust servers.
 use egui_states::{
-    Client, ClientBuilder, CloseReason, ConnectionState, RequestError, RequestStatus,
+    Client, ClientBuilder, CloseReason, ConnectionState, Reconnect, RequestError, RequestStatus,
+    Role,
 };
 use egui_states_test_schema::{State, integration::IntegrationState};
 use std::time::{Duration, Instant};
@@ -27,6 +28,34 @@ pub fn wait_within<T>(
     }
 }
 
+/// The description of every client of the run, set once by `client-probe`.
+static DESCRIPTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Describes every client of the run with `description`.
+pub fn set_description(description: String) {
+    DESCRIPTION
+        .set(description)
+        .expect("the description was set twice");
+}
+
+/// The description of the run's clients; empty unless one was set.
+fn description() -> String {
+    DESCRIPTION.get().cloned().unwrap_or_default()
+}
+
+/// The role the clients of the run ask for, set once by `client-probe`.
+static ROLE: std::sync::OnceLock<Role> = std::sync::OnceLock::new();
+
+/// Makes every client of the run ask for `role`.
+pub fn set_role(role: Role) {
+    ROLE.set(role).expect("the role was set twice");
+}
+
+/// The role the run's clients ask for; active unless one was set.
+fn role() -> Role {
+    ROLE.get().copied().unwrap_or(Role::Active)
+}
+
 pub struct Connection(pub Client);
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -39,7 +68,12 @@ impl Drop for Connection {
 }
 
 fn connect(port: u16) -> (State, Connection) {
-    connect_client(ClientBuilder::<State>::new(egui::Context::default(), port))
+    connect_client(builder(port))
+}
+
+/// A client builder of the run, with its description.
+fn builder(port: u16) -> ClientBuilder<State> {
+    ClientBuilder::<State>::new(egui::Context::default(), port).description(description())
 }
 
 /// Connects a client from `builder`, using the layout hash as its version.
@@ -60,12 +94,12 @@ fn connect_client(builder: ClientBuilder<State>) -> (State, Connection) {
 /// Connects a client to a server that runs no scenario, so its states keep
 /// their initial values.
 fn connect_unconfigured(port: u16) -> (State, Connection) {
-    let builder = ClientBuilder::<State>::new(egui::Context::default(), port);
+    let builder = builder(port);
     let hash = builder.get_version_hash();
     let (state, client) = builder.version(hash).build();
     let connection = Connection(client);
     wait("client connection", || {
-        connection.0.connect();
+        connection.0.connect_as(role());
         (connection.0.get_state() == ConnectionState::Connected).then_some(())
     });
     (state, connection)
@@ -117,6 +151,9 @@ pub fn run(port: u16, scenario: &str) {
         "takeover" => return takeover(port),
         "rejected-client" => return rejected_client(port),
         "busy-client" => return busy_client(port),
+        "client-roles" => return client_roles(port),
+        "passive-clients" => return passive_clients(port),
+        "passive-policy" => return passive_policy(port),
         "connect-request" => return connect_request(port),
         _ => {}
     }
@@ -561,6 +598,64 @@ fn hold_until(label: &str, mut condition: impl FnMut() -> bool) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// `client-probe connect-once PORT`: makes one connection attempt in the
+/// run's role and prints `connected ROLE` with the granted role, or
+/// `refused REASON` with the reason the attempt ended.
+pub fn connect_once(port: u16) {
+    use std::io::Write as _;
+
+    let (_state, client) = builder(port).build();
+    client.connect_as(role());
+    let state = wait("the end of the attempt", || {
+        let state = client.get_state();
+        let ended = !matches!(
+            state,
+            ConnectionState::NotConnected
+                | ConnectionState::Connecting
+                | ConnectionState::WaitingForApproval
+        );
+        ended.then_some(state)
+    });
+    match state {
+        ConnectionState::Connected => println!("connected {:?}", client.role()),
+        _ => println!("refused {:?}", client.last_reason()),
+    }
+    std::io::stdout().flush().unwrap();
+    client.disconnect();
+}
+
+/// A state tree without any of the server's states.
+struct Unknown;
+
+impl egui_states::State for Unknown {
+    const NAME: &'static str = "Unknown";
+
+    fn new(_: &mut impl egui_states::StatesCreator) -> Self {
+        Self
+    }
+}
+
+/// `client-probe report PORT`: connects in the run's role with a client that
+/// knows none of the server's states, so it reports each state of the
+/// server's synchronization to the server as an error, as a client of
+/// another layout would. Prints `reported` once connected, and stays a
+/// moment so the reports go out.
+pub fn report(port: u16) {
+    use std::io::Write as _;
+
+    let (_state, client) = ClientBuilder::<Unknown>::new(egui::Context::default(), port)
+        .description(description())
+        .build();
+    let connection = Connection(client);
+    connection.0.connect_as(role());
+    wait("client connection", || {
+        (connection.0.get_state() == ConnectionState::Connected).then_some(())
+    });
+    println!("reported");
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
 }
 
 /// `client-probe hold-query PORT`: shows the next question of `question`
@@ -1242,6 +1337,225 @@ fn busy_client(port: u16) {
     let (next_state, _next) =
         connect_client(ClientBuilder::<State>::new(egui::Context::default(), port));
     barrier(&next_state.integration);
+}
+
+/// A client that connects is granted the active role. One that asks for the
+/// passive role is refused as full, since this server admits no passive
+/// clients, and tries again after the busy delay; the active client is not
+/// disturbed.
+fn client_roles(port: u16) {
+    let (state, connection) = connect(port);
+    assert_eq!(connection.0.role(), Role::Active);
+
+    let busy_delay = Duration::from_millis(400);
+    let builder = ClientBuilder::<State>::new(egui::Context::default(), port);
+    let hash = builder.get_version_hash();
+    let (_viewer_state, viewer) = builder
+        .version(hash)
+        .reconnect(Reconnect {
+            busy_delay,
+            ..Reconnect::default()
+        })
+        .build();
+    let viewer = Connection(viewer);
+    viewer.0.connect_as(Role::Passive);
+    assert_eq!(viewer.0.role(), Role::Passive);
+    wait("full refusal", || {
+        (viewer.0.get_state() == ConnectionState::Reconnecting).then_some(())
+    });
+    let refused = Instant::now();
+    assert_eq!(viewer.0.last_reason(), Some(CloseReason::Full));
+
+    // The next attempt starts once the busy delay has passed. The state is
+    // read without sleeping, so the short attempt on loopback is not missed.
+    let deadline = refused + busy_delay + Duration::from_secs(5);
+    while viewer.0.get_state() == ConnectionState::Reconnecting {
+        assert!(Instant::now() < deadline, "the viewer did not try again");
+        std::hint::spin_loop();
+    }
+    let waited = refused.elapsed();
+    assert!(
+        waited >= busy_delay - Duration::from_millis(50),
+        "the viewer tried again after {waited:?}"
+    );
+    wait("second full refusal", || {
+        (viewer.0.get_state() == ConnectionState::Reconnecting).then_some(())
+    });
+    assert_eq!(viewer.0.last_reason(), Some(CloseReason::Full));
+    assert_eq!(viewer.0.role(), Role::Passive);
+
+    barrier(&state.integration);
+    assert_eq!(connection.0.get_state(), ConnectionState::Connected);
+}
+
+/// Connects a passive client of the shared states and waits for its first
+/// synchronization.
+fn connect_passive(port: u16) -> (State, Connection) {
+    let builder = builder(port);
+    let hash = builder.get_version_hash();
+    let (state, client) = builder.version(hash).build();
+    let connection = Connection(client);
+    wait("passive connection", || {
+        connection.0.connect_as(Role::Passive);
+        (connection.0.get_state() == ConnectionState::Connected).then_some(())
+    });
+    assert_eq!(connection.0.role(), Role::Passive);
+    wait("passive synchronization", || {
+        (state.integration.value.get() == 7).then_some(())
+    });
+    (state, connection)
+}
+
+/// An active client and two passive ones. The passive clients receive what
+/// the active client's commands change, of every state kind; their own
+/// writes change nothing locally.
+fn passive_clients(port: u16) {
+    let (state, connection) = connect(port);
+    let viewers = [connect_passive(port), connect_passive(port)];
+    assert_eq!(connection.0.role(), Role::Active);
+    for (viewer, _) in &viewers {
+        viewer.integration.value.set(99);
+        viewer.integration.value.edit(|value| *value = 98);
+        assert_eq!(
+            viewer.integration.value.get(),
+            7,
+            "a passive write was stored"
+        );
+        assert_eq!(viewer.integration.cached.take(), Some(vec![8, 9]));
+    }
+
+    let s = &state.integration;
+    for command in [1u32, 2] {
+        s.command.emit(command);
+    }
+    barrier(s);
+    collections_wire(&state);
+    numeric_wire(&state);
+    s.command.emit(34u32);
+    phase(s, 34);
+    // Every state kind converges on the passive clients.
+    for (viewer, _) in &viewers {
+        let v = &viewer.integration;
+        wait("passive value", || (v.value.get() == 21).then_some(()));
+        wait("passive items", || {
+            v.items.read(|items| (items == &[1, 2, 21]).then_some(()))
+        });
+        wait("passive phase", || (v.phase.get() == 34).then_some(()));
+        wait("passive collections", || {
+            (viewer.value_vec.items.get() == state.value_vec.items.get()
+                && viewer.value_map.items.get() == state.value_map.items.get())
+            .then_some(())
+        });
+        wait("passive data", || {
+            (viewer.data.bytes.get() == state.data.bytes.get()
+                && viewer.numeric.f64_data.get() == state.numeric.f64_data.get()
+                && viewer.multi_data.bytes.get(1) == state.multi_data.bytes.get(1)
+                && viewer.multi_data.bytes.get(2).is_none())
+            .then_some(())
+        });
+        wait("passive images", || {
+            (viewer.image.image.get_size() == Some([3, 2])
+                && viewer.image.images.indices() == [7]
+                && viewer.image.images.get_size(7) == Some([2, 2]))
+            .then_some(())
+        });
+    }
+    passive_takes(s, &viewers);
+    assert_eq!(connection.0.get_state(), ConnectionState::Connected);
+}
+
+/// Takes made after the passive clients joined reach each of them: value,
+/// data and data-multi takes, a cached take that replaces the cache, an
+/// uncached one, and the removals and resets of a data-multi take.
+fn passive_takes(s: &IntegrationState, viewers: &[(State, Connection)]) {
+    // Value, unit, data and data-multi takes.
+    s.command.emit(3u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        once("passive value take", String::from("payload"), || {
+            v.take.take()
+        });
+        once("passive unit take", (), || v.empty.take());
+        once("passive data take", vec![0, 1, 255], || v.data.take());
+        once("passive multi take", vec![100, 200], || v.multi.take(7));
+        once("passive empty multi take", Vec::<u16>::new(), || {
+            v.multi.take(42)
+        });
+    }
+
+    // A cached take replaces the cache; a cached key is removed and another
+    // cached. The removal comes before the new key on the client, so once
+    // the new key is there the removed one, cached when the viewer joined,
+    // is gone.
+    s.command.emit(20u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        once("passive cached replacement", vec![31, 32], || {
+            v.cached.take()
+        });
+        wait("passive new cached key", || {
+            v.cached_multi.is_some(513).then_some(())
+        });
+        assert!(!v.cached_multi.is_some(91), "a removed cached key stayed");
+    }
+
+    // An uncached take, and a reset that drops the key left untaken.
+    s.command.emit(21u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        once("passive uncached take", vec![41], || v.cached.take());
+        wait("passive reset of cached keys", || {
+            (!v.cached_multi.is_some(513)).then_some(())
+        });
+    }
+
+    // Keys set and one of them removed, then a reset of the rest.
+    s.command.emit(22u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        wait("passive multi key", || v.multi.is_some(900).then_some(()));
+        wait("passive removal of a key", || {
+            (!v.multi.is_some(7)).then_some(())
+        });
+    }
+    s.command.emit(23u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        wait("passive reset of the keys", || {
+            (!v.multi.is_some(900)).then_some(())
+        });
+    }
+    s.command.emit(22u32);
+    for (viewer, _) in viewers {
+        let v = &viewer.integration;
+        once("passive take after a reset", vec![9], || v.multi.take(900));
+    }
+}
+
+/// With the `Passive` policy, a second client that asks for the active role
+/// joins as a passive client; a third is refused as full.
+fn passive_policy(port: u16) {
+    let (_state, connection) = connect(port);
+    let builder = builder(port);
+    let hash = builder.get_version_hash();
+    let (second_state, second) = builder.version(hash).build();
+    let second = Connection(second);
+    wait("second connection", || {
+        second.0.connect();
+        (second.0.get_state() == ConnectionState::Connected).then_some(())
+    });
+    assert_eq!(second.0.role(), Role::Passive);
+    wait("second synchronization", || {
+        (second_state.integration.value.get() == 7).then_some(())
+    });
+    let builder = ClientBuilder::<State>::new(egui::Context::default(), port);
+    let hash = builder.get_version_hash();
+    let (_third_state, third) = builder.version(hash).build();
+    third.connect_as(Role::Passive);
+    let reason = wait("full refusal", || third.last_reason());
+    assert_eq!(reason, CloseReason::Full);
+    assert_eq!(connection.0.get_state(), ConnectionState::Connected);
+    assert_eq!(connection.0.role(), Role::Active);
 }
 
 /// The server's connect-request callback refuses the first client, which

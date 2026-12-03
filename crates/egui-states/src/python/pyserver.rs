@@ -25,7 +25,7 @@ use crate::file_transfer::engine::Engine;
 use crate::protocol::cut_failure_message;
 use crate::protocol::data::header_type_id;
 use crate::protocol::request::RequestFailure;
-use crate::python::pyadmission::PyConnectRequest;
+use crate::python::pyadmission::{PyClientInfo, PyConnectRequest};
 use crate::python::value_parsing::{ValueCreator, ValueParser};
 use crate::python::{
     pydata::{contiguous_bytes, data_buffer, data_slice},
@@ -35,7 +35,7 @@ use crate::python::{
     pytypes::{PyObjectClass, PyObjectType},
 };
 use crate::server_core::admission::{
-    AdmissionSettings, ClientPolicy, DEFAULT_CONNECT_REQUEST_TIMEOUT, Request,
+    AdmissionSettings, ClientInfo, ClientPolicy, DEFAULT_CONNECT_REQUEST_TIMEOUT, Request,
 };
 use crate::server_core::file_transfer::{TransferEndpoint, finished_transfer};
 use crate::server_core::http::web::{LoadError, WebSite};
@@ -363,6 +363,7 @@ impl StateServerCore {
         allowed_origins=Vec::new(),
         transfer_profile=1,
         client_policy=0,
+        max_passive_clients=0,
         connect_request_timeout=DEFAULT_CONNECT_REQUEST_TIMEOUT.as_secs_f64(),
         tls=false,
         tls_cert=None,
@@ -377,6 +378,7 @@ impl StateServerCore {
         allowed_origins: Vec<String>,
         transfer_profile: u8,
         client_policy: u8,
+        max_passive_clients: usize,
         connect_request_timeout: f64,
         tls: bool,
         tls_cert: Option<PathBuf>,
@@ -406,6 +408,7 @@ impl StateServerCore {
             AdmissionSettings {
                 policy: client_policy,
                 request_timeout: connect_request_timeout,
+                max_passive: max_passive_clients,
             },
             TlsSettings {
                 enabled: tls,
@@ -422,7 +425,8 @@ impl StateServerCore {
         // register reserved signal types
         let logging_object_type = PyObjectType::Tuple(vec![PyObjectType::U8, PyObjectType::String]);
         types.insert(signals::LOGGING_ID, logging_object_type);
-        types.insert(signals::ON_CONNECT_ID, PyObjectType::String);
+        // The client of these events comes as attachment; see `client_event`.
+        types.insert(signals::ON_CONNECT_ID, PyObjectType::Empty);
         types.insert(signals::ON_DISCONNECT_ID, PyObjectType::Empty);
         types.insert(signals::CLIENT_MESSAGE_ID, PyObjectType::String);
         types.insert(signals::ON_CONNECT_REQUEST_ID, PyObjectType::Empty);
@@ -581,12 +585,27 @@ impl StateServerCore {
         py.detach(|| self.server.read().is_running())
     }
 
+    /// Whether the active client is connected.
     fn is_connected(&self) -> bool {
         self.server.read().is_connected()
     }
 
-    fn disconnect_client(&self) {
-        self.server.read().disconnect_client();
+    /// Disconnects the active client, or with `serial` only the client of
+    /// that connection, active or passive, if it is still connected.
+    #[pyo3(signature = (serial=None))]
+    fn disconnect_client(&self, serial: Option<u64>) {
+        self.server.read().disconnect_client(serial);
+    }
+
+    /// The connected clients: the active one first, then the passive ones in
+    /// the order they joined.
+    fn clients(&self) -> Vec<PyClientInfo> {
+        self.server
+            .read()
+            .clients()
+            .into_iter()
+            .map(PyClientInfo::new)
+            .collect()
     }
 
     fn start_web(&self, py: Python) -> PyResult<()> {
@@ -2326,6 +2345,15 @@ impl StateServerCore {
         Ok(())
     }
 
+    /// The client of the server event `id` whose callbacks are running:
+    /// a connect, a disconnect or a client message; `None` outside of them.
+    fn client_event(&self, id: u64) -> Option<PyClientInfo> {
+        self.signals
+            .attachment(id)
+            .and_then(|attachment| attachment.downcast::<ClientInfo>().ok())
+            .map(|client| PyClientInfo::new((*client).clone()))
+    }
+
     /// The connect request the connect-request callbacks are running for;
     /// `None` outside of them.
     fn connect_request(&self) -> Option<PyConnectRequest> {
@@ -2457,9 +2485,20 @@ mod tests {
     fn a_missing_map_key_is_the_argument_of_its_key_error() {
         Python::initialize();
         Python::attach(|py| {
-            let core =
-                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
-                    .unwrap();
+            let core = StateServerCore::new(
+                None,
+                None,
+                None,
+                Vec::new(),
+                1,
+                0,
+                0,
+                5.0,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
             let class = |object_type: PyObjectClass| Bound::new(py, object_type).unwrap();
             let pair = class(tu(py, vec![class(U8), class(STR)]).unwrap());
             let optional = class(opt(py, &class(U16)));
@@ -2499,8 +2538,13 @@ mod tests {
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         let (mut socket, _) =
             tungstenite::client(format!("ws://127.0.0.1:{port}"), stream).unwrap();
-        let handshake = ClientHeader::Handshake(crate::PROTOCOL_VERSION, None, None);
-        let bytes = postcard::to_stdvec(&handshake).unwrap();
+        let bytes = crate::protocol::handshake_frame(
+            crate::PROTOCOL_VERSION,
+            None,
+            None,
+            crate::protocol::Role::Active,
+            "",
+        );
         socket.send(Message::Binary(bytes.into())).unwrap();
         socket
     }
@@ -2513,9 +2557,20 @@ mod tests {
     ) {
         Python::initialize();
         let core = Python::attach(|py| {
-            let core =
-                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
-                    .unwrap();
+            let core = StateServerCore::new(
+                None,
+                None,
+                None,
+                Vec::new(),
+                1,
+                0,
+                0,
+                5.0,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
             Py::new(py, core).unwrap()
         });
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -2613,9 +2668,20 @@ mod tests {
             .unwrap()
             .port();
         let (core, id, type_id) = Python::attach(|py| {
-            let core =
-                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
-                    .unwrap();
+            let core = StateServerCore::new(
+                None,
+                None,
+                None,
+                Vec::new(),
+                1,
+                0,
+                0,
+                5.0,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
             let text = Bound::new(py, STR).unwrap();
             let id = core
                 .add_request(py, "root.request".to_string(), &text, &text)
@@ -2674,9 +2740,20 @@ mod tests {
             .unwrap()
             .port();
         let (core, ids, type_ids) = Python::attach(|py| {
-            let core =
-                StateServerCore::new(None, None, None, Vec::new(), 1, 0, 5.0, false, None, None)
-                    .unwrap();
+            let core = StateServerCore::new(
+                None,
+                None,
+                None,
+                Vec::new(),
+                1,
+                0,
+                0,
+                5.0,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
             let text = Bound::new(py, STR).unwrap();
             let empty = Bound::new(py, EMP).unwrap();
             let text_query = core

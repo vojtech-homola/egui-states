@@ -2,7 +2,7 @@ use std::any::Any;
 use std::collections::{VecDeque, hash_map::Entry};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -11,14 +11,31 @@ use parking_lot::Mutex;
 use crate::LOG_TARGET;
 use crate::event::{Event, WaitOutcome};
 use crate::hashing::{MAX_RESERVED_ID, NoHashMap, NoHashSet};
-use crate::protocol::{FastVec, serialize, serialize_to_data};
+use crate::protocol::{FastVec, Role, serialize_to_data};
+use crate::server_core::admission::ClientInfo;
 
 pub(crate) const LOGGING_ID: u64 = 0;
+/// A client connected; the change carries its `ClientInfo` as attachment.
 pub(crate) const ON_CONNECT_ID: u64 = 1;
+/// A client disconnected; the change carries its `ClientInfo` as attachment.
 pub(crate) const ON_DISCONNECT_ID: u64 = 2;
+/// A client reported a message, the change's value; the change carries the
+/// client's `ClientInfo` as attachment.
 pub(crate) const CLIENT_MESSAGE_ID: u64 = 3;
 /// A client asks to connect; the change carries the request as attachment.
 pub(crate) const ON_CONNECT_REQUEST_ID: u64 = 4;
+
+/// The id whose callbacks `id` is delivered in turn with: connects and
+/// disconnects form one stream, so the disconnect of a client never runs
+/// before or alongside its connect, whichever worker takes it. Every other
+/// id is a stream of its own.
+#[inline]
+fn lane(id: u64) -> u64 {
+    match id {
+        ON_DISCONNECT_ID => ON_CONNECT_ID,
+        id => id,
+    }
+}
 
 /// Characters of a client's message logged without a callback, the ellipsis
 /// that marks the cut included.
@@ -27,6 +44,79 @@ const MAX_CLIENT_MESSAGE: usize = 300;
 /// What a change carries for its callbacks besides its bytes.
 pub(crate) type Attachment = Arc<dyn Any + Send + Sync>;
 
+/// What one sender has waiting in the queue: the changes it stored that no
+/// consumer has claimed yet, and their bytes.
+#[derive(Default)]
+pub(crate) struct Outstanding {
+    count: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl Outstanding {
+    /// Reserves room for one more change of `bytes`, unless that would put
+    /// more than `max_count` changes or `max_bytes` bytes in waiting. The
+    /// room is freed when the returned hold is dropped, which the queue does
+    /// when the change is claimed or dropped.
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        bytes: usize,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Option<Hold> {
+        if self.count.fetch_add(1, Ordering::AcqRel) >= max_count {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        let before = self.bytes.fetch_add(bytes, Ordering::AcqRel);
+        if before.saturating_add(bytes) > max_bytes {
+            self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Hold {
+            of: self.clone(),
+            bytes,
+            also: None,
+        })
+    }
+
+    /// The changes waiting.
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// The bytes of the changes waiting.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Acquire)
+    }
+}
+
+/// Room reserved in an [`Outstanding`], freed when it is dropped.
+pub(crate) struct Hold {
+    of: Arc<Outstanding>,
+    bytes: usize,
+    /// Room reserved in another one, freed with this.
+    also: Option<Box<Hold>>,
+}
+
+impl Hold {
+    /// One hold that frees the room of both.
+    pub(crate) fn and(mut self, other: Hold) -> Hold {
+        debug_assert!(self.also.is_none());
+        self.also = Some(Box::new(other));
+        self
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.of.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.of.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A stored change. `previous` is only ever set by a `Value`, which is the sole
 /// state that keeps a value to be replaced; a `Signal` stores nothing, so it has
 /// no previous value to report.
@@ -34,6 +124,8 @@ struct Change {
     value: Bytes,
     previous: Option<Bytes>,
     attachment: Option<Attachment>,
+    /// Dropped with the change when it is claimed or dropped unclaimed.
+    _hold: Option<Hold>,
 }
 
 enum Signal {
@@ -51,7 +143,9 @@ struct ChangedInner {
     /// change. Entries beyond that are stale (left behind by `set_to_single` or by a
     /// drained queue); `get` drops them when it reaches them.
     indexes: Vec<u64>,
-    blocked_list: NoHashSet<u64>, // ids blocked by some thread
+    /// The lanes (see [`lane`]) a worker is delivering: an id is not handed
+    /// out while its lane is in here.
+    blocked_list: NoHashSet<u64>,
     /// The attachment of the change each blocked id is delivering. It goes
     /// when the id is released, so it lives exactly as long as the callbacks
     /// of its change run, whether or not one of them looks at it.
@@ -101,8 +195,23 @@ impl ChangedInner {
         attachment: Option<Attachment>,
         event: &Event,
     ) -> Option<Bytes> {
+        self.set_held(id, value, previous, attachment, None, event)
+            .map(|(value, _)| value)
+    }
+
+    /// Like [`Self::set`]; the change keeps `hold` until it is claimed or
+    /// dropped. Gives `value` and `hold` back if `id` is not registered.
+    fn set_held(
+        &mut self,
+        id: u64,
+        value: Bytes,
+        previous: Option<Bytes>,
+        attachment: Option<Attachment>,
+        hold: Option<Hold>,
+        event: &Event,
+    ) -> Option<(Bytes, Option<Hold>)> {
         if !self.registered.contains_key(&id) {
-            return Some(value);
+            return Some((value, hold));
         }
 
         match self.values.entry(id) {
@@ -111,6 +220,7 @@ impl ChangedInner {
                     value,
                     previous,
                     attachment,
+                    _hold: hold,
                 }));
                 self.indexes.push(id);
             }
@@ -126,6 +236,7 @@ impl ChangedInner {
                         value,
                         previous,
                         attachment,
+                        _hold: hold,
                     };
                     // Already scheduled (see `indexes`), and it keeps its place, so
                     // nothing is pushed. While a callback holds the id, a stream of
@@ -136,13 +247,14 @@ impl ChangedInner {
                         value,
                         previous,
                         attachment,
+                        _hold: hold,
                     });
                     self.indexes.push(id);
                 }
             },
         }
 
-        if !self.blocked_list.contains(&id) {
+        if !self.blocked_list.contains(&lane(id)) {
             event.set_one();
         }
         None
@@ -163,7 +275,7 @@ impl ChangedInner {
 
     /// Ends the delivery `id` was blocked for.
     fn release(&mut self, id: u64) {
-        self.blocked_list.remove(&id);
+        self.blocked_list.remove(&lane(id));
         self.delivering.remove(&id);
     }
 
@@ -191,7 +303,7 @@ impl ChangedInner {
         while pos < self.indexes.len() {
             let id = self.indexes[pos];
 
-            if self.blocked_list.contains(&id) {
+            if self.blocked_list.contains(&lane(id)) {
                 pos += 1;
                 continue;
             }
@@ -204,7 +316,7 @@ impl ChangedInner {
             };
 
             if let Some(change) = self.get_id(id) {
-                self.blocked_list.insert(id);
+                self.blocked_list.insert(lane(id));
                 if let Some(attachment) = change.attachment {
                     self.delivering.insert(id, attachment);
                 }
@@ -348,6 +460,12 @@ impl SignalsManager {
     /// The message is formatted only for someone who takes it: without a
     /// consumer and an enabled logger, a call costs two atomic loads.
     fn log(&self, level: log::Level, message: &dyn fmt::Display) {
+        self.log_held(level, message, None);
+    }
+
+    /// Like [`Self::log`]; the record passed to the consumer keeps `hold`
+    /// until it is claimed.
+    fn log_held(&self, level: log::Level, message: &dyn fmt::Display, hold: Option<Hold>) {
         if !self.log_consumer.load(Ordering::Relaxed) {
             log::log!(target: LOG_TARGET, level, "{message}");
             return;
@@ -364,7 +482,14 @@ impl SignalsManager {
         let mut data = FastVec::<64>::new();
         if serialize_to_data(&id, &mut data).is_ok() && serialize_to_data(&text, &mut data).is_ok()
         {
-            self.set(LOGGING_ID, data.into_bytes());
+            self.values.lock().set_held(
+                LOGGING_ID,
+                data.into_bytes(),
+                None,
+                None,
+                hold,
+                &self.event,
+            );
         }
     }
 
@@ -393,37 +518,57 @@ impl SignalsManager {
         self.log(log::Level::Error, &message);
     }
 
+    /// Tells the callbacks that `client` connected.
     #[inline]
-    pub(crate) fn on_connect(&self, peer_addr: String) {
-        if let Ok(result) = serialize::<String, 32>(&peer_addr) {
-            self.set(ON_CONNECT_ID, result.into_bytes());
-        }
+    pub(crate) fn on_connect(&self, client: &ClientInfo) {
+        self.set_attached(ON_CONNECT_ID, Bytes::new(), Arc::new(client.clone()));
     }
 
+    /// Tells the callbacks that `client` disconnected.
     #[inline]
-    pub(crate) fn on_disconnect(&self) {
-        self.set(ON_DISCONNECT_ID, Bytes::new());
+    pub(crate) fn on_disconnect(&self, client: &ClientInfo) {
+        self.set_attached(ON_DISCONNECT_ID, Bytes::new(), Arc::new(client.clone()));
     }
 
-    /// Passes a diagnostic message of the client to the application's
+    /// Passes a diagnostic message of `client` to the application's
     /// callback. Without one it is logged as a warning: the message is how a
     /// client reports its errors, and they must not get lost.
-    pub(crate) fn client_message(&self, message: Bytes) {
+    pub(crate) fn client_message(&self, client: &ClientInfo, message: Bytes) {
+        self.client_message_held(client, message, None);
+    }
+
+    /// Like [`Self::client_message`]; the message keeps `hold` until a
+    /// callback or the log consumer claims it.
+    pub(crate) fn client_message_held(
+        &self,
+        client: &ClientInfo,
+        message: Bytes,
+        hold: Option<Hold>,
+    ) {
+        let attachment: Attachment = Arc::new(client.clone());
         // Checked and stored under one lock: a callback unregistered in
         // between would drop the message without a warning.
-        let Some(message) =
-            self.values
-                .lock()
-                .set(CLIENT_MESSAGE_ID, message, None, None, &self.event)
-        else {
+        let Some((message, hold)) = self.values.lock().set_held(
+            CLIENT_MESSAGE_ID,
+            message,
+            None,
+            Some(attachment),
+            hold,
+            &self.event,
+        ) else {
             return;
+        };
+        let role = match client.role() {
+            Role::Active => "active",
+            Role::Passive => "passive",
         };
         // Read only when it is logged, and shown cut: the text comes from the
         // client, which may send a whole WebSocket frame of it.
-        self.warning(fmt::from_fn(|f| {
+        let text = fmt::from_fn(|f| {
+            write!(f, "the client {} ({role}) ", client.address())?;
             match postcard::take_from_bytes::<&str>(&message) {
                 Ok((text, _)) => {
-                    f.write_str("the client reported: ")?;
+                    f.write_str("reported: ")?;
                     // A longer text shows the ellipsis in place of its last
                     // character that fits.
                     let mut chars = text.char_indices();
@@ -432,9 +577,10 @@ impl SignalsManager {
                         None => f.write_str(text),
                     }
                 }
-                Err(_) => f.write_str("the client sent a message that cannot be read"),
+                Err(_) => f.write_str("sent a message that cannot be read"),
             }
-        }));
+        });
+        self.log_held(log::Level::Warn, &text, hold);
     }
 
     /// Claims the next registered change, waiting until `deadline` (`None`
@@ -444,7 +590,9 @@ impl SignalsManager {
     /// as the claim. The returned id stays blocked for every other consumer
     /// until the caller passes it back here or to [`Self::release`], which it
     /// must do exactly once, so the callbacks of one state never run
-    /// concurrently.
+    /// concurrently. A connect and a disconnect block each other the same
+    /// way, so the server's client events run one at a time, in the order
+    /// they were queued.
     pub(crate) fn claim(&self, mut release: Option<u64>, deadline: Option<Instant>) -> Claim {
         loop {
             if self.closed.load(Ordering::Acquire) {
@@ -552,7 +700,50 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::protocol::deserialize_value;
+    use crate::protocol::{deserialize_value, serialize};
+
+    /// The client of the message tests.
+    fn client() -> ClientInfo {
+        ClientInfo::new(7, "127.0.0.1:5000".into(), Role::Active, String::new())
+    }
+
+    /// Room in an `Outstanding` is bounded by count and by bytes, and a
+    /// held change frees its room when it is claimed, also when it was
+    /// logged for want of a callback, or when it is dropped unclaimed.
+    #[test]
+    fn a_held_change_frees_its_room_when_it_leaves_the_queue() {
+        let outstanding = Arc::new(Outstanding::default());
+        let first = outstanding.reserve(60, 2, 100).unwrap();
+        assert!(outstanding.reserve(41, 2, 100).is_none(), "over the bytes");
+        let second = outstanding.reserve(40, 2, 100).unwrap();
+        assert!(outstanding.reserve(0, 2, 100).is_none(), "over the count");
+        drop(first);
+        assert_eq!(outstanding.count(), 1);
+        drop(second);
+        assert_eq!(outstanding.count(), 0);
+
+        let manager = SignalsManager::new();
+        manager.set_register(CLIENT_MESSAGE_ID, true, false);
+        manager.set_register(LOGGING_ID, true, false);
+        let client = ClientInfo::new(1, "127.0.0.1:1".into(), Role::Passive, String::new());
+        for _ in 0..2 {
+            let hold = outstanding.reserve(4, 4, 100);
+            manager.client_message_held(&client, Bytes::from_static(b"oops"), hold);
+        }
+        assert_eq!(outstanding.count(), 2);
+        let (id, _, _) = manager.try_claim(None).unwrap();
+        assert_eq!(id, CLIENT_MESSAGE_ID);
+        assert_eq!(outstanding.count(), 1);
+        manager.set_register(CLIENT_MESSAGE_ID, false, false);
+        assert_eq!(outstanding.count(), 0, "dropped unclaimed");
+
+        let hold = outstanding.reserve(4, 4, 100);
+        manager.client_message_held(&client, Bytes::from_static(b"oops"), hold);
+        assert_eq!(outstanding.count(), 1, "logged");
+        let (id, _, _) = manager.try_claim(Some(id)).unwrap();
+        assert_eq!(id, LOGGING_ID);
+        assert_eq!(outstanding.count(), 0);
+    }
 
     /// A caller that fails before passing an id back to `claim` must not
     /// strand it: `release` is what keeps signals queued behind it reachable.
@@ -785,6 +976,46 @@ mod tests {
         assert_eq!((id, value), (21, b("after reconnect")));
     }
 
+    /// Connects and disconnects are one stream: while a worker runs the
+    /// callbacks of one, no other worker may take the next, or a client's
+    /// `on_disconnect` could run before or alongside its `on_connect`.
+    #[test]
+    fn connects_and_disconnects_are_delivered_one_at_a_time_in_order() {
+        let manager = SignalsManager::new();
+        manager.set_register(ON_CONNECT_ID, true, false);
+        manager.set_register(ON_DISCONNECT_ID, true, false);
+        let one = client();
+        let two = ClientInfo::new(8, "127.0.0.1:5001".into(), Role::Passive, String::new());
+        manager.on_connect(&one);
+        manager.on_connect(&two);
+        manager.on_disconnect(&two);
+        manager.on_disconnect(&one);
+
+        let mut order = Vec::new();
+        let mut last = None;
+        for _ in 0..4 {
+            let (id, _, _) = manager.try_claim(last).unwrap();
+            // A second worker finds nothing while this one delivers.
+            assert!(
+                manager.try_claim(None).is_none(),
+                "another worker took a client event while {id} is delivered"
+            );
+            let attachment = manager.attachment(id).unwrap();
+            let serial = attachment.downcast::<ClientInfo>().unwrap().serial();
+            order.push((id, serial));
+            last = Some(id);
+        }
+        assert_eq!(
+            order,
+            [
+                (ON_CONNECT_ID, 7),
+                (ON_CONNECT_ID, 8),
+                (ON_DISCONNECT_ID, 8),
+                (ON_DISCONNECT_ID, 7)
+            ]
+        );
+    }
+
     /// Pins current behavior: a disconnect discards the client's pending changes
     /// that no callback has claimed yet, but keeps the server's own events.
     #[test]
@@ -796,7 +1027,7 @@ mod tests {
 
         manager.set(22, b("pending"));
         manager.error("logged");
-        manager.on_disconnect();
+        manager.on_disconnect(&client());
         manager.reset();
 
         let mut claimed = Vec::new();
@@ -852,7 +1083,7 @@ mod tests {
             .unwrap()
             .into_bytes();
 
-        manager.client_message(report.clone());
+        manager.client_message(&client(), report.clone());
         let (id, logged, _) = next(&manager, None);
         assert_eq!(id, LOGGING_ID);
         let (level, used) = deserialize_value::<u8>(&logged).unwrap();
@@ -860,18 +1091,24 @@ mod tests {
         // 2 is the level id of a warning.
         assert_eq!(
             (level, text.as_str()),
-            (2, "the client reported: too large")
+            (2, "the client 127.0.0.1:5000 (active) reported: too large")
         );
 
+        // The callback receives the text and, as attachment, the sender.
         manager.set_register(CLIENT_MESSAGE_ID, true, false);
-        manager.client_message(report.clone());
+        manager.client_message(&client(), report.clone());
         let (id, delivered, _) = next(&manager, Some(LOGGING_ID));
         assert_eq!((id, delivered), (CLIENT_MESSAGE_ID, report.clone()));
+        let sender = manager
+            .attachment(CLIENT_MESSAGE_ID)
+            .and_then(|attachment| attachment.downcast::<ClientInfo>().ok())
+            .expect("the message came without its client");
+        assert_eq!(*sender, client());
         assert!(manager.try_claim(Some(CLIENT_MESSAGE_ID)).is_none());
 
         // Once the callback is gone, the messages are logged again.
         manager.set_register(CLIENT_MESSAGE_ID, false, false);
-        manager.client_message(report);
+        manager.client_message(&client(), report);
         let (id, _, _) = next(&manager, None);
         assert_eq!(id, LOGGING_ID);
         assert!(manager.try_claim(Some(LOGGING_ID)).is_none());
@@ -885,13 +1122,13 @@ mod tests {
         manager.set_register(LOGGING_ID, true, false);
         let logged = |text: &str| {
             let report = serialize::<String, 32>(&text.to_string()).unwrap();
-            manager.client_message(report.into_bytes());
+            manager.client_message(&client(), report.into_bytes());
             let (id, logged, _) = next(&manager, None);
             assert_eq!(id, LOGGING_ID);
             let (_, used) = deserialize_value::<u8>(&logged).unwrap();
             let (text, _) = deserialize_value::<String>(&logged[used..]).unwrap();
             manager.release(LOGGING_ID);
-            text.strip_prefix("the client reported: ")
+            text.strip_prefix("the client 127.0.0.1:5000 (active) reported: ")
                 .unwrap()
                 .to_owned()
         };
@@ -906,7 +1143,7 @@ mod tests {
 
         manager.set_register(CLIENT_MESSAGE_ID, true, false);
         let report = serialize::<String, 32>(&long).unwrap().into_bytes();
-        manager.client_message(report.clone());
+        manager.client_message(&client(), report.clone());
         let (id, delivered, _) = next(&manager, None);
         assert_eq!((id, delivered), (CLIENT_MESSAGE_ID, report));
     }

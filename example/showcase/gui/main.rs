@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         "egui-states showcase",
         native_options,
-        Box::new(|cc| MainApp::new(cc, port, host, tls)),
+        Box::new(|cc| MainApp::new(cc, port, host, tls, "showcase (native)")),
     )?;
     Ok(())
 }
@@ -60,7 +60,7 @@ fn main() {
             .start(
                 canvas,
                 web_options,
-                Box::new(move |cc| MainApp::new(cc, port, None, None)),
+                Box::new(move |cc| MainApp::new(cc, port, None, None, "showcase (browser)")),
             )
             .await
             .expect("Failed to start eframe WebRunner");

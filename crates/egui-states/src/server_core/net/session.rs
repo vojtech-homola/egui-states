@@ -14,23 +14,29 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{Notify, OwnedMutexGuard};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 use crate::PROTOCOL_VERSION;
 use crate::event::Event;
 use crate::file_transfer::engine::Engine;
 use crate::protocol::close::{self, Close};
 use crate::protocol::request::RequestFailure;
-use crate::protocol::{FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT, ServerHeader, serialize};
-use crate::server_core::admission::{ClientPolicy, Request};
+use crate::protocol::{
+    FRAME_FLUSH_SIZE, FastVec, MAX_DESCRIPTION, MAX_MSG_COUNT, Role, ServerHeader, serialize,
+};
+use crate::server_core::admission::{ClientInfo, ClientPolicy, Request};
 use crate::server_core::http::origin::OriginPolicy;
 use crate::server_core::http::web::{WebSite, WebSlot};
-use crate::server_core::net::heartbeat::{Activity, Heartbeat};
+use crate::server_core::net::heartbeat::{
+    self, Activity, Heartbeat, next_ping, report_silent, unless_silent,
+};
 use crate::server_core::net::sender::{LaneReceiver, MessageReceiver, MessageSender, SenderData};
 use crate::server_core::net::socket_reader::{ClientMessage, SocketReader, Watched};
 use crate::server_core::net::transport::{
     FrameSink, FrameSource, Listener, Opened, Outgoing, Served,
 };
+use crate::server_core::passive::serve::{self, Passive};
+use crate::server_core::passive::{Hub, PassiveConn};
 use crate::server_core::server::ServerStatesList;
 use crate::server_core::signals::{ON_CONNECT_REQUEST_ID, SignalsManager};
 
@@ -67,6 +73,10 @@ struct ClientReady<L: Listener> {
     socket_tx: L::Sink,
     socket_reader: SocketReader<L::Source>,
     peer_addr: String,
+    /// The role the client asked for.
+    role: Role,
+    /// The client's description of itself; empty when it gave none.
+    description: String,
     /// Whether the connect-request callback accepted it, which overrides the
     /// client policy.
     approved: bool,
@@ -99,6 +109,21 @@ enum Accepted<L: Listener> {
 /// `connected`. The writer sends it in its close frame.
 pub(crate) type CloseSlot = Arc<Mutex<Option<Close>>>;
 
+/// The connected client. The run loop writes it right before `connected`
+/// turns `true`, and the connection's end clears it right after `connected`
+/// turned `false`, so it holds the client whenever `connected` is `true`.
+pub(crate) type Seat = Arc<Mutex<Option<ClientInfo>>>;
+
+/// The connected clients: the client in `seat` while `connected` is `true`,
+/// so the list agrees with `connected` at every moment.
+pub(crate) fn seated(seat: &Seat, connected: &AtomicBool) -> Vec<ClientInfo> {
+    let seat = seat.lock();
+    match seat.as_ref() {
+        Some(client) if connected.load(Ordering::Acquire) => vec![client.clone()],
+        _ => Vec::new(),
+    }
+}
+
 /// Bounds how long sending a close frame to a refused client may take, so a
 /// client that does not read cannot hold its task.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -110,6 +135,8 @@ pub(crate) struct Session {
     pub(crate) connected: Arc<AtomicBool>,
     /// Why the server ends the current connection.
     pub(crate) close: CloseSlot,
+    /// The connected client.
+    pub(crate) seat: Seat,
     /// What happens to a client that connects while another is connected.
     pub(crate) policy: ClientPolicy,
     /// How long the connect-request callback may take to decide.
@@ -121,6 +148,217 @@ pub(crate) struct Session {
     pub(crate) transfers: Engine,
     /// Whether any state uses the low-priority lane.
     pub(crate) low_priority: bool,
+    /// The passive connections; `None` when the server admits none.
+    pub(crate) passives: Option<Arc<Hub>>,
+    /// How many passive clients the server admits.
+    pub(crate) max_passive: usize,
+    /// Faults a test injects.
+    #[cfg(test)]
+    pub(crate) faults: Arc<SessionFaults>,
+}
+
+/// Faults a test injects into the run loop and the passive threads.
+#[cfg(test)]
+pub(crate) struct SessionFaults {
+    /// Faults of the passive threads.
+    pub(crate) passive: Arc<serve::Faults>,
+    /// Starting the thread of a passive client fails.
+    pub(crate) fail_spawn: AtomicBool,
+    /// The run loop holds the next passive client before it admits it: it
+    /// sets `held` and waits for `release`.
+    pub(crate) hold: AtomicBool,
+    pub(crate) held: Event,
+    pub(crate) release: Event,
+    /// Pauses the admission of an active client right after it cleared the
+    /// queue of the previous connection.
+    pub(crate) cleared: crate::server_core::passive::GapHook,
+    /// Pauses the run loop once it admits no more clients, before it closes
+    /// the passive clients admitted during the stop.
+    pub(crate) stopping: crate::test_support::Pause,
+}
+
+#[cfg(test)]
+impl Default for SessionFaults {
+    fn default() -> Self {
+        Self {
+            passive: Arc::default(),
+            fail_spawn: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
+            held: Event::new(),
+            release: Event::new(),
+            cleared: Default::default(),
+            stopping: Default::default(),
+        }
+    }
+}
+
+/// The thread of a passive connection.
+///
+/// Only the connection's `done` is kept, not the connection: what a viewer
+/// that left was still owed is freed when its thread ends, not when the run
+/// loop next wakes up.
+type PassiveThread = (Event, std::thread::JoinHandle<()>);
+
+/// Where a client that passed its handshake goes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    Active,
+    Passive,
+    Refuse(Close),
+}
+
+/// Where a client that asks for `asked` goes; `approved` when the
+/// connect-request callback accepted it, `seat_taken` when an active client
+/// is connected, with `passives` of at most `max_passive` passive clients
+/// connected.
+///
+/// Approval means "accepted in the role asked for": it replaces a connected
+/// active client, but does not lift the limit of passive clients.
+pub(crate) fn place(
+    asked: Role,
+    approved: bool,
+    policy: ClientPolicy,
+    seat_taken: bool,
+    passives: usize,
+    max_passive: usize,
+) -> Placement {
+    let passive = || match passives >= max_passive {
+        true => Placement::Refuse(Close::new(
+            close::FULL,
+            "refused a passive client: the server admits no more passive clients",
+        )),
+        false => Placement::Passive,
+    };
+    match asked {
+        Role::Passive => passive(),
+        Role::Active if !seat_taken || approved => Placement::Active,
+        Role::Active => match policy {
+            ClientPolicy::Replace => Placement::Active,
+            ClientPolicy::Reject => Placement::Refuse(Close::new(
+                close::BUSY,
+                "refused a client: another client is connected",
+            )),
+            ClientPolicy::Passive => passive(),
+        },
+    }
+}
+
+/// Undoes an admission the run loop did not finish: the thread of the
+/// passive connection then ends at once, without queuing a callback.
+struct AdmitGuard(Option<Arc<PassiveConn>>);
+
+impl Drop for AdmitGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            conn.stop.set();
+            conn.admitted.set();
+        }
+    }
+}
+
+/// Admits a passive client: registers its connection, starts its thread,
+/// and queues its `on_connect`, in the order the run loop admits clients.
+#[allow(clippy::too_many_arguments)]
+fn admit_passive<L: Listener>(
+    hub: &Arc<Hub>,
+    client: ClientInfo,
+    socket_tx: L::Sink,
+    socket_reader: SocketReader<L::Source>,
+    session: &Session,
+    pending: &mut JoinSet<Accepted<L>>,
+    threads: &mut Vec<PassiveThread>,
+) {
+    let conn = hub.join(client.clone());
+    let passive = Passive {
+        conn: conn.clone(),
+        hub: hub.clone(),
+        sink: serve::PassiveSink(socket_tx),
+        reader: socket_reader.map_source(serve::PassiveSource),
+        heartbeat: session.heartbeat,
+        signals: session.signals.clone(),
+        #[cfg(test)]
+        faults: session.faults.passive.clone(),
+    };
+    // Given back when the thread cannot start, so the client is told why.
+    let slot = Arc::new(Mutex::new(Some(passive)));
+    let thread_slot = slot.clone();
+    #[cfg(test)]
+    let spawned = match session.faults.fail_spawn.load(Ordering::Relaxed) {
+        true => Err(std::io::Error::other("injected spawn failure")),
+        false => spawn_passive(thread_slot),
+    };
+    #[cfg(not(test))]
+    let spawned = spawn_passive(thread_slot);
+    let handle = match spawned {
+        Ok(handle) => handle,
+        Err(error) => {
+            hub.leave(&conn);
+            session.signals.error(format_args!(
+                "failed to start the thread of a passive client ({}): {error}",
+                client.address()
+            ));
+            if let Some(passive) = slot.lock().take() {
+                let close = Close::new(
+                    close::CLOSED_BY_SERVER,
+                    "the server could not serve the client",
+                );
+                close_unread(pending, passive.sink.0, close);
+            }
+            return;
+        }
+    };
+    let mut guard = AdmitGuard(Some(conn.clone()));
+    session.signals.info(format_args!(
+        "passive client connected ({})",
+        client.address()
+    ));
+    session.signals.on_connect(&client);
+    conn.announced.store(true, Ordering::Release);
+    threads.push((conn.done.clone(), handle));
+    guard.0 = None;
+    conn.admitted.set();
+}
+
+/// Starts the thread of the passive connection in `slot`.
+fn spawn_passive<K: FrameSink, S: FrameSource>(
+    slot: Arc<Mutex<Option<Passive<K, S>>>>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("StatesPassive".to_string())
+        .spawn(move || {
+            let passive = slot.lock().take();
+            if let Some(passive) = passive {
+                serve::run(passive);
+            }
+        })
+}
+
+/// Joins the threads of passive connections that have ended.
+fn join_ended(threads: &mut Vec<PassiveThread>, signals: &SignalsManager) {
+    let mut index = 0;
+    while index < threads.len() {
+        if threads[index].1.is_finished() {
+            let (_, handle) = threads.swap_remove(index);
+            report_join(handle, signals);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// Joins the thread of a passive connection; a thread that panicked has
+/// already cleaned up after itself and is reported.
+pub(crate) fn report_join(handle: std::thread::JoinHandle<()>, signals: &SignalsManager) {
+    if let Err(panic) = handle.join() {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|text| text.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        signals.error(format_args!(
+            "the thread of a passive client panicked: {message}"
+        ));
+    }
 }
 
 /// The file data lane of one connection.
@@ -143,11 +381,12 @@ pub(crate) async fn run<L: Listener>(
     handshake: Handshake,
     web: WebSlot,
     session: Session,
-) -> MessageReceiver {
+) -> (MessageReceiver, Vec<std::thread::JoinHandle<()>>) {
     let Session {
         sender,
         connected,
         close: close_slot,
+        seat,
         policy,
         request_timeout,
         values,
@@ -155,8 +394,12 @@ pub(crate) async fn run<L: Listener>(
         heartbeat,
         transfers,
         low_priority,
+        passives,
+        max_passive,
         ..
     } = session.clone();
+    // The threads of the passive connections, until they have ended.
+    let mut threads: Vec<PassiveThread> = Vec::new();
     let admission = Admission {
         timeout: request_timeout,
         turn: Arc::default(),
@@ -174,6 +417,7 @@ pub(crate) async fn run<L: Listener>(
     let mut downloads: JoinSet<()> = JoinSet::new();
 
     loop {
+        join_ended(&mut threads, &signals);
         // check for stop event, a finished handshake or incoming connection
         let client = tokio::select! {
             biased;
@@ -228,17 +472,61 @@ pub(crate) async fn run<L: Listener>(
             socket_tx,
             socket_reader,
             peer_addr,
+            role,
+            description,
             approved,
             _turn,
         } = client;
 
-        // The authoritative check: no other connection can be published
-        // between it and the takeover below.
-        if !approved && policy == ClientPolicy::Reject && connected.load(Ordering::Acquire) {
-            let reason = "refused a client: another client is connected";
-            signals.warning(format_args!("{reason} ({peer_addr})"));
-            close_unread(&mut pending, socket_tx, Close::new(close::BUSY, reason));
-            continue;
+        // The authoritative decision: only the run loop admits clients, so
+        // no other connection is published between it and the admission,
+        // and passive clients only ever leave meanwhile, which frees room.
+        let placement = place(
+            role,
+            approved,
+            policy,
+            connected.load(Ordering::Acquire),
+            passives.as_ref().map_or(0, |hub| hub.count()),
+            max_passive,
+        );
+        match (placement, &passives) {
+            (Placement::Active, _) => {}
+            (Placement::Passive, Some(hub)) => {
+                #[cfg(test)]
+                if session.faults.hold.swap(false, Ordering::AcqRel) {
+                    session.faults.held.set();
+                    session.faults.release.wait_async().await;
+                }
+                let client = ClientInfo::new(
+                    ClientInfo::next_serial(),
+                    peer_addr,
+                    Role::Passive,
+                    description,
+                );
+                admit_passive::<L>(
+                    hub,
+                    client,
+                    socket_tx,
+                    socket_reader,
+                    &session,
+                    &mut pending,
+                    &mut threads,
+                );
+                // The next connect request is decided against the passive
+                // clients it will see.
+                drop(_turn);
+                continue;
+            }
+            (Placement::Passive, None) => {
+                let close = Close::new(close::FULL, "the server admits no passive clients");
+                close_unread(&mut pending, socket_tx, close);
+                continue;
+            }
+            (Placement::Refuse(close), _) => {
+                signals.warning(format_args!("{} ({peer_addr})", close.reason));
+                close_unread(&mut pending, socket_tx, close);
+                continue;
+            }
         }
 
         let mut rx = match holder {
@@ -262,6 +550,8 @@ pub(crate) async fn run<L: Listener>(
 
         // clean mesage queue and send sync signals
         rx.clear();
+        #[cfg(test)]
+        session.faults.cleared.pause_async().await;
 
         // Transfers are attached before the connection is published, so a
         // send never finds a client without them. Their control frames share
@@ -277,23 +567,20 @@ pub(crate) async fn run<L: Listener>(
             }
         }));
 
-        // The client takes the transfer limits from the first message, before
-        // any transfer frame; nothing else is queued while disconnected.
-        let limits = transfers.limits();
-        let limits = ServerHeader::TransferLimits(
-            u32::try_from(limits.window).unwrap_or(u32::MAX),
-            limits.chunk as u32,
-        );
-        let mut announced = serialize(&limits).map(|data| sender.send(data)).is_ok();
-        // The client watches the connection as long as the server does.
-        if let Some(heartbeat) = heartbeat {
-            let timeout = ServerHeader::Heartbeat(heartbeat.timeout_millis());
-            announced &= serialize(&timeout).map(|data| sender.send(data)).is_ok();
-        }
+        // The granted role, the transfer limits and the heartbeat; the
+        // writer sends them before anything of the queue.
+        let prelude = prelude(&transfers, heartbeat);
 
+        let client = ClientInfo::new(
+            ClientInfo::next_serial(),
+            peer_addr.clone(),
+            Role::Active,
+            description,
+        );
+        *seat.lock() = Some(client.clone());
         connected.store(true, Ordering::Release);
-        let failure = if !announced {
-            Some("failed to serialize the transfer limits or the heartbeat")
+        let failure = if prelude.is_err() {
+            Some("failed to serialize the role, the transfer limits or the heartbeat")
         } else if values.sync.iter().any(|v| v.sync().is_err()) {
             Some("failed to sync value after handshake")
         } else {
@@ -317,6 +604,7 @@ pub(crate) async fn run<L: Listener>(
             // client's acknowledgements, so release them.
             signals.error(error);
             connected.store(false, Ordering::Release);
+            *seat.lock() = None;
             transfers.detach(generation);
             for v in values.ack.values() {
                 v.reset();
@@ -376,25 +664,39 @@ pub(crate) async fn run<L: Listener>(
 
         // After the transfers are attached, so a connect callback can send.
         signals.info(format_args!("client connected ({peer_addr})"));
-        signals.on_connect(peer_addr);
+        signals.on_connect(&client);
 
         let activity = socket_reader.activity();
         let answers = Arc::new(LaneAnswers::default());
-        let reader_handler = tokio::spawn(reader(socket_reader, session.clone(), answers.clone()));
+        let reader_handler = tokio::spawn(reader(
+            socket_reader,
+            session.clone(),
+            answers.clone(),
+            client.clone(),
+        ));
         let handler = tokio::spawn(writer(
             rx,
             socket_tx,
+            prelude.unwrap_or_default(),
             reader_handler,
             activity,
             session.clone(),
             lane,
             answers,
+            client,
         ));
 
         holder = ChannelHolder::Transfer(handler);
     }
 
-    match holder {
+    // No client is admitted any more. A passive client admitted after the
+    // server's own close of every passive one is closed here.
+    #[cfg(test)]
+    session.faults.stopping.pause_async().await;
+    if let Some(hub) = &passives {
+        hub.close_all(Close::new(close::SERVER_STOPPED, "server stopped"));
+    }
+    let rx = match holder {
         // disconnect previous client
         ChannelHolder::Transfer(handler) => {
             signals.debug("terminating previous connection");
@@ -408,7 +710,19 @@ pub(crate) async fn run<L: Listener>(
             handler.await.expect("joining communication handler failed")
         }
         ChannelHolder::Rx(rx) => rx,
+    };
+    // A passive client that ends between frames closes within a second, one
+    // stopped in the middle of a frame at once; the server thread joins the
+    // threads once its runtime is shut down.
+    let ended = async {
+        for (done, _) in &threads {
+            done.wait_async().await;
+        }
+    };
+    if tokio::time::timeout(CLOSE_TIMEOUT, ended).await.is_err() {
+        signals.warning("a passive client did not end within the stop's time");
     }
+    (rx, threads.into_iter().map(|(_, handle)| handle).collect())
 }
 
 /// Sends `close` to a client the run loop will not serve, in a task of
@@ -521,7 +835,11 @@ async fn decide<L: Listener>(
         }
     }
 
-    let (request, answer) = Request::new(client.peer_addr.clone());
+    let (request, answer) = Request::new(
+        client.peer_addr.clone(),
+        client.role,
+        client.description.clone(),
+    );
     let _end = EndRequest(request.clone());
     let decision = timeout_at(deadline, async {
         // A client that leaves while it waits for its turn is never raised.
@@ -604,10 +922,33 @@ async fn handshake_client<L: Listener>(
                 socket_tx.close(Some(refusal.close)).await;
                 return None;
             }
+            // The role and the description come in the handshake's frame; a
+            // client that sends them later is not waited for.
+            let (role, description) = match socket_reader.next_in_frame() {
+                Some(Ok(ClientMessage::Join(role, description))) => (role, description),
+                Some(Err(error)) => {
+                    signals.warning(error);
+                    return None;
+                }
+                Some(Ok(_)) | None => {
+                    signals.warning("expected the client's role in its handshake frame");
+                    return None;
+                }
+            };
+            let description = match check_description(&description) {
+                Ok(description) => description,
+                Err(refusal) => {
+                    signals.warning(&refusal.log);
+                    socket_tx.close(Some(refusal.close)).await;
+                    return None;
+                }
+            };
             Some(ClientReady {
                 socket_tx,
                 socket_reader,
                 peer_addr,
+                role,
+                description,
                 approved: false,
                 _turn: None,
             })
@@ -616,6 +957,28 @@ async fn handshake_client<L: Listener>(
             signals.warning("expected handshake message from client");
             None
         }
+    }
+}
+
+/// Checks a client's description: UTF-8, of at most [`MAX_DESCRIPTION`]
+/// bytes. A client of this library checks it before it connects; this
+/// refuses one that does not.
+fn check_description(description: &[u8]) -> Result<String, Refusal> {
+    if description.len() > MAX_DESCRIPTION {
+        let told = format!("the client description is longer than {MAX_DESCRIPTION} bytes");
+        let log = format!(
+            "refused a client whose description is {} bytes",
+            description.len()
+        );
+        return Err(Refusal::new(close::REFUSED, &told, log));
+    }
+    match std::str::from_utf8(description) {
+        Ok(description) => Ok(description.to_string()),
+        Err(_) => Err(Refusal::new(
+            close::REFUSED,
+            "the client description is not UTF-8",
+            "refused a client whose description is not UTF-8",
+        )),
     }
 }
 
@@ -729,6 +1092,7 @@ async fn reader<S: FrameSource>(
     mut socket_rx: SocketReader<S>,
     session: Session,
     answers: Arc<LaneAnswers>,
+    client: ClientInfo,
 ) {
     let Session {
         sender,
@@ -789,10 +1153,13 @@ async fn reader<S: FrameSource>(
                 None => signals.error(format_args!("value with id {} not found", id)),
             },
             Ok(ClientMessage::Message(data)) => {
-                signals.client_message(data);
+                signals.client_message(&client, data);
             }
             Ok(ClientMessage::Handshake(_, _, _)) => {
                 signals.error("unexpected handshake message after connection established");
+            }
+            Ok(ClientMessage::Join(..)) => {
+                signals.error("unexpected role message after connection established");
             }
             // The engine never waits here: sinks that block have a worker.
             Ok(ClientMessage::Transfer(endpoint, frame, payload)) => {
@@ -858,7 +1225,7 @@ async fn reader<S: FrameSource>(
 /// waiting frame of the low-priority lane or a file chunk first, taking turns
 /// between the two. A busy normal lane then slows the other lanes down but
 /// never stops them.
-const STARVATION_GUARD: usize = 8;
+pub(crate) const STARVATION_GUARD: usize = 8;
 
 /// The client's answers to the marks of the low-priority lane, counted by the
 /// reader for the writer.
@@ -961,19 +1328,40 @@ fn lagging(
     }
 }
 
+/// The first frame of an active connection: the granted role, which the
+/// client requires before anything else, the transfer limits, which it needs
+/// before any transfer frame, and, with a heartbeat, its timeout.
+fn prelude(transfers: &Engine, heartbeat: Option<Heartbeat>) -> Result<Bytes, ()> {
+    let limits = transfers.limits();
+    let limits = ServerHeader::TransferLimits(
+        u32::try_from(limits.window).unwrap_or(u32::MAX),
+        limits.chunk as u32,
+    );
+    let mut frame = serialize::<_, 32>(&ServerHeader::Role(Role::Active))?;
+    frame.extend_from_data(&serialize::<_, 32>(&limits)?);
+    if let Some(heartbeat) = heartbeat {
+        let timeout = ServerHeader::Heartbeat(heartbeat.timeout_millis());
+        frame.extend_from_data(&serialize::<_, 32>(&timeout)?);
+    }
+    Ok(frame.into_bytes())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn writer<K: FrameSink>(
     rx: MessageReceiver,
     mut websocket: K,
+    prelude: Bytes,
     reader_handle: tokio::task::JoinHandle<()>,
     activity: Arc<Activity>,
     session: Session,
     lane: DataLane,
     answers: Arc<LaneAnswers>,
+    client: ClientInfo,
 ) -> MessageReceiver {
     let Session {
         connected,
         close: close_slot,
+        seat,
         values,
         signals,
         heartbeat,
@@ -1011,129 +1399,140 @@ async fn writer<K: FrameSink>(
     // The connection counts as heard from when it starts, however long the
     // initial synchronization took.
     activity.touch();
-    let mut pings = heartbeat.map(|heartbeat| {
-        let interval = heartbeat.interval();
-        let mut pings = interval_at(Instant::now() + interval, interval);
-        pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        pings
-    });
+    let mut pings = heartbeat::pings(heartbeat);
 
-    loop {
-        // Taken on every turn, so answers never wait behind the lanes, and
-        // a flood of them costs one step.
-        low.answered(answers.take());
-        let due = if normal_streak >= STARVATION_GUARD {
-            normal_streak = 0;
-            let due = lagging(&mut low, &mut chunks, chunks_open, chunk_turn);
-            match due {
-                Some(Next::Low(_)) => chunk_turn = true,
-                Some(Next::Chunk(_)) => chunk_turn = false,
-                _ => {}
-            }
-            due
-        } else {
-            None
-        };
-        // Pings go first, so a long burst of state messages cannot starve
-        // the heartbeat. The low-priority lane and then file data go only
-        // when no normal message waits, apart from the starvation guard. An
-        // answer only wakes an idle writer, so answers cannot hold up a lane.
-        // Every branch is cancel safe: each only awaits a channel, a
-        // notification or a timer tick, and a missed tick is delivered by
-        // the next poll.
-        let next = match due {
-            Some(next) => next,
-            None => tokio::select! {
-                biased;
-                () = next_ping(&mut pings) => Next::Ping,
-                message = data_receiver.next() => Next::Message(message),
-                message = low.receiver.next(), if low.has_room() => Next::Low(message),
-                chunk = chunks.recv(), if chunks_open => match chunk {
-                    Some(chunk) => Next::Chunk(chunk),
-                    None => {
-                        chunks_open = false;
-                        continue;
-                    }
+    // The connection's own first frame goes before anything of the queue: a
+    // producer that saw the previous connection may still queue a message
+    // after the queue was cleared for this one.
+    'serve: {
+        if !send(
+            &mut websocket,
+            Outgoing::Binary(prelude),
+            heartbeat,
+            &activity,
+            &signals,
+        )
+        .await
+        {
+            break 'serve;
+        }
+        loop {
+            // Taken on every turn, so answers never wait behind the lanes, and
+            // a flood of them costs one step.
+            low.answered(answers.take());
+            let due = if normal_streak >= STARVATION_GUARD {
+                normal_streak = 0;
+                let due = lagging(&mut low, &mut chunks, chunks_open, chunk_turn);
+                match due {
+                    Some(Next::Low(_)) => chunk_turn = true,
+                    Some(Next::Chunk(_)) => chunk_turn = false,
+                    _ => {}
+                }
+                due
+            } else {
+                None
+            };
+            // Pings go first, so a long burst of state messages cannot starve
+            // the heartbeat. The low-priority lane and then file data go only
+            // when no normal message waits, apart from the starvation guard. An
+            // answer only wakes an idle writer, so answers cannot hold up a lane.
+            // Every branch is cancel safe: each only awaits a channel, a
+            // notification or a timer tick, and a missed tick is delivered by
+            // the next poll.
+            let next = match due {
+                Some(next) => next,
+                None => tokio::select! {
+                    biased;
+                    () = next_ping(&mut pings) => Next::Ping,
+                    message = data_receiver.next() => Next::Message(message),
+                    message = low.receiver.next(), if low.has_room() => Next::Low(message),
+                    chunk = chunks.recv(), if chunks_open => match chunk {
+                        Some(chunk) => Next::Chunk(chunk),
+                        None => {
+                            chunks_open = false;
+                            continue;
+                        }
+                    },
+                    () = answers.arrived.notified() => continue,
                 },
-                () = answers.arrived.notified() => continue,
-            },
-        };
+            };
 
-        let (message, mark) = match next {
-            Next::Message(Some(message)) => {
-                // if not connected, stop thread
-                if !connected.load(Ordering::Acquire) {
+            let (message, mark) = match next {
+                Next::Message(Some(message)) => {
+                    // if not connected, stop thread
+                    if !connected.load(Ordering::Acquire) {
+                        unless_silent(websocket.close(close()), heartbeat, &activity).await;
+                        break;
+                    }
+                    normal_streak += 1;
+                    (Outgoing::Binary(message.into_bytes()), false)
+                }
+                Next::Low(Some(message)) => {
+                    if !connected.load(Ordering::Acquire) {
+                        unless_silent(websocket.close(close()), heartbeat, &activity).await;
+                        break;
+                    }
+                    normal_streak = 0;
+                    low.sent(message.len());
+                    (Outgoing::Binary(message.into_bytes()), true)
+                }
+                Next::Low(None) => {
+                    low.open = false;
+                    continue;
+                }
+                Next::Chunk(chunk) => {
+                    if !connected.load(Ordering::Acquire) {
+                        unless_silent(websocket.close(close()), heartbeat, &activity).await;
+                        break;
+                    }
+                    normal_streak = 0;
+                    (Outgoing::Binary(chunk.into()), false)
+                }
+                // check if message is terminate signal
+                Next::Message(None) => {
+                    signals.debug("closing the connection");
                     unless_silent(websocket.close(close()), heartbeat, &activity).await;
                     break;
                 }
-                normal_streak += 1;
-                (Outgoing::Binary(message.into_bytes()), false)
-            }
-            Next::Low(Some(message)) => {
-                if !connected.load(Ordering::Acquire) {
-                    unless_silent(websocket.close(close()), heartbeat, &activity).await;
-                    break;
+                Next::Ping => {
+                    if let Some(heartbeat) = heartbeat
+                        && activity.silent_for() >= heartbeat.timeout
+                    {
+                        report_silent(&signals, heartbeat);
+                        break;
+                    }
+                    if !std::mem::take(&mut sent_message)
+                        && !send(
+                            &mut websocket,
+                            Outgoing::Binary(keep_alive.clone()),
+                            heartbeat,
+                            &activity,
+                            &signals,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    (Outgoing::Ping, false)
                 }
-                normal_streak = 0;
-                low.sent(message.len());
-                (Outgoing::Binary(message.into_bytes()), true)
-            }
-            Next::Low(None) => {
-                low.open = false;
-                continue;
-            }
-            Next::Chunk(chunk) => {
-                if !connected.load(Ordering::Acquire) {
-                    unless_silent(websocket.close(close()), heartbeat, &activity).await;
-                    break;
-                }
-                normal_streak = 0;
-                (Outgoing::Binary(chunk.into()), false)
-            }
-            // check if message is terminate signal
-            Next::Message(None) => {
-                signals.debug("closing the connection");
-                unless_silent(websocket.close(close()), heartbeat, &activity).await;
+            };
+
+            sent_message |= matches!(message, Outgoing::Binary(_));
+            if !send(&mut websocket, message, heartbeat, &activity, &signals).await {
                 break;
             }
-            Next::Ping => {
-                if let Some(heartbeat) = heartbeat
-                    && activity.silent_for() >= heartbeat.timeout
-                {
-                    report_silent(&signals, heartbeat);
-                    break;
-                }
-                if !std::mem::take(&mut sent_message)
-                    && !send(
-                        &mut websocket,
-                        Outgoing::Binary(keep_alive.clone()),
-                        heartbeat,
-                        &activity,
-                        &signals,
-                    )
-                    .await
-                {
-                    break;
-                }
-                (Outgoing::Ping, false)
+            if mark
+                && !send(
+                    &mut websocket,
+                    Outgoing::Binary(lane_mark.clone()),
+                    heartbeat,
+                    &activity,
+                    &signals,
+                )
+                .await
+            {
+                break;
             }
-        };
-
-        sent_message |= matches!(message, Outgoing::Binary(_));
-        if !send(&mut websocket, message, heartbeat, &activity, &signals).await {
-            break;
-        }
-        if mark
-            && !send(
-                &mut websocket,
-                Outgoing::Binary(lane_mark.clone()),
-                heartbeat,
-                &activity,
-                &signals,
-            )
-            .await
-        {
-            break;
         }
     }
 
@@ -1151,12 +1550,20 @@ async fn writer<K: FrameSink>(
 
     signals.info("client disconnected");
     connected.store(false, Ordering::Release);
+    {
+        // The next client is published only after this writer has ended, so
+        // the seat still holds this one; checked all the same.
+        let mut seat = seat.lock();
+        if seat.as_ref() == Some(&client) {
+            *seat = None;
+        }
+    }
     // The reader is gone, so no answer slips in; every question fails
     // before `on_disconnect` runs, so it sees no busy query.
     for query in values.queries.values() {
         query.reset();
     }
-    signals.on_disconnect();
+    signals.on_disconnect(&client);
 
     // reset all pendings values
     for v in values.ack.values() {
@@ -1199,45 +1606,12 @@ async fn send<K: FrameSink>(
     }
 }
 
-async fn next_ping(pings: &mut Option<Interval>) {
-    match pings {
-        Some(pings) => {
-            pings.tick().await;
-        }
-        None => std::future::pending().await,
-    }
-}
-
-/// Runs `operation` to completion, or with a heartbeat until the client has
-/// been silent for the heartbeat timeout; `None` means the client went silent.
-async fn unless_silent<T>(
-    operation: impl Future<Output = T>,
-    heartbeat: Option<Heartbeat>,
-    activity: &Activity,
-) -> Option<T> {
-    match heartbeat {
-        None => Some(operation.await),
-        Some(heartbeat) => tokio::select! {
-            biased;
-            output = operation => Some(output),
-            () = activity.expired(heartbeat.timeout) => None,
-        },
-    }
-}
-
-fn report_silent(signals: &SignalsManager, heartbeat: Heartbeat) {
-    signals.warning(format_args!(
-        "client sent nothing for {:?}, disconnecting it",
-        heartbeat.timeout
-    ));
-}
-
 // A helper struct to receive from MessageReceiver and create micro-batches
 /// Messages larger than this are not merged with others into one frame:
 /// appending would copy them again, and they fill a frame on their own. In
 /// the `burst` benchmark merging 16 KiB messages is a gain and merging
 /// 100 KiB messages a loss.
-const MERGE_LIMIT: usize = 64 * 1024;
+pub(crate) const MERGE_LIMIT: usize = 64 * 1024;
 
 struct DataReceiver {
     rx: LaneReceiver,
@@ -1276,7 +1650,7 @@ impl DataReceiver {
                         self.send_next = Some((next_msg, send_now));
                         break;
                     }
-                    msg.extend_from_data(&next_msg);
+                    msg.extend_from(&next_msg);
                     counter += 1;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -1300,12 +1674,13 @@ mod tests {
 
     use super::{DataReceiver, MERGE_LIMIT};
     use crate::protocol::{FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT};
+    use crate::server_core::net::sender::SenderData;
 
-    fn data(size: usize) -> FastVec<32> {
-        FastVec::Heap((0..size).map(|i| (i % 251) as u8).collect())
+    fn data(size: usize) -> SenderData {
+        SenderData::Owned(FastVec::Heap((0..size).map(|i| (i % 251) as u8).collect()))
     }
 
-    async fn frames(messages: Vec<(FastVec<32>, bool)>) -> Vec<Vec<u8>> {
+    async fn frames(messages: Vec<(SenderData, bool)>) -> Vec<Vec<u8>> {
         let (tx, rx) = unbounded_channel();
         for message in messages {
             tx.send(Some(message)).unwrap();
@@ -1393,12 +1768,85 @@ mod tests {
         assert!(receiver.next().await.is_none());
     }
 
+    fn shared(size: usize) -> SenderData {
+        SenderData::Shared(data(size).into_bytes())
+    }
+
+    /// The same messages, once all owned and once with every other one
+    /// shared, give the same frames: a shared message merges like an owned
+    /// one, before or after it.
+    #[tokio::test]
+    async fn data_receiver_merges_shared_messages_like_owned_ones() {
+        let sizes = [10, 20, 5, 40, MERGE_LIMIT, 7, 3, 11];
+        let owned = sizes.iter().map(|size| (data(*size), false)).collect();
+        let mixed = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| match index % 2 {
+                0 => (shared(*size), false),
+                _ => (data(*size), false),
+            })
+            .collect();
+        let owned = frames(owned).await;
+        assert_eq!(owned, [joined(&sizes)]);
+        assert_eq!(frames(mixed).await, owned);
+    }
+
+    #[tokio::test]
+    async fn data_receiver_merges_an_owned_message_after_a_shared_one() {
+        let frames = frames(vec![(shared(10), false), (data(5), false)]).await;
+        assert_eq!(frames, [joined(&[10, 5])]);
+    }
+
+    #[tokio::test]
+    async fn data_receiver_merges_a_shared_message_after_an_owned_one() {
+        let frames = frames(vec![(data(10), false), (shared(5), false)]).await;
+        assert_eq!(frames, [joined(&[10, 5])]);
+    }
+
+    /// A shared message above the merge limit goes alone and is not copied:
+    /// the frame holds the very bytes the other holders keep.
+    #[tokio::test]
+    async fn data_receiver_sends_a_large_shared_message_alone_without_a_copy() {
+        let large = data(MERGE_LIMIT + 1).into_bytes();
+        let (tx, rx) = unbounded_channel();
+        tx.send(Some((data(5), false))).unwrap();
+        tx.send(Some((SenderData::Shared(large.clone()), false)))
+            .unwrap();
+        tx.send(Some((data(6), false))).unwrap();
+        drop(tx);
+
+        let mut receiver = DataReceiver::new(rx);
+        assert_eq!(receiver.next().await.unwrap().into_bytes(), bytes(5));
+        let frame = receiver.next().await.unwrap().into_bytes();
+        assert_eq!(frame.as_ptr(), large.as_ptr());
+        assert_eq!(frame, large);
+        assert_eq!(receiver.next().await.unwrap().into_bytes(), bytes(6));
+        assert!(receiver.next().await.is_none());
+    }
+
+    /// A shared message that a merge extends is copied, never written to.
+    #[tokio::test]
+    async fn data_receiver_leaves_a_merged_shared_message_untouched() {
+        let first = data(10).into_bytes();
+        let (tx, rx) = unbounded_channel();
+        tx.send(Some((SenderData::Shared(first.clone()), false)))
+            .unwrap();
+        tx.send(Some((data(5), false))).unwrap();
+        drop(tx);
+
+        let mut receiver = DataReceiver::new(rx);
+        let frame = receiver.next().await.unwrap().into_bytes();
+        assert_eq!(frame.as_ref(), joined(&[10, 5]));
+        assert_eq!(first, bytes(10));
+    }
+
     #[tokio::test]
     async fn data_receiver_respects_message_count_limit() {
         let marker = |index: usize| (index % 251) as u8;
         let (tx, rx) = unbounded_channel();
         for index in 0..MAX_MSG_COUNT + 2 {
-            tx.send(Some((FastVec::Heap(vec![marker(index)]), false)))
+            tx.send(Some((FastVec::Heap(vec![marker(index)]).into(), false)))
                 .unwrap();
         }
         drop(tx);
@@ -1417,6 +1865,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "passive_tests.rs"]
+mod passive_tests;
+
+#[cfg(test)]
 mod run_tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::AtomicUsize;
@@ -1431,6 +1883,7 @@ mod run_tests {
     use crate::file_transfer::shared::TransferShared;
     use crate::file_transfer::source::Source;
     use crate::file_transfer::{TransferError, TransferProfile};
+    use crate::protocol::Role as ClientRole;
     use crate::protocol::file_transfer::{FileEntry, OfferBody};
     use crate::protocol::{ClientHeader, FastVec};
     use crate::server_core::net::transport::Incoming;
@@ -1461,7 +1914,12 @@ mod run_tests {
     }
 
     fn handshake() -> Vec<u8> {
-        postcard::to_stdvec(&ClientHeader::Handshake(PROTOCOL_VERSION, None, None)).unwrap()
+        handshake_as(ClientRole::Active, "")
+    }
+
+    /// A handshake frame that asks for `role` with `description`.
+    fn handshake_as(role: ClientRole, description: &str) -> Vec<u8> {
+        crate::protocol::handshake_frame(PROTOCOL_VERSION, None, None, role, description)
     }
 
     /// Opens an in-memory connection and sends the protocol handshake.
@@ -1507,10 +1965,12 @@ mod run_tests {
     struct TestServer {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
+        seat: Seat,
         stop_event: Event,
         probe: Arc<ResetProbe>,
         transfers: Engine,
-        handle: JoinHandle<MessageReceiver>,
+        faults: Arc<SessionFaults>,
+        handle: JoinHandle<(MessageReceiver, Vec<std::thread::JoinHandle<()>>)>,
     }
 
     impl TestServer {
@@ -1582,6 +2042,8 @@ mod run_tests {
             };
             values.ack.insert(1, probe.clone());
             let transfers = Engine::new(crate::file_transfer::engine::Side::Server, None);
+            let seat = Seat::default();
+            let faults = Arc::<SessionFaults>::default();
             let handle = tokio::spawn(run(
                 listener,
                 rx,
@@ -1596,6 +2058,7 @@ mod run_tests {
                     sender: sender.clone(),
                     connected: connected.clone(),
                     close: CloseSlot::default(),
+                    seat: seat.clone(),
                     policy,
                     request_timeout,
                     values,
@@ -1603,20 +2066,30 @@ mod run_tests {
                     heartbeat,
                     transfers: transfers.clone(),
                     low_priority: false,
+                    passives: None,
+                    max_passive: 0,
+                    faults: faults.clone(),
                 },
             ));
             Self {
                 sender,
                 connected,
+                seat,
                 stop_event,
                 probe,
                 transfers,
+                faults,
                 handle,
             }
         }
 
         fn connected(&self) -> bool {
             self.connected.load(Ordering::Acquire)
+        }
+
+        /// The connected clients, as `Server::clients` lists them.
+        fn clients(&self) -> Vec<ClientInfo> {
+            seated(&self.seat, &self.connected)
         }
 
         /// Offers one byte on [`ENDPOINT`].
@@ -1649,10 +2122,19 @@ mod run_tests {
     }
 
     /// Records the frames a writer sends.
-    struct FrameLog(mpsc::UnboundedSender<Outgoing>);
+    /// Logs the frames a writer sends after its prelude, which it checks
+    /// comes first.
+    struct FrameLog(mpsc::UnboundedSender<Outgoing>, Option<Bytes>);
+
+    /// The prelude the writer tests pass.
+    const PRELUDE: &[u8] = b"prelude";
 
     impl FrameSink for FrameLog {
         async fn send_frame(&mut self, frame: Outgoing) -> Result<(), String> {
+            if let Some(prelude) = self.1.take() {
+                assert!(matches!(&frame, Outgoing::Binary(sent) if *sent == prelude));
+                return Ok(());
+            }
             self.0
                 .send(frame)
                 .map_err(|_| "the log is gone".to_string())
@@ -1698,6 +2180,7 @@ mod run_tests {
                 sender: sender.clone(),
                 connected: Arc::new(AtomicBool::new(true)),
                 close: CloseSlot::default(),
+                seat: Seat::default(),
                 policy: ClientPolicy::default(),
                 request_timeout: Duration::from_secs(5),
                 values: Default::default(),
@@ -1705,20 +2188,26 @@ mod run_tests {
                 heartbeat: None,
                 transfers,
                 low_priority: true,
+                passives: None,
+                max_passive: 0,
+                faults: Default::default(),
             };
             let answers = Arc::new(LaneAnswers::default());
             let writer_answers = answers.clone();
             let handle = tokio::spawn(async move {
                 // Keeps the file lane open for the run.
                 let _chunk_tx = chunk_tx;
+                let prelude = Bytes::from_static(PRELUDE);
                 writer(
                     rx,
-                    FrameLog(log),
+                    FrameLog(log, Some(prelude.clone())),
+                    prelude,
                     idle(),
                     Activity::new(),
                     session,
                     lane,
                     writer_answers,
+                    ClientInfo::new(0, "test".into(), ClientRole::Active, String::new()),
                 )
                 .await
             });
@@ -1763,7 +2252,7 @@ mod run_tests {
     const LARGE: usize = MERGE_LIMIT + 1;
 
     fn message(marker: u8, len: usize) -> SenderData {
-        FastVec::Heap(vec![marker; len])
+        FastVec::Heap(vec![marker; len]).into()
     }
 
     /// Normal messages go first. The low-priority lane then sends while its
@@ -1869,6 +2358,9 @@ mod run_tests {
             );
             assert!(server.released(), "pending states were not reset");
             assert!(!server.connected());
+            // The failed client is not listed, and its seat is free.
+            assert!(server.clients().is_empty());
+            assert!(server.seat.lock().is_none());
             // Its transfers are detached with it.
             assert_eq!(
                 server.send_transfer().err(),
@@ -1881,6 +2373,9 @@ mod run_tests {
                 .expect("the next client was not synchronized");
             assert!(matches!(update, Some(Outgoing::Binary(_))));
             assert!(server.connected());
+            let clients = server.clients();
+            assert_eq!(clients.len(), 1);
+            assert_eq!(clients[0].role(), ClientRole::Active);
             server.stop().await;
         });
     }
@@ -1904,6 +2399,79 @@ mod run_tests {
             assert!(matches!(synced, Ok(Some(Outgoing::Binary(_)))));
             assert!(server.connected());
             assert_eq!(second.close_reason(), None);
+            server.stop().await;
+        });
+    }
+
+    /// The first `count` messages of a frame, as their headers; none of them
+    /// may carry a payload.
+    fn headers(frame: &[u8], count: usize) -> Vec<ServerHeader> {
+        let mut rest = frame;
+        let mut headers = Vec::new();
+        for _ in 0..count {
+            let (header, after) = postcard::take_from_bytes::<ServerHeader>(rest).unwrap();
+            rest = after;
+            headers.push(header);
+        }
+        headers
+    }
+
+    /// A producer that checked the connection of the replaced client and
+    /// queues its message only once the takeover has cleared the queue
+    /// still comes after the new connection's role, transfer limits and
+    /// heartbeat, which the client needs before any other message.
+    #[test]
+    fn a_late_producer_never_precedes_the_role_of_a_new_connection() {
+        use crate::server_core::states::value::ValueStaticCore;
+        block_on(async {
+            let (server, connector) =
+                TestServer::memory_with(Some(TEST_HEARTBEAT), SignalsManager::new(), Vec::new());
+            let mut first = connect(&connector);
+            let synced = tokio::time::timeout(DEADLINE, first.frames.recv()).await;
+            assert!(matches!(synced, Ok(Some(Outgoing::Binary(_)))));
+
+            let state = ValueStaticCore::new(
+                "root.static".into(),
+                77,
+                1,
+                Bytes::from_static(&[1]),
+                server.sender.clone(),
+                server.connected.clone(),
+            );
+            state.gap.arm();
+            let producer = {
+                let state = state.clone();
+                std::thread::spawn(move || state.set(Bytes::from_static(&[2])).unwrap())
+            };
+            state.gap.reached.wait_async().await;
+            server.faults.cleared.arm();
+            let mut second = connect(&connector);
+            server.faults.cleared.reached.wait_async().await;
+            state.gap.release.set();
+            producer.join().unwrap();
+            server.faults.cleared.release.set();
+
+            let Ok(Some(Outgoing::Binary(frame))) =
+                tokio::time::timeout(DEADLINE, second.frames.recv()).await
+            else {
+                panic!("the new client got no frame");
+            };
+            let headers = headers(&frame, 3);
+            assert!(
+                matches!(
+                    headers[..],
+                    [
+                        ServerHeader::Role(ClientRole::Active),
+                        ServerHeader::TransferLimits(..),
+                        ServerHeader::Heartbeat(_),
+                    ]
+                ),
+                "the new client's first messages: {:?}",
+                headers
+                    .iter()
+                    .map(std::mem::discriminant)
+                    .collect::<Vec<_>>()
+            );
             server.stop().await;
         });
     }
@@ -2313,14 +2881,15 @@ mod run_tests {
                     headers.push(header);
                 }
             }
+            assert!(matches!(headers[0], ServerHeader::Role(ClientRole::Active)));
             assert!(matches!(
-                headers[0],
+                headers[1],
                 ServerHeader::TransferLimits(window, chunk)
                     if u64::from(window) == limits.window && chunk as usize == limits.chunk
             ));
-            assert!(matches!(headers[1], ServerHeader::Update(_)));
+            assert!(matches!(headers[2], ServerHeader::Update(_)));
             assert!(matches!(
-                headers[2],
+                headers[3],
                 ServerHeader::Transfer(ENDPOINT, TransferFrame::Offer { .. }, _)
             ));
             server.stop().await;
@@ -2481,8 +3050,9 @@ mod run_tests {
             let headers: Vec<_> = received.iter().flat_map(|(_, headers)| headers).collect();
             assert!(
                 matches!(
-                    headers[..2],
+                    headers[..3],
                     [
+                        ServerHeader::Role(ClientRole::Active),
                         ServerHeader::TransferLimits(..),
                         ServerHeader::Heartbeat(400)
                     ]
@@ -2608,6 +3178,178 @@ mod run_tests {
                 "pending states were not released"
             );
             drop(client);
+            server.stop().await;
+        });
+    }
+
+    /// Opens an in-memory connection and sends each of `frames` as a frame.
+    fn connect_frames(connector: &MemoryConnector, frames: &[Vec<u8>]) -> MemoryClient {
+        let client = connector.connect().unwrap();
+        for frame in frames {
+            client
+                .send
+                .send(Incoming::Binary(frame.clone().into()))
+                .unwrap();
+        }
+        client
+    }
+
+    /// The granted role is the first message of an accepted connection,
+    /// before the synchronization.
+    #[test]
+    fn the_first_message_of_an_accepted_connection_is_the_granted_role() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let mut client = connect(&connector);
+            let Some(Outgoing::Binary(bytes)) = frame(&mut client).await else {
+                panic!("the client received no message");
+            };
+            let (header, _) = postcard::take_from_bytes::<ServerHeader>(&bytes).unwrap();
+            assert!(matches!(header, ServerHeader::Role(ClientRole::Active)));
+            server.stop().await;
+        });
+    }
+
+    /// No passive client is admitted yet: a client asking for the passive
+    /// role is refused as full, and an active client still connects.
+    #[test]
+    fn a_passive_client_is_refused_as_full() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let viewer = handshake_as(ClientRole::Passive, "viewer");
+            let mut passive = connect_frames(&connector, &[viewer]);
+            let closed = tokio::time::timeout(DEADLINE, passive.closed())
+                .await
+                .expect("the passive client was not closed");
+            assert_eq!(closed.map(|close| close.code), Some(close::FULL));
+            assert!(!server.connected());
+
+            let mut active = connect(&connector);
+            assert!(matches!(
+                frame(&mut active).await,
+                Some(Outgoing::Binary(_))
+            ));
+            assert!(until(DEADLINE, || server.connected()).await);
+            server.stop().await;
+        });
+    }
+
+    /// The connect-request callback sees the role asked for and the
+    /// description; approval does not lift the limit of passive clients.
+    #[test]
+    fn an_approved_passive_client_is_still_refused_as_full() {
+        block_on(async {
+            let signals = SignalsManager::new();
+            let requests = Requests::new(&signals);
+            let (server, connector) = TestServer::memory_policy(ClientPolicy::Replace, signals);
+            let viewer = handshake_as(ClientRole::Passive, "a viewer 🦀");
+            let mut passive = connect_frames(&connector, &[viewer]);
+            let request = requests.next();
+            assert_eq!(request.role(), ClientRole::Passive);
+            assert_eq!(request.description(), "a viewer 🦀");
+            request.answer(true);
+            let closed = tokio::time::timeout(DEADLINE, passive.closed())
+                .await
+                .expect("the passive client was not closed");
+            assert_eq!(closed.map(|close| close.code), Some(close::FULL));
+            assert!(!server.connected());
+
+            let active = connect(&connector);
+            let request = requests.next();
+            assert_eq!(request.role(), ClientRole::Active);
+            assert_eq!(request.description(), "");
+            request.answer(true);
+            assert!(until(DEADLINE, || server.connected()).await);
+            drop(active);
+            server.stop().await;
+        });
+    }
+
+    /// A client of protocol 7 sends its handshake without a role; it is still
+    /// told that the protocols differ.
+    #[test]
+    fn a_handshake_of_another_protocol_without_a_join_is_told_the_mismatch() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let handshake = postcard::to_stdvec(&ClientHeader::Handshake(7, None, None)).unwrap();
+            let mut old = connect_frames(&connector, &[handshake]);
+            let closed = tokio::time::timeout(DEADLINE, old.closed()).await.unwrap();
+            assert_eq!(
+                closed.map(|close| close.code),
+                Some(close::PROTOCOL_MISMATCH)
+            );
+            server.stop().await;
+        });
+    }
+
+    /// The role must come in the handshake's frame: a handshake alone is
+    /// dropped at once, also when the role follows in a second frame.
+    #[test]
+    fn a_handshake_without_a_join_in_its_frame_is_dropped_at_once() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let handshake =
+                postcard::to_stdvec(&ClientHeader::Handshake(PROTOCOL_VERSION, None, None))
+                    .unwrap();
+            let join = postcard::to_stdvec(&ClientHeader::Join(ClientRole::Active, 0)).unwrap();
+            for frames in [vec![handshake.clone()], vec![handshake, join]] {
+                let start = std::time::Instant::now();
+                let mut client = connect_frames(&connector, &frames);
+                let closed = tokio::time::timeout(DEADLINE, client.closed())
+                    .await
+                    .expect("the client was not dropped");
+                assert!(closed.is_none(), "{closed:?}");
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "the server waited {:?} for the role",
+                    start.elapsed()
+                );
+                assert!(!server.connected());
+            }
+            server.stop().await;
+        });
+    }
+
+    /// A description of up to 128 bytes is accepted; a longer one, or one
+    /// that is not UTF-8, is refused.
+    #[test]
+    fn a_description_over_the_limit_is_refused() {
+        block_on(async {
+            let (server, connector) = TestServer::memory(None);
+            let long = "x".repeat(MAX_DESCRIPTION + 1);
+            let mut refused =
+                connect_frames(&connector, &[handshake_as(ClientRole::Active, &long)]);
+            let closed = tokio::time::timeout(DEADLINE, refused.closed())
+                .await
+                .unwrap()
+                .expect("the client was refused without a reason");
+            assert_eq!(closed.code, close::REFUSED);
+            assert!(
+                closed.reason.contains("longer than 128 bytes"),
+                "{closed:?}"
+            );
+
+            let mut invalid =
+                postcard::to_stdvec(&ClientHeader::Handshake(PROTOCOL_VERSION, None, None))
+                    .unwrap();
+            invalid
+                .extend(postcard::to_stdvec(&ClientHeader::Join(ClientRole::Active, 2)).unwrap());
+            invalid.extend([0xff, 0xfe]);
+            let mut refused = connect_frames(&connector, &[invalid]);
+            let closed = tokio::time::timeout(DEADLINE, refused.closed())
+                .await
+                .unwrap();
+            assert_eq!(closed.map(|close| close.code), Some(close::REFUSED));
+            assert!(!server.connected());
+
+            let longest = "x".repeat(MAX_DESCRIPTION);
+            let mut accepted =
+                connect_frames(&connector, &[handshake_as(ClientRole::Active, &longest)]);
+            assert!(matches!(
+                frame(&mut accepted).await,
+                Some(Outgoing::Binary(_))
+            ));
+            assert!(until(DEADLINE, || server.connected()).await);
             server.stop().await;
         });
     }

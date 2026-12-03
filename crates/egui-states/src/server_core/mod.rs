@@ -5,6 +5,7 @@ pub(crate) mod http;
 pub(crate) mod net;
 #[cfg(test)]
 mod packer_reference;
+pub(crate) mod passive;
 pub(crate) mod server;
 pub(crate) mod signals;
 pub(crate) mod states;

@@ -19,8 +19,8 @@ fn generated_server_events_report_failures_at_the_caller() {
     let connect_line = line!() + 1;
     let _connect = server.on_connect(|_| -> s::Result<()> { Err(ServerError::new("no greeting")) });
     let disconnect_line = line!() + 1;
-    let _disconnect = server.on_disconnect(|| Err(ServerError::new("no farewell")));
-    let _message = server.on_client_message(|_| Ok(()));
+    let _disconnect = server.on_disconnect(|_| Err(ServerError::new("no farewell")));
+    let _message = server.on_client_message(|_, _| Ok(()));
     let _request = server.on_connect_request(|_| true);
     process::checked_output(
         std::process::Command::new(env!("CARGO_BIN_EXE_client-probe"))

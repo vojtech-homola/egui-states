@@ -7,28 +7,28 @@ use std::net::Ipv6Addr;
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use egui::Context;
 use futures_util::FutureExt;
 use futures_util::future::{AbortHandle, Abortable, Either, select};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::LOG_TARGET;
 use crate::PROTOCOL_VERSION;
 use crate::State;
 use crate::client::messages::{
-    ChannelMessage, MessageSender, MessagesSerializer, ReadError, ServerFrames, ServerMessage,
-    ServerReader, handle_message,
+    ChannelMessage, MessageSender, MessagesSerializer, ReadError, ServerFrames, ServerReader,
+    handle_message,
 };
 use crate::client::net::timer::{self, Sleep};
 use crate::client::states_creator::{StatesCreatorClient, ValuesList};
 use crate::event::Event;
 use crate::protocol::close;
 use crate::protocol::query::QueryFailure;
-use crate::protocol::{ClientHeader, FastVec, ServerHeader};
+use crate::protocol::{ClientHeader, FastVec, MAX_DESCRIPTION, Role, ServerHeader};
 
 use crate::client::net::Target;
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,6 +53,8 @@ struct Settings {
     target: Target,
     version: Option<u64>,
     token: Option<String>,
+    /// The client's description of itself, sent with every handshake.
+    description: String,
     connect_timeout: Duration,
     reconnect: Option<Reconnect>,
 }
@@ -67,18 +69,23 @@ struct Settings {
 ///   [`CloseReason::ConnectionLost`] and [`CloseReason::ServerStopped`] after
 ///   [`Self::delay`], which doubles with each failed attempt up to
 ///   [`Self::max_delay`];
-/// - [`CloseReason::Busy`] after [`Self::busy_delay`], since another client
-///   holds the connection. The server drops a client that stopped answering
-///   after its heartbeat timeout, so a connection the network left half-open
-///   frees the server in time.
+/// - [`CloseReason::Busy`] and [`CloseReason::Full`] after
+///   [`Self::busy_delay`], since other clients hold the connections. The
+///   server drops a client that stopped answering after its heartbeat
+///   timeout, so a connection the network left half-open frees the server in
+///   time.
 ///
 /// Every wait is at least 100 ms; a shorter one in any field counts as
 /// 100 ms.
 ///
 /// Every other reason waits for [`Client::connect`], as without reconnecting:
-/// a version, token or protocol mismatch would fail again, a refusal was the
+/// a version, token or protocol mismatch and settings that cannot work
+/// ([`CloseReason::InvalidSettings`]) would fail again, a refusal was the
 /// server's decision, and retrying after [`CloseReason::Replaced`] would take
 /// the connection back from the client that replaced this one.
+///
+/// An automatic attempt asks for the role of the last call to
+/// [`Client::connect`] or [`Client::connect_as`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reconnect {
     /// How long the client waits before the first new attempt. Default
@@ -87,7 +94,7 @@ pub struct Reconnect {
     /// The longest wait between attempts. Default 5 s.
     pub max_delay: Duration,
     /// How long the client waits after the server refused it as
-    /// [`CloseReason::Busy`]. Default 5 s.
+    /// [`CloseReason::Busy`] or [`CloseReason::Full`]. Default 5 s.
     pub busy_delay: Duration,
 }
 
@@ -130,7 +137,7 @@ impl Retry {
     fn after(&mut self, reason: Option<CloseReason>) -> Option<Duration> {
         let policy = self.policy?;
         match reason? {
-            CloseReason::Busy => Some(policy.busy_delay.max(MIN_RETRY_DELAY)),
+            CloseReason::Busy | CloseReason::Full => Some(policy.busy_delay.max(MIN_RETRY_DELAY)),
             CloseReason::Unreachable
             | CloseReason::Timeout
             | CloseReason::ConnectionLost
@@ -284,7 +291,19 @@ async fn start_gui_client(
             client.set_state(ConnectionState::NotConnected);
             continue;
         }
+        client.begin_attempt();
         client.set_state(ConnectionState::Connecting);
+
+        // A description the server would refuse fails the attempt before a
+        // connection is opened, as other settings that cannot work do.
+        if settings.description.len() > MAX_DESCRIPTION {
+            let error = format!(
+                "the client description is {} bytes; at most {MAX_DESCRIPTION} are allowed",
+                settings.description.len()
+            );
+            next = retry.attempt_failed(&mut rx, &client, CloseReason::InvalidSettings, error);
+            continue;
+        }
 
         // On native targets the timeout bounds the whole attempt, and a
         // disconnect cancels the opening. In the browser the timeout starts
@@ -332,10 +351,13 @@ async fn start_gui_client(
         }
 
         // communicate handshake and initialization -------------------------
+        // An automatic attempt asks for the role of the last connect call.
         let message = ClientHeader::serialize_handshake(
             PROTOCOL_VERSION,
             settings.version,
             settings.token.clone(),
+            client.asked(),
+            &settings.description,
         );
         // Nothing is queued for this connection yet, so a shutdown can drop it.
         let Some(sent) = client.until_shutdown(socket_send.send(message)).await else {
@@ -356,8 +378,8 @@ async fn start_gui_client(
         let Some(answer) = client.until_shutdown(answer).await else {
             return;
         };
-        let first = match answer {
-            Ok(Answer::Accepted(first)) => first,
+        let granted = match answer {
+            Ok(Answer::Accepted(granted)) => granted,
             Ok(Answer::NotAccepted(reason, error)) => {
                 next = retry.attempt_failed(&mut rx, &client, reason, error);
                 continue;
@@ -374,13 +396,24 @@ async fn start_gui_client(
                 continue;
             }
         };
+        // The grant is known before any state message is applied, and the
+        // UI repaints, so it can disable its widgets on a passive client.
+        client.grant(granted);
         // Take values from the closed connection were takeable until now.
         vals.connected();
         client.set_state(ConnectionState::Connected);
         retry.reset();
 
-        let session =
-            run_session(socket_read, socket_send, rx, &vals, &sender, &client, first).await;
+        let session = run_session(
+            socket_read,
+            socket_send,
+            rx,
+            &vals,
+            &sender,
+            &client,
+            granted,
+        )
+        .await;
         let end = match session {
             Ok((rx_back, end)) => {
                 rx = rx_back;
@@ -425,8 +458,8 @@ async fn start_gui_client(
 
 /// How the wait for the server's answer to the handshake ended.
 enum Answer {
-    /// The server accepted the client; holds its first message.
-    Accepted(ServerMessage),
+    /// The server accepted the client; holds the role it granted.
+    Accepted(Role),
     /// The server refused the client, the connection broke, or no answer came
     /// in time.
     NotAccepted(CloseReason, String),
@@ -436,9 +469,10 @@ enum Answer {
 
 /// Waits for the server's answer to the handshake.
 ///
-/// The server answers an accepted handshake with its synchronization
-/// messages and closes the connection of a refused client. `attempt` bounds
-/// the wait; a connect-request notice from the server sets a new deadline.
+/// The server answers an accepted handshake with the role it granted,
+/// followed by its synchronization messages, and closes the connection of a
+/// refused client. `attempt` bounds the wait; a connect-request notice from
+/// the server sets a new deadline.
 ///
 /// Until the server accepts the client, the client writes nothing: the
 /// server reads a waiting client only to notice that it left. What the UI
@@ -477,7 +511,11 @@ async fn await_answer(
                 let wait = Duration::from_millis(millis.into()) + APPROVAL_MARGIN;
                 deadline = timer::sleep(wait);
             }
-            Ok(message) => return Answer::Accepted(message),
+            Ok((ServerHeader::Role(role), _)) => return Answer::Accepted(role),
+            Ok(_) => {
+                let error = "the server did not send the granted role".to_string();
+                return Answer::NotAccepted(CloseReason::ConnectionLost, error);
+            }
             Err(error) => {
                 let (reason, error) = close_cause(error);
                 return Answer::NotAccepted(reason, error);
@@ -510,7 +548,7 @@ enum SessionEnd {
 }
 
 /// Runs the receive and send tasks of one accepted connection until both
-/// end. `first` is the server's first message.
+/// end. `role` is the role the server granted.
 ///
 /// Returns the message queue receiver for the next connection and how this
 /// one ended. A panic in either task ends the connection instead of the
@@ -523,7 +561,7 @@ async fn run_session(
     vals: &ValuesList,
     sender: &MessageSender,
     client: &ClientCore,
-    first: ServerMessage,
+    role: Role,
 ) -> Result<(MessageReceiver, SessionEnd), String> {
     // A panicking send task stops the receive task; reading alone would keep
     // the connection open while nothing can be sent.
@@ -535,41 +573,57 @@ async fn run_session(
 
     // File transfers run for this connection only. Their control frames share
     // the message queue, so they keep their order with the state messages;
-    // file data goes in its own lane, sent only when no message waits.
+    // file data goes in its own lane, sent only when no message waits. A
+    // passive connection has no transfers: the engine is not attached, and
+    // the send task gets a closed data lane.
     let transfers = vals.transfers.clone();
     let lane_sender = sender.clone();
-    let generation = transfers.attach(Arc::new(move |message| {
-        lane_sender.send(ChannelMessage::Raw(message));
-    }));
+    let generation = (role == Role::Active).then(|| {
+        transfers.attach(Arc::new(move |message| {
+            lane_sender.send(ChannelMessage::Raw(message));
+        }))
+    });
+    let detach = {
+        let transfers = transfers.clone();
+        move || {
+            if let Some(generation) = generation {
+                transfers.detach(generation);
+            }
+        }
+    };
     let (chunk_tx, chunks) = mpsc::channel(1);
     let pump_future = {
-        let transfers = transfers.clone();
+        let (transfers, detach) = (transfers.clone(), detach.clone());
         async move {
+            let Some(generation) = generation else {
+                drop(chunk_tx);
+                return;
+            };
             // A panicking pump would leave the transfers stuck; fail them.
             if catch_panic(transfers.pump(generation, chunk_tx))
                 .await
                 .is_err()
             {
-                transfers.detach(generation);
+                detach();
             }
         }
     };
 
     let recv_future = {
         let (vals, client, sender) = (vals.clone(), client.clone(), sender.clone());
-        let transfers = transfers.clone();
+        let detach = detach.clone();
         let received = received.clone();
         async move {
             // A shutdown and the user's disconnect stop reading at once; the
             // send task still writes the messages queued so far and closes
             // the socket. A server that does not answer anymore cannot keep
             // the connection open this way.
-            let read = catch_panic(receive(socket_read, &vals, &client, &sender, first));
+            let read = catch_panic(receive(socket_read, &vals, &client, &sender));
             let read = until(read, client.user_disconnect());
             let end = Abortable::new(client.until_shutdown(read), abort_registration).await;
             // The connection is over: unfinished transfers fail, which also
             // ends the pump.
-            transfers.detach(generation);
+            detach();
             // Set before the queue is closed: the send task takes a queue
             // closed earlier for the user's disconnect.
             received.set();
@@ -590,7 +644,7 @@ async fn run_session(
         async move {
             // The serializer owns the queue receiver and stays outside the panic
             // guard, so the receiver survives a panic.
-            let mut serializer = MessagesSerializer::new(rx);
+            let mut serializer = MessagesSerializer::new(rx, role);
             // After a shutdown the queued messages get a bounded time to go
             // out; a server that stops reading cannot keep the task alive.
             let write = catch_panic(send(
@@ -617,7 +671,11 @@ async fn run_session(
     let (recv_end, send_end) = {
         let pump_task = tokio::spawn(pump_future);
         let sink_engine = transfers.clone();
-        let sink_task = tokio::spawn(async move { sink_engine.sink_worker(generation).await });
+        let sink_task = tokio::spawn(async move {
+            if let Some(generation) = generation {
+                sink_engine.sink_worker(generation).await;
+            }
+        });
         let recv_task = tokio::spawn(recv_future);
         let send_task = tokio::spawn(send_future);
         let recv_end = recv_task.await.unwrap_or_else(|error| {
@@ -626,7 +684,7 @@ async fn run_session(
             Err(join_error_message(error))
         });
         let send_end = send_task.await.map_err(join_error_message);
-        transfers.detach(generation);
+        detach();
         pump_task.abort();
         sink_task.abort();
         (recv_end, send_end?)
@@ -648,8 +706,7 @@ async fn run_session(
     Ok((rx, end))
 }
 
-/// Reads and applies server messages, starting with `message`, until the
-/// connection ends.
+/// Reads and applies server messages until the connection ends.
 ///
 /// The UI is repainted once per frame of messages that changed a state, after
 /// all of the frame's messages are applied, so states the server sets one
@@ -664,25 +721,10 @@ async fn receive(
     vals: &ValuesList,
     client: &ClientCore,
     sender: &MessageSender,
-    mut message: ServerMessage,
 ) -> SessionEnd {
     let mut repaint = false;
     let mut heartbeat = None;
     let error = loop {
-        if let ServerHeader::Heartbeat(millis) = message.0 {
-            heartbeat = Some(Duration::from_millis(millis.into()));
-        }
-        repaint |= message.0.changes_state();
-        if let Err(e) = handle_message(message, vals, client).await {
-            let error = format!("handling message from server failed: {:?}", e);
-            sender.send_message(&error);
-            log::error!(target: LOG_TARGET, "{error}");
-            // break; TODO: decide if we want to break the loop on error
-        }
-        if repaint && socket_read.frame_done() {
-            client.update(0.);
-            repaint = false;
-        }
         // Messages left in the current frame are ready; only waiting for a
         // new frame can take long.
         let read = match heartbeat {
@@ -697,9 +739,23 @@ async fn receive(
             }
             _ => socket_read.read().await,
         };
-        match read {
-            Ok(next) => message = next,
+        let message = match read {
+            Ok(message) => message,
             Err(e) => break e,
+        };
+        if let ServerHeader::Heartbeat(millis) = message.0 {
+            heartbeat = Some(Duration::from_millis(millis.into()));
+        }
+        repaint |= message.0.changes_state();
+        if let Err(e) = handle_message(message, vals, client).await {
+            let error = format!("handling message from server failed: {:?}", e);
+            sender.send_message(&error);
+            log::error!(target: LOG_TARGET, "{error}");
+            // break; TODO: decide if we want to break the loop on error
+        }
+        if repaint && socket_read.frame_done() {
+            client.update(0.);
+            repaint = false;
         }
     };
 
@@ -884,11 +940,19 @@ pub enum CloseReason {
     /// The connection broke, the server closed it without a reason, or the
     /// server sent nothing for its heartbeat timeout.
     ConnectionLost,
+    /// The client asked for [`Role::Passive`] and the server admits no more
+    /// passive clients, or none at all.
+    Full,
+    /// The client's settings cannot work, so the client did not open a
+    /// connection: its description is too long
+    /// ([`ClientBuilder::description`]). It has no close code; the client
+    /// decides it before it connects, as it does [`Self::Unreachable`].
+    InvalidSettings,
 }
 
 impl CloseReason {
     /// The reasons the server's close codes stand for.
-    const CODES: [(u16, Self); 8] = [
+    const CODES: [(u16, Self); 9] = [
         (close::PROTOCOL_MISMATCH, Self::ProtocolMismatch),
         (close::VERSION_MISMATCH, Self::VersionMismatch),
         (close::TOKEN_REJECTED, Self::TokenRejected),
@@ -897,6 +961,7 @@ impl CloseReason {
         (close::REPLACED, Self::Replaced),
         (close::CLOSED_BY_SERVER, Self::ClosedByServer),
         (close::SERVER_STOPPED, Self::ServerStopped),
+        (close::FULL, Self::Full),
     ];
 
     /// The reason the server's close `code` stands for.
@@ -922,6 +987,8 @@ impl fmt::Display for CloseReason {
             Self::ClosedByServer => "the server closed the connection",
             Self::ServerStopped => "the server stopped",
             Self::ConnectionLost => "the connection was lost",
+            Self::Full => "the server admits no more passive clients",
+            Self::InvalidSettings => "the client's settings cannot work",
         })
     }
 }
@@ -941,14 +1008,33 @@ struct ClientInner {
     // Set once, when the last `Client` handle is dropped.
     shutdown: Event,
     status: RwLock<Status>,
-    /// Set by `Client::disconnect`, so the end of the connection it closes
-    /// has no reason to report and no reconnecting follows; cleared by
-    /// `Client::connect`.
-    closed_by_user: AtomicBool,
-    /// Set by `Client::disconnect`, after `closed_by_user`: it wakes the
+    /// Counts the calls to `Client::disconnect`. An attempt or connection
+    /// that began before the last one was closed by the user: its end has
+    /// no reason to report and no reconnecting follows.
+    disconnects: AtomicU64,
+    /// The value of `disconnects` at the last call to `Client::connect`: an
+    /// attempt it starts is ended by later disconnects only.
+    requested: AtomicU64,
+    /// The value of `requested` when the current attempt or connection
+    /// began.
+    attempt: AtomicU64,
+    /// Orders the user's connect and disconnect calls against the begin
+    /// and the end of an attempt: each updates its counter and the connect
+    /// signal under it, so the end of an attempt sees the signal and the
+    /// counters of the same call. Holds whether an attempt or connection
+    /// runs, from `begin_attempt` to `end_attempt`.
+    requests: Mutex<bool>,
+    /// Set by `Client::disconnect`, after `disconnects`: it wakes the
     /// receive task of the connection, which then stops reading.
     disconnect_signal: Event,
+    /// The role of the last effective connect call, which every attempt
+    /// asks for.
+    asked: AtomicU8,
     sender: MessageSender,
+    /// A pause a test arms in `Client::connect_as`, before it decides
+    /// whether the client is busy.
+    #[cfg(test)]
+    connecting: crate::test_support::Pause,
 }
 
 /// How long a shut-down client, or one whose connection ended, keeps writing
@@ -992,9 +1078,15 @@ impl ClientCore {
                 reason: None,
                 error: None,
             }),
-            closed_by_user: AtomicBool::new(false),
+            disconnects: AtomicU64::new(0),
+            requested: AtomicU64::new(0),
+            attempt: AtomicU64::new(0),
+            requests: Mutex::new(false),
             disconnect_signal: Event::new(),
+            asked: AtomicU8::new(role_code(Role::Active)),
             sender,
+            #[cfg(test)]
+            connecting: Default::default(),
         };
 
         Self(Arc::new(inner))
@@ -1033,10 +1125,30 @@ impl ClientCore {
         until(future, flush_after(&self.0.shutdown)).await
     }
 
+    /// Begins an attempt for the last call to `Client::connect`: only a
+    /// disconnect after that call ends it.
+    fn begin_attempt(&self) {
+        let mut running = self.0.requests.lock();
+        let requested = self.0.requested.load(Ordering::Acquire);
+        self.0.attempt.store(requested, Ordering::Release);
+        *running = true;
+    }
+
     /// Ends a connection attempt or connection: requests to connect made
-    /// during it do not start another attempt.
+    /// during it do not start another attempt, unless one came after a
+    /// disconnect that ended it and no disconnect came after it.
     fn end_attempt(&self) {
-        self.0.connect_signal.clear();
+        let inner = &self.0;
+        let mut running = inner.requests.lock();
+        *running = false;
+        let requested = inner.requested.load(Ordering::Acquire);
+        let pending = requested != inner.attempt.load(Ordering::Acquire)
+            && requested == inner.disconnects.load(Ordering::Acquire);
+        if pending {
+            inner.connect_signal.set();
+        } else {
+            inner.connect_signal.clear();
+        }
     }
 
     pub(crate) fn set_state(&self, state: ConnectionState) {
@@ -1069,15 +1181,15 @@ impl ClientCore {
         });
     }
 
-    /// Tells whether the user called `Client::disconnect` after the last call
-    /// to `Client::connect`.
+    /// Tells whether the user called `Client::disconnect` after the call to
+    /// `Client::connect` that the current attempt or connection began for.
+    /// A later `connect` does not undo it: it asks for the next attempt.
     fn disconnect_requested(&self) -> bool {
-        self.0.closed_by_user.load(Ordering::Acquire)
+        self.0.disconnects.load(Ordering::Acquire) != self.0.attempt.load(Ordering::Acquire)
     }
 
-    /// Completes once the user called `Client::disconnect` with no
-    /// `Client::connect` after it. A disconnect that a `connect` followed is
-    /// seen by the send task instead, in the queue.
+    /// Completes once the user called `Client::disconnect` after the
+    /// current connection began.
     async fn user_disconnect(&self) {
         loop {
             self.0.disconnect_signal.wait_clear_async().await;
@@ -1101,6 +1213,21 @@ impl ClientCore {
 
     fn set_status(&self, status: Status) {
         *self.0.status.write() = status;
+        self.0.context.request_repaint();
+    }
+
+    /// The role the next connection attempt asks for.
+    fn asked(&self) -> Role {
+        match self.0.asked.load(Ordering::Acquire) {
+            0 => Role::Active,
+            _ => Role::Passive,
+        }
+    }
+
+    /// Records the role the server granted, and repaints the UI, which may
+    /// show it.
+    fn grant(&self, role: Role) {
+        self.0.sender.role().grant(role);
         self.0.context.request_repaint();
     }
 
@@ -1131,6 +1258,14 @@ impl ClientCore {
         self.0
             .sender
             .send(ChannelMessage::QueryFailed(id, number, failure, message));
+    }
+}
+
+/// The number [`ClientInner::asked`] stores for `role`.
+fn role_code(role: Role) -> u8 {
+    match role {
+        Role::Active => 0,
+        Role::Passive => 1,
     }
 }
 
@@ -1171,7 +1306,9 @@ impl Client {
         self.core().update(time);
     }
 
-    /// Starts or retries a connection to the configured server asynchronously.
+    /// Starts or retries a connection to the configured server asynchronously,
+    /// asking for the [`Role::Active`] role; the same as
+    /// [`Self::connect_as`]`(Role::Active)`.
     ///
     /// It does not block the calling UI thread. A failed attempt waits for
     /// another call to `connect`, unless the client was built with
@@ -1182,9 +1319,51 @@ impl Client {
     /// [`Self::disconnect`] it connects again as soon as the closed
     /// connection has ended, so the two calls in a row reconnect.
     pub fn connect(&self) {
+        self.connect_as(Role::Active);
+    }
+
+    /// Starts or retries a connection like [`Self::connect`], asking the
+    /// server for `role`.
+    ///
+    /// The server decides which role the client gets; [`Self::role`] tells
+    /// it once the client is connected. Automatic reconnecting asks for the
+    /// role of the last call that took effect.
+    ///
+    /// While connected, or while an attempt runs, a call does nothing, and
+    /// the role asked for stays: to change the role, call
+    /// [`Self::disconnect`] first. A call at any other time, also right
+    /// after `disconnect` or once an attempt has ended but
+    /// [`Self::get_state`] does not show it yet, sets the role the next
+    /// attempts ask for.
+    pub fn connect_as(&self, role: Role) {
         let inner = &self.core().0;
-        inner.closed_by_user.store(false, Ordering::Release);
+        #[cfg(test)]
+        inner.connecting.pause();
+        // Decided under the lock that orders this call against `disconnect`
+        // and the begin and end of an attempt: a call while an attempt or
+        // connection runs that no disconnect ended changes nothing.
+        let running = inner.requests.lock();
+        if *running && !self.core().disconnect_requested() {
+            return;
+        }
+        inner.asked.store(role_code(role), Ordering::Release);
+        inner.sender.role().ask(role);
+        // The next attempt is ended only by disconnects after this call; an
+        // attempt still running for an earlier call stays cancelled.
+        let disconnects = inner.disconnects.load(Ordering::Acquire);
+        inner.requested.store(disconnects, Ordering::Release);
         inner.connect_signal.set();
+    }
+
+    /// Returns the client's role: the one the server granted last, or the
+    /// one asked for before any server granted one.
+    ///
+    /// It keeps the last granted role after a connection ends, so a passive
+    /// client does not write locally while it is away. On a passive client a
+    /// write changes nothing locally and sends nothing; a UI can check this
+    /// once at its top to disable its widgets.
+    pub fn role(&self) -> Role {
+        self.core().0.sender.role().get()
     }
 
     /// Closes the active connection, cancels a connection attempt, or stops
@@ -1203,10 +1382,14 @@ impl Client {
     /// second on native targets.
     pub fn disconnect(&self) {
         let inner = &self.core().0;
-        inner.closed_by_user.store(true, Ordering::Release);
-        // An earlier `connect` that no attempt has taken yet is withdrawn:
-        // left set, it would connect again right after this disconnect.
-        inner.connect_signal.clear();
+        {
+            let _requests = inner.requests.lock();
+            inner.disconnects.fetch_add(1, Ordering::AcqRel);
+            // An earlier `connect` that no attempt has taken yet is
+            // withdrawn: left set, it would connect again right after this
+            // disconnect.
+            inner.connect_signal.clear();
+        }
         inner.disconnect_signal.set();
         inner.sender.close();
     }
@@ -1257,6 +1440,7 @@ pub struct ClientBuilder<T> {
     context: Context,
     version: Option<u64>,
     token: Option<String>,
+    description: String,
     connect_timeout: Duration,
     reconnect: Option<Reconnect>,
     #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
@@ -1299,6 +1483,7 @@ where
             context,
             version: None,
             token: None,
+            description: String::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             reconnect: None,
             #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
@@ -1332,6 +1517,21 @@ where
     pub fn token(self, token: String) -> Self {
         Self {
             token: Some(token),
+            ..self
+        }
+    }
+
+    /// Sets a short description of this client, which it sends to the server
+    /// with every handshake. It is a label, not an identity. Empty by
+    /// default.
+    ///
+    /// It may be at most 128 bytes of UTF-8. A longer one is not cut: every
+    /// connection attempt then fails before it opens a connection, in
+    /// [`ConnectionState::Failed`] with [`CloseReason::InvalidSettings`],
+    /// and the client does not reconnect by itself.
+    pub fn description(self, description: impl Into<String>) -> Self {
+        Self {
+            description: description.into(),
             ..self
         }
     }
@@ -1434,6 +1634,7 @@ where
             context,
             version,
             token,
+            description,
             connect_timeout,
             reconnect,
             #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
@@ -1470,6 +1671,7 @@ where
             target,
             version,
             token,
+            description,
             connect_timeout,
             reconnect,
         };
@@ -1703,7 +1905,7 @@ mod tests {
         let frames = [[set(1), set(2)].concat(), lane_mark, set(3)]
             .map(bytes::Bytes::from)
             .into();
-        let mut reader = ServerReader::new(FramesBetweenPasses {
+        let reader = ServerReader::new(FramesBetweenPasses {
             context: context.clone(),
             in_pass,
             frames,
@@ -1714,8 +1916,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let first = reader.read().await.unwrap();
-            receive(reader, &values, &client, &sender, first).await;
+            receive(reader, &values, &client, &sender).await;
         });
         assert_eq!(*seen.lock(), [2, 3]);
         assert_eq!(status.get(), 3);
@@ -1757,9 +1958,8 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let start = tokio::time::Instant::now();
-            let mut reader = ServerReader::new(TimedFrames(frames));
-            let first = reader.read().await.unwrap();
-            let end = receive(reader, &values, &client, &sender, first).await;
+            let reader = ServerReader::new(TimedFrames(frames));
+            let end = receive(reader, &values, &client, &sender).await;
             let SessionEnd::Closed(reason, error) = end else {
                 panic!("the receive task panicked");
             };
@@ -1822,6 +2022,7 @@ mod tests {
         assert_eq!(millis(&mut retry, CloseReason::Unreachable), Some(100));
         assert_eq!(millis(&mut retry, CloseReason::Timeout), Some(200));
         assert_eq!(millis(&mut retry, CloseReason::Busy), Some(2000));
+        assert_eq!(millis(&mut retry, CloseReason::Full), Some(2000));
         assert_eq!(millis(&mut retry, CloseReason::ConnectionLost), Some(350));
         assert_eq!(millis(&mut retry, CloseReason::ServerStopped), Some(350));
         for reason in [
@@ -1831,6 +2032,7 @@ mod tests {
             CloseReason::Refused,
             CloseReason::Replaced,
             CloseReason::ClosedByServer,
+            CloseReason::InvalidSettings,
         ] {
             assert_eq!(retry.after(Some(reason)), None, "{reason:?}");
         }
@@ -1897,6 +2099,196 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out: {what}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A description over the limit fails every attempt before a connection
+    /// is opened, and the client does not retry.
+    #[test]
+    fn a_description_over_the_limit_fails_without_opening_a_connection() {
+        if crate::test_support::isolated() {
+            return;
+        }
+        let (port, accepted) = silent_listener();
+        let (_state, client) = ClientBuilder::<Empty>::new(egui::Context::default(), port)
+            .description("x".repeat(MAX_DESCRIPTION + 1))
+            .reconnect(Reconnect::default())
+            .build();
+        client.connect();
+        wait_until("the failed attempt", || {
+            client.get_state() == ConnectionState::Failed
+        });
+        assert_eq!(client.last_reason(), Some(CloseReason::InvalidSettings));
+        assert_eq!(
+            client.last_error().as_deref(),
+            Some("the client description is 129 bytes; at most 128 are allowed")
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            accepted.load(Ordering::Acquire),
+            0,
+            "a connection was opened"
+        );
+        assert_eq!(client.get_state(), ConnectionState::Failed);
+    }
+
+    /// Before a grant the role is the one asked for. While an attempt runs,
+    /// `connect_as` changes neither the role asked for nor the effective one;
+    /// after `disconnect` it changes both. After a grant, the role asked for
+    /// changes but the effective one stays the granted one.
+    #[test]
+    fn connect_as_changes_the_role_only_outside_a_connection() {
+        if crate::test_support::isolated() {
+            return;
+        }
+        let (port, accepted) = silent_listener();
+        let (_state, client) = ClientBuilder::<Empty>::new(egui::Context::default(), port).build();
+        assert_eq!(client.role(), Role::Active);
+        client.connect_as(Role::Passive);
+        assert_eq!(client.role(), Role::Passive);
+        wait_until("the attempt", || accepted.load(Ordering::Acquire) == 1);
+        assert_eq!(client.get_state(), ConnectionState::Connecting);
+
+        client.connect_as(Role::Active);
+        assert_eq!(client.role(), Role::Passive);
+        assert_eq!(client.core().asked(), Role::Passive);
+
+        // Right after a disconnect the next connect sets the role, even
+        // before the old attempt has ended.
+        client.disconnect();
+        client.connect_as(Role::Active);
+        assert_eq!(client.role(), Role::Active);
+        assert_eq!(client.core().asked(), Role::Active);
+        client.disconnect();
+        wait_until("the cancelled attempt", || {
+            client.get_state() == ConnectionState::NotConnected
+        });
+
+        client.core().grant(Role::Passive);
+        client.connect_as(Role::Active);
+        assert_eq!(client.core().asked(), Role::Active);
+        assert_eq!(client.role(), Role::Passive, "the grant was replaced");
+        client.disconnect();
+    }
+
+    /// How an attempt waiting for approval ends.
+    #[derive(Clone, Copy, Debug)]
+    enum AttemptEnd {
+        /// The client noticed the user's disconnect first.
+        Cancelled,
+        /// The server's refusal came first.
+        Refused,
+    }
+
+    /// Runs the connection task's steps for an attempt waiting for
+    /// approval, with the user's calls `calls` made while it waits, and ends
+    /// the attempt by `end`. Returns whether a next attempt was requested.
+    fn next_attempt_requested(calls: impl FnOnce(&Client), end: AttemptEnd) -> bool {
+        let (sender, mut rx) = MessageSender::new();
+        let core = ClientCore::new(egui::Context::default(), sender);
+        let client = Client::new(core.clone());
+        client.connect_as(Role::Active);
+        assert!(core.0.connect_signal.is_set());
+        core.0.connect_signal.clear();
+        core.begin_attempt();
+        core.set_state(ConnectionState::WaitingForApproval);
+
+        calls(&client);
+        match end {
+            AttemptEnd::Cancelled => {
+                core.end_attempt();
+                core.set_state(ConnectionState::NotConnected);
+            }
+            AttemptEnd::Refused => {
+                let error = "refused".to_string();
+                let next =
+                    Retry::new(None).attempt_failed(&mut rx, &core, CloseReason::Refused, error);
+                assert_eq!(next, None);
+            }
+        }
+        core.0.connect_signal.is_set()
+    }
+
+    /// A final `disconnect` withdraws a `connect_as` made after an earlier
+    /// `disconnect`, however the waiting attempt ends; without the final
+    /// `disconnect` the `connect_as` asks for the next attempt.
+    #[test]
+    fn a_final_disconnect_withdraws_a_connect_made_while_an_attempt_ends() {
+        for end in [AttemptEnd::Cancelled, AttemptEnd::Refused] {
+            let withdrawn = |client: &Client| {
+                client.disconnect();
+                client.connect_as(Role::Passive);
+                client.disconnect();
+            };
+            assert!(!next_attempt_requested(withdrawn, end), "{end:?}");
+
+            let kept = |client: &Client| {
+                client.disconnect();
+                client.connect_as(Role::Passive);
+            };
+            assert!(next_attempt_requested(kept, end), "{end:?}");
+
+            let repeated = |client: &Client| client.connect_as(Role::Passive);
+            assert!(!next_attempt_requested(repeated, end), "{end:?}");
+        }
+    }
+
+    /// A connection task's core with an attempt that began for an active
+    /// `connect` and reached `state`.
+    fn running_attempt(state: ConnectionState) -> (Client, ClientCore) {
+        let (sender, _rx) = MessageSender::new();
+        let core = ClientCore::new(egui::Context::default(), sender);
+        let client = Client::new(core.clone());
+        client.connect_as(Role::Active);
+        core.0.connect_signal.clear();
+        core.begin_attempt();
+        core.set_state(state);
+        (client, core)
+    }
+
+    /// A `connect_as` that started while the client was connected, and a
+    /// `disconnect` that completed before it decided anything: the
+    /// `connect_as` comes after the `disconnect`, so the next attempt asks
+    /// for its role, never for the old one.
+    #[test]
+    fn a_connect_as_racing_a_disconnect_asks_for_its_role() {
+        let (client, core) = running_attempt(ConnectionState::Connected);
+        core.0.connecting.arm();
+        let connecting = {
+            let client = client.clone();
+            std::thread::spawn(move || client.connect_as(Role::Passive))
+        };
+        core.0.connecting.reached.wait();
+        client.disconnect();
+        core.0.connecting.release.set();
+        connecting.join().unwrap();
+        // The connection closed by the user ends without `end_attempt`.
+        core.disconnected(None, None);
+        assert!(core.0.connect_signal.is_set());
+        assert_eq!(core.asked(), Role::Passive);
+    }
+
+    /// A `connect_as` after an attempt ended, before the connection task
+    /// changed the status, asks for the next attempt, with its role.
+    #[test]
+    fn a_connect_as_right_after_an_attempt_ends_asks_for_its_role() {
+        let (client, core) = running_attempt(ConnectionState::Connecting);
+        core.end_attempt();
+        client.connect_as(Role::Passive);
+        assert!(core.0.connect_signal.is_set());
+        assert_eq!(core.asked(), Role::Passive);
+        assert_eq!(client.role(), Role::Passive);
+    }
+
+    /// A `connect_as` while an attempt runs that no disconnect ended changes
+    /// nothing: neither the role nor the next attempt.
+    #[test]
+    fn a_connect_as_during_an_attempt_changes_nothing() {
+        let (client, core) = running_attempt(ConnectionState::Connecting);
+        client.connect_as(Role::Passive);
+        assert!(!core.0.connect_signal.is_set());
+        assert_eq!(core.asked(), Role::Active);
+        core.end_attempt();
+        assert!(!core.0.connect_signal.is_set());
     }
 
     /// A `connect` repeated while an attempt opens asked for that attempt.

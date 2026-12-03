@@ -1,14 +1,17 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error, unbounded_channel};
 
 use crate::client::client::ClientCore;
+use crate::client::role::RoleCell;
 use crate::client::states_creator::ValuesList;
 use crate::file_transfer::TransferLimits;
 use crate::protocol::data::{DataMultiTakeHeader, MultiDataHeader};
 use crate::protocol::image::ImageMultiHeader;
 use crate::protocol::query::QueryFailure;
 use crate::protocol::{
-    ClientHeader, FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT, MessageData, ServerHeader,
+    ClientHeader, FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT, MessageData, Role, ServerHeader,
     cut_failure_message, serialize, serialize_to_data,
 };
 
@@ -40,11 +43,25 @@ pub(crate) enum ChannelMessage {
 #[derive(Clone)]
 pub(crate) struct MessageSender {
     sender: UnboundedSender<Option<ChannelMessage>>,
+    /// The client's role, shared by every handle that holds this sender.
+    role: Arc<RoleCell>,
 }
 impl MessageSender {
     pub(crate) fn new() -> (Self, UnboundedReceiver<Option<ChannelMessage>>) {
         let (sender, receiver) = unbounded_channel();
-        (Self { sender }, receiver)
+        let role = Arc::new(RoleCell::new());
+        (Self { sender, role }, receiver)
+    }
+
+    /// The client's role.
+    pub(crate) fn role(&self) -> &Arc<RoleCell> {
+        &self.role
+    }
+
+    /// Whether the client is passive, so a write must change nothing.
+    #[inline]
+    pub(crate) fn is_passive(&self) -> bool {
+        self.role.is_passive()
     }
 
     // Sends fail only once the connection thread has stopped; the UI thread
@@ -128,16 +145,32 @@ fn parse_to_send(message: ChannelMessage, data: &mut FastVec<64>) {
 pub(crate) struct MessagesSerializer {
     rx: UnboundedReceiver<Option<ChannelMessage>>,
     stopped: bool,
+    /// Whether the connection is passive: it sends only error reports.
+    passive: bool,
 }
 
 impl MessagesSerializer {
-    pub(crate) fn new(rx: UnboundedReceiver<Option<ChannelMessage>>) -> Self {
-        Self { rx, stopped: false }
+    /// Serializes the messages of `rx` for a connection the server granted
+    /// `role`.
+    pub(crate) fn new(rx: UnboundedReceiver<Option<ChannelMessage>>, role: Role) -> Self {
+        Self {
+            rx,
+            stopped: false,
+            passive: role == Role::Passive,
+        }
     }
 
+    /// Returns the next frame: the queued messages that go to the server,
+    /// merged up to the frame limits. It waits until at least one message
+    /// goes, so a frame is never empty; `None` once the queue is closed.
     pub(crate) async fn next(&mut self) -> Option<FastVec<64>> {
         if self.stopped {
             return None;
+        }
+        // The active connection's loop does not look at what it sends; a
+        // check per message there slows every burst of messages measurably.
+        if self.passive {
+            return self.next_passive().await;
         }
 
         match self.rx.recv().await {
@@ -165,6 +198,45 @@ impl MessagesSerializer {
                 }
             }
             None | Some(None) => None,
+        }
+    }
+
+    /// [`Self::next`] on a passive connection, which sends only error
+    /// reports, whatever a handle queued.
+    async fn next_passive(&mut self) -> Option<FastVec<64>> {
+        let sends = |message: &ChannelMessage| matches!(message, ChannelMessage::Message(_));
+        let mut message = FastVec::<64>::new();
+        loop {
+            match self.rx.recv().await {
+                Some(Some(msg)) if sends(&msg) => {
+                    parse_to_send(msg, &mut message);
+                    break;
+                }
+                Some(Some(_)) => {}
+                None | Some(None) => return None,
+            }
+        }
+        let mut counter = 1;
+        loop {
+            match self.rx.try_recv() {
+                Ok(Some(msg)) => {
+                    if !sends(&msg) {
+                        continue;
+                    }
+                    counter += 1;
+                    parse_to_send(msg, &mut message);
+                    if counter >= MAX_MSG_COUNT || message.len() >= FRAME_FLUSH_SIZE {
+                        return Some(message);
+                    }
+                }
+                Err(error::TryRecvError::Empty) => {
+                    return Some(message);
+                }
+                Ok(None) | Err(error::TryRecvError::Disconnected) => {
+                    self.stopped = true;
+                    return Some(message);
+                }
+            }
         }
     }
 
@@ -321,8 +393,9 @@ pub(crate) async fn handle_message(
             client.lane_ack();
             return Ok(());
         }
-        // The connection task reads it before the server accepts the client.
-        ServerHeader::ConnectPending(_) => return Ok(()),
+        // The connection task reads them before the server accepts the
+        // client.
+        ServerHeader::ConnectPending(_) | ServerHeader::Role(_) => return Ok(()),
         // The receive loop takes the timeout; a keep-alive only has to arrive.
         ServerHeader::Heartbeat(_) | ServerHeader::KeepAlive => return Ok(()),
         // Every transfer frame of the connection comes after it.
@@ -1078,7 +1151,8 @@ mod serializer_tests {
                 | ClientHeader::Transfer(_, _, size)
                 | ClientHeader::Request(_, _, _, size)
                 | ClientHeader::QueryAnswer(_, _, _, size)
-                | ClientHeader::QueryFailed(_, _, _, size) => size as usize,
+                | ClientHeader::QueryFailed(_, _, _, size)
+                | ClientHeader::Join(_, size) => size as usize,
                 ClientHeader::Ack(_)
                 | ClientHeader::AckKey(..)
                 | ClientHeader::Handshake(..)
@@ -1107,7 +1181,7 @@ mod serializer_tests {
     #[test]
     fn batches_hold_at_most_max_msg_count_messages_in_order() {
         let (sender, receiver) = MessageSender::new();
-        let mut serializer = MessagesSerializer::new(receiver);
+        let mut serializer = MessagesSerializer::new(receiver, Role::Active);
         let total = MAX_MSG_COUNT as u64 + 5;
         for id in 0..total {
             sender.send_ack(id);
@@ -1134,7 +1208,7 @@ mod serializer_tests {
     #[test]
     fn batches_of_maximum_values_stay_within_the_frame_limit() {
         let (sender, receiver) = MessageSender::new();
-        let mut serializer = MessagesSerializer::new(receiver);
+        let mut serializer = MessagesSerializer::new(receiver, Role::Active);
         let payload = vec![7u8; VALUE_MAX_SIZE];
         for id in 0..15 {
             sender.send(ChannelMessage::Value(
@@ -1167,7 +1241,7 @@ mod serializer_tests {
         use crate::protocol::MAX_FAILURE_MESSAGE;
 
         let (sender, receiver) = MessageSender::new();
-        let mut serializer = MessagesSerializer::new(receiver);
+        let mut serializer = MessagesSerializer::new(receiver, Role::Active);
         let long = "é".repeat(VALUE_MAX_SIZE);
         sender.send(ChannelMessage::QueryFailed(
             3,
@@ -1202,7 +1276,7 @@ mod serializer_tests {
     #[test]
     fn close_flushes_queued_messages_and_then_stops() {
         let (sender, receiver) = MessageSender::new();
-        let mut serializer = MessagesSerializer::new(receiver);
+        let mut serializer = MessagesSerializer::new(receiver, Role::Active);
         sender.send_ack(1);
         sender.send_message(&"diagnostic".to_string());
         let frames = frames(&sender, &mut serializer);
@@ -1214,6 +1288,63 @@ mod serializer_tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        assert!(runtime.block_on(serializer.next()).is_none());
+    }
+
+    /// On a passive connection only error reports go to the server; every
+    /// other message is dropped where it is serialized.
+    #[test]
+    fn a_passive_connection_sends_only_error_reports() {
+        let (sender, receiver) = MessageSender::new();
+        let mut serializer = MessagesSerializer::new(receiver, Role::Passive);
+        let data = || FastVec::Heap(vec![1]);
+        sender.send_ack(1);
+        sender.send_ack_key(2, 3);
+        sender.send(ChannelMessage::LaneAck);
+        sender.send(ChannelMessage::Raw(vec![0]));
+        sender.send(ChannelMessage::Value(4, 1, false, data()));
+        sender.send(ChannelMessage::Signal(5, 1, data()));
+        sender.send(ChannelMessage::Request(6, 1, 1, data()));
+        sender.send(ChannelMessage::RequestCancel(6, 1));
+        sender.send(ChannelMessage::QueryAnswer(7, 1, 1, data()));
+        sender.send(ChannelMessage::QueryFailed(
+            7,
+            1,
+            QueryFailure::TooLarge,
+            String::new(),
+        ));
+        sender.send_message(&"report".to_string());
+        sender.send_ack(8);
+        let frames = frames(&sender, &mut serializer);
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            headers(&frames[0])[..],
+            [ClientHeader::Message(_)]
+        ));
+    }
+
+    /// A queue of dropped messages yields no frame: the serializer waits for
+    /// a message that goes, and a closed queue still ends it.
+    #[test]
+    fn a_passive_connection_never_sends_an_empty_frame() {
+        let (sender, receiver) = MessageSender::new();
+        let mut serializer = MessagesSerializer::new(receiver, Role::Passive);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        sender.send_ack(1);
+        sender.send_ack(2);
+        let waited = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(50), serializer.next()).await
+        });
+        assert!(waited.is_err(), "a frame of dropped messages was returned");
+        sender.send_ack(3);
+        sender.send_message(&"report".to_string());
+        let frame = runtime.block_on(serializer.next()).unwrap();
+        assert!(matches!(headers(&frame)[..], [ClientHeader::Message(_)]));
+        sender.send_ack(4);
+        sender.close();
         assert!(runtime.block_on(serializer.next()).is_none());
     }
 }

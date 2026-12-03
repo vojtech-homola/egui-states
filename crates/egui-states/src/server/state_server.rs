@@ -15,7 +15,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{deserialize_value, serialize};
-use crate::server_core::admission::{AdmissionSettings, Request};
+use crate::server_core::admission::{AdmissionSettings, ClientInfo, Request};
 use crate::server_core::http::web::WebSite;
 use crate::server_core::net::heartbeat::Heartbeat;
 use crate::server_core::server::{Server as CoreServer, ServerConfig, TlsSettings};
@@ -136,7 +136,9 @@ impl StateServer {
     ///
     /// Returns an error if the heartbeat timeout is zero, the web page path
     /// cannot be made absolute (for example because it is empty), an allowed origin
-    /// is malformed, or the connect request timeout is zero. With TLS, it also
+    /// is malformed, the connect request timeout is zero, or the client policy
+    /// is [`ClientPolicy::Passive`](super::ClientPolicy::Passive) while
+    /// [`ServerOptions::max_passive_clients`] is 0. With TLS, it also
     /// fails if only one of the certificate and key is given, either is given
     /// without [`ServerOptions::tls`], a file cannot be read or holds no valid
     /// PEM certificate or unencrypted key, the key does not belong to the
@@ -157,6 +159,7 @@ impl StateServer {
             AdmissionSettings {
                 policy: options.client_policy,
                 request_timeout: options.connect_request_timeout,
+                max_passive: options.max_passive_clients,
             },
             tls,
         )
@@ -171,7 +174,7 @@ impl StateServer {
                 callbacks: CallbackRegistry::new(),
                 names: Mutex::new(
                     [
-                        (ON_CONNECT_ID, "server event on_connect", true),
+                        (ON_CONNECT_ID, "server event on_connect", false),
                         (ON_DISCONNECT_ID, "server event on_disconnect", false),
                         (CLIENT_MESSAGE_ID, "server event on_client_message", true),
                         (
@@ -240,9 +243,34 @@ impl StateServer {
         self.inner.server.read().stop();
     }
 
-    /// Disconnects the current client while leaving the server running.
-    pub fn disconnect_client(&self) {
-        self.inner.server.read().disconnect_client();
+    /// Disconnects a client while leaving the server running.
+    ///
+    /// `None` disconnects the active client. `Some(client)` disconnects that
+    /// client, active or passive, if it is still connected; a client that has
+    /// left already, also one kept from before a [`Self::stop`], or one of
+    /// another server, is ignored. The client reports
+    /// `CloseReason::ClosedByServer`.
+    pub fn disconnect_client(&self, client: Option<&ClientInfo>) {
+        self.inner
+            .server
+            .read()
+            .disconnect_client(client.map(ClientInfo::serial));
+    }
+
+    /// Returns the connected clients: the active client first, while
+    /// [`Self::is_connected`] is `true`, then the passive clients in the
+    /// order they joined.
+    pub fn clients(&self) -> Vec<ClientInfo> {
+        self.inner.server.read().clients()
+    }
+
+    /// The counters of the passive connections, or `None` when the server
+    /// admits no passive client.
+    #[cfg(any(all(test, feature = "client"), feature = "bench"))]
+    pub(crate) fn passive_counts(
+        &self,
+    ) -> Option<crate::server_core::passive::stats::PassiveCounts> {
+        self.inner.server.read().passive_counts()
     }
 
     /// Returns whether the server is listening.
@@ -250,7 +278,9 @@ impl StateServer {
         self.inner.server.read().is_running()
     }
 
-    /// Returns whether a client is connected.
+    /// Returns whether the active client is connected. Passive clients do
+    /// not count: with only passive clients this is `false`, and a set waits
+    /// for nobody.
     pub fn is_connected(&self) -> bool {
         self.inner.server.read().is_connected()
     }
@@ -349,41 +379,84 @@ impl StateServer {
             .map_err(|_| ServerError::new("failed to send update"))
     }
 
-    /// Registers a callback receiving the remote address after a client connects.
+    /// Registers a callback receiving the client that connected, active or
+    /// passive.
+    ///
+    /// For the active client it runs once the client's initial
+    /// synchronization is queued, not when it has arrived; for a passive
+    /// client once it is admitted, before its first synchronization is sent.
+    /// The connect and disconnect callbacks run one at a time, in the order
+    /// the clients came and went, also with several callback workers, so a
+    /// client's connect callback has returned before its
+    /// [`Self::on_disconnect`] callback starts.
+    ///
+    /// One stream serves every client, so a callback that takes long holds
+    /// up the connect and disconnect callbacks of all other clients: a slow
+    /// connect callback of a passive client delays the disconnect callback
+    /// of the active client, which is where an application stops work when
+    /// the operator leaves. Keep these callbacks short, and hand long work to
+    /// another thread.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
     pub fn on_connect<R: CallbackResult>(
         &self,
-        callback: impl Fn(String) -> R + Send + Sync + 'static,
+        callback: impl Fn(ClientInfo) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.add_typed_callback(ON_CONNECT_ID, Location::caller(), callback)
+        self.add_client_callback(ON_CONNECT_ID, Location::caller(), callback)
     }
 
-    /// Registers a callback invoked when the client disconnects.
+    /// Registers a callback receiving the client that disconnected, active or
+    /// passive.
+    ///
+    /// It runs after the client's [`Self::on_connect`] callback has returned,
+    /// and after every connect and disconnect callback of other clients that
+    /// was queued before it, one at a time: a slow callback of any client
+    /// delays it. Keep these callbacks short, and hand long work to another
+    /// thread; see [`Self::on_connect`].
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
     pub fn on_disconnect<R: CallbackResult>(
         &self,
-        callback: impl Fn() -> R + Send + Sync + 'static,
+        callback: impl Fn(ClientInfo) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.add_raw_callback(ON_DISCONNECT_ID, Location::caller(), move |_, _| {
-            returned(callback())
+        self.add_client_callback(ON_DISCONNECT_ID, Location::caller(), callback)
+    }
+
+    /// Registers `callback` for a server event that carries the client it is
+    /// about.
+    fn add_client_callback<R: CallbackResult>(
+        &self,
+        event_id: u64,
+        location: &'static Location<'static>,
+        callback: impl Fn(ClientInfo) -> R + Send + Sync + 'static,
+    ) -> CallbackHandle {
+        let signals = self.inner.signals.clone();
+        self.add_raw_callback(event_id, location, move |_, _| {
+            match client_of(&signals, event_id) {
+                Some(client) => returned(callback(client)),
+                None => Ok(()),
+            }
         })
     }
 
     /// Registers the callback that decides whether a client may connect.
     ///
     /// The server asks it for every client that passed the handshake,
-    /// whether or not another client is connected, instead of applying
-    /// [`ServerOptions::client_policy`](super::ServerOptions::client_policy).
-    /// Returning `true` lets the client in, replacing the connected one;
-    /// `false` refuses it, and the client reports `CloseReason::Refused`.
+    /// passive ones included and whether or not other clients are
+    /// connected, instead of applying
+    /// [`ServerOptions::client_policy`](super::ServerOptions::client_policy);
+    /// [`ConnectRequest::role`] is the role the client asks for. Returning
+    /// `true` lets the client in, in that role: as the active client,
+    /// replacing the active one, or as a passive client while
+    /// [`ServerOptions::max_passive_clients`](super::ServerOptions::max_passive_clients)
+    /// allows, otherwise it is refused as `CloseReason::Full`. `false`
+    /// refuses it, and the client reports `CloseReason::Refused`.
     ///
     /// The callback runs on a signal worker and may block, for example to ask
-    /// the user of the connected client. Requests are decided one at a time;
-    /// meanwhile the client waits and the connected client is unaffected. A
+    /// the user of the active client. Requests are decided one at a time;
+    /// meanwhile the client waits and the connected clients are unaffected. A
     /// request not answered within
     /// [`ServerOptions::connect_request_timeout`](super::ServerOptions::connect_request_timeout)
     /// is refused, which is logged as an error, and its answer ignored; check
@@ -427,19 +500,36 @@ impl StateServer {
         })
     }
 
-    /// Registers a callback for diagnostic text messages sent by the client.
+    /// Registers a callback for diagnostic text messages sent by a client;
+    /// it receives the client and the text.
     ///
     /// A client reports its own errors this way, such as a value it could not
-    /// send. Without a callback, the server logs each message as a warning,
-    /// cut to 300 characters.
+    /// send. Without a callback, the server logs each message as a warning
+    /// that names the client's address and role, cut to 300 characters.
+    /// At most 16 reports of one passive client, and 256 KiB of them, wait
+    /// for the callback or the log, and at most 64 reports, and 1 MiB, of
+    /// all passive clients together, including ones that left; later ones
+    /// are dropped and counted. The active client's reports are not bounded.
     ///
     /// Retain the returned handle; dropping it unregisters the callback.
     #[track_caller]
     pub fn on_client_message<R: CallbackResult>(
         &self,
-        callback: impl Fn(String) -> R + Send + Sync + 'static,
+        callback: impl Fn(ClientInfo, String) -> R + Send + Sync + 'static,
     ) -> CallbackHandle {
-        self.add_typed_callback(CLIENT_MESSAGE_ID, Location::caller(), callback)
+        let signals = self.inner.signals.clone();
+        self.add_callback_inner(
+            CLIENT_MESSAGE_ID,
+            Location::caller(),
+            move |data, _previous| {
+                let Some(client) = client_of(&signals, CLIENT_MESSAGE_ID) else {
+                    return Ok(());
+                };
+                let text = deserialize_bytes::<String>(&data).map_err(CallbackFailure::Decode)?;
+                returned(callback(client, text))
+            },
+            Argument::Value,
+        )
     }
 
     /// Records what the state `id` is and how it describes its value, for
@@ -1051,6 +1141,14 @@ fn report_failure(
 pub(super) type RawResult = std::result::Result<(), CallbackFailure>;
 
 /// What the application's callback returned, for its worker.
+/// The client of the event `event_id` whose callbacks are running.
+fn client_of(signals: &CoreSignalsManager, event_id: u64) -> Option<ClientInfo> {
+    signals
+        .attachment(event_id)
+        .and_then(|attachment| attachment.downcast::<ClientInfo>().ok())
+        .map(|client| (*client).clone())
+}
+
 pub(super) fn returned(result: impl CallbackResult) -> RawResult {
     result.into_result().map_err(CallbackFailure::Returned)
 }
@@ -1256,6 +1354,39 @@ mod tests {
             inner.upgrade().is_none(),
             "callbacks capturing state handles kept the server alive"
         );
+    }
+
+    /// A server that admits passive clients frees its states when it is
+    /// dropped, started or not, and a state handle kept alive keeps only
+    /// its own state.
+    #[test]
+    fn a_dropped_multi_client_server_frees_its_states() {
+        use crate::server::{Data, Value};
+
+        for started in [false, true] {
+            let mut options = ServerOptions::new();
+            options.max_passive_clients = 2;
+            let server = StateServer::with_options(options).unwrap();
+            let value = Value::new(&server, "root.value", 0_i32, false).unwrap();
+            let data = Data::<u8>::new(&server, "root.data", false).unwrap();
+            server.finalize().unwrap();
+            if started {
+                server.start(0, None, None).unwrap();
+                value.set(1).unwrap();
+                server.stop();
+            }
+            let value_core = Arc::downgrade(&value.inner);
+            let data_core = Arc::downgrade(&data.inner);
+
+            drop((server, value));
+            assert!(
+                value_core.upgrade().is_none(),
+                "a state outlived its server (started: {started})"
+            );
+            assert!(data_core.upgrade().is_some());
+            drop(data);
+            assert!(data_core.upgrade().is_none());
+        }
     }
 
     /// State handles may outlive the server. Dropping its last owner still
@@ -2146,10 +2277,12 @@ mod tests {
 #[cfg(all(test, feature = "client"))]
 mod wire_tests {
     use super::*;
-    use crate::protocol::{ClientHeader, ServerHeader};
+    use crate::protocol::{ClientHeader, Role, ServerHeader, handshake_frame};
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
+    /// Sends `header` as a client's first message, followed by the role it
+    /// asks for, as a client sends its handshake.
     async fn peer(port: u16, header: ClientHeader, valid: bool) {
         let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
@@ -2157,11 +2290,9 @@ mod wire_tests {
         let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}"), stream)
             .await
             .unwrap();
-        ws.send(Message::Binary(
-            postcard::to_stdvec(&header).unwrap().into(),
-        ))
-        .await
-        .unwrap();
+        let mut frame = postcard::to_stdvec(&header).unwrap();
+        frame.extend(postcard::to_stdvec(&ClientHeader::Join(Role::Active, 0)).unwrap());
+        ws.send(Message::Binary(frame.into())).await.unwrap();
         let response = ws.next().await;
         if valid {
             let Some(Ok(Message::Binary(mut bytes))) = response else {
@@ -2184,12 +2315,16 @@ mod wire_tests {
                 }
                 before.push(header);
             };
-            // The transfer limits and the heartbeat timeout come first, in
-            // the same frame or alone, and the state follows.
+            // The granted role, the transfer limits and the heartbeat timeout
+            // come first, in the same frame or alone, and the state follows.
             assert!(
                 matches!(
                     before[..],
-                    [ServerHeader::TransferLimits(..), ServerHeader::Heartbeat(_)]
+                    [
+                        ServerHeader::Role(Role::Active),
+                        ServerHeader::TransferLimits(..),
+                        ServerHeader::Heartbeat(_)
+                    ]
                 ),
                 "non-default state missing from sync"
             );
@@ -2291,18 +2426,17 @@ mod wire_tests {
         drop(listener);
         let server = StateServer::new().unwrap();
         server.finalize().unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<(&str, ClientInfo, String)>();
         let connect = tx.clone();
-        let _on_connect = server.on_connect(move |address| {
-            assert!(address.starts_with("127.0.0.1:"));
-            connect.send("connect".to_string()).unwrap();
+        let _on_connect = server.on_connect(move |client: ClientInfo| {
+            connect.send(("connect", client, String::new())).unwrap();
         });
         let message = tx.clone();
-        let _on_message = server.on_client_message(move |value| {
-            message.send(value).unwrap();
+        let _on_message = server.on_client_message(move |client, text| {
+            message.send(("message", client, text)).unwrap();
         });
-        let _on_disconnect = server.on_disconnect(move || {
-            tx.send("disconnect".into()).unwrap();
+        let _on_disconnect = server.on_disconnect(move |client| {
+            tx.send(("disconnect", client, String::new())).unwrap();
         });
         server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2317,34 +2451,35 @@ mod wire_tests {
                 tokio_tungstenite::client_async(format!("ws://127.0.0.1:{port}"), stream)
                     .await
                     .unwrap();
-            ws.send(Message::Binary(
-                postcard::to_stdvec(&ClientHeader::Handshake(
-                    crate::PROTOCOL_VERSION,
-                    None,
-                    None,
-                ))
-                .unwrap()
-                .into(),
-            ))
-            .await
-            .unwrap();
+            let handshake = handshake_frame(
+                crate::PROTOCOL_VERSION,
+                None,
+                None,
+                Role::Active,
+                "a test peer",
+            );
+            ws.send(Message::Binary(handshake.into())).await.unwrap();
             assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
-            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "connect");
+            let (event, client, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(event, "connect");
+            assert!(client.address().starts_with("127.0.0.1:"), "{client:?}");
+            assert_eq!(client.role(), Role::Active);
+            assert_eq!(client.description(), "a test peer");
+            assert_eq!(server.clients(), std::slice::from_ref(&client));
             let payload = postcard::to_stdvec("client diagnostic 🦀").unwrap();
             let mut bytes =
                 postcard::to_stdvec(&ClientHeader::Message(payload.len() as u32)).unwrap();
             bytes.extend(payload);
             ws.send(Message::Binary(bytes.into())).await.unwrap();
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                "client diagnostic 🦀"
-            );
+            let (event, sender, text) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!((event, text.as_str()), ("message", "client diagnostic 🦀"));
+            assert_eq!(sender, client);
             ws.close(None).await.unwrap();
+            let (event, left, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(event, "disconnect");
+            assert_eq!(left, client);
+            assert_eq!(left.description(), "a test peer");
         });
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            "disconnect"
-        );
         assert!(rx.try_recv().is_err());
         server.stop();
     }
@@ -2359,8 +2494,10 @@ mod connection_tests {
 
     use super::*;
     use crate::protocol::close;
-    use crate::protocol::{ClientHeader, ServerHeader, VALUE_MAX_SIZE, serialize};
-    use crate::{ClientBuilder, CloseReason, ConnectionState};
+    use crate::protocol::{
+        ClientHeader, Role, ServerHeader, VALUE_MAX_SIZE, handshake_frame, serialize,
+    };
+    use crate::{ClientBuilder, CloseReason, ConnectionState, Reconnect};
     use tokio_tungstenite::tungstenite::{self, Message};
 
     struct ClientTestState {
@@ -2457,7 +2594,8 @@ mod connection_tests {
                 | ServerHeader::QueryWithdraw(..)
                 | ServerHeader::TransferLimits(..)
                 | ServerHeader::Heartbeat(_)
-                | ServerHeader::KeepAlive => 0,
+                | ServerHeader::KeepAlive
+                | ServerHeader::Role(_) => 0,
                 _ => panic!("unexpected message kind in a connection test"),
             };
             messages.push((header, rest[size..size + payload].to_vec()));
@@ -2479,9 +2617,9 @@ mod connection_tests {
                 .set_read_timeout(Some(Duration::from_millis(20)))
                 .unwrap();
             let mut peer = Self(socket);
-            let handshake =
-                ClientHeader::Handshake(crate::PROTOCOL_VERSION, None, token.map(str::to_owned));
-            peer.send(handshake, &[]);
+            let token = token.map(str::to_owned);
+            let handshake = handshake_frame(crate::PROTOCOL_VERSION, None, token, Role::Active, "");
+            peer.0.send(Message::Binary(handshake.into())).unwrap();
             peer
         }
 
@@ -2633,11 +2771,14 @@ mod connection_tests {
         let mut first = Peer::connect(port, None);
         first.wait_for_value(731);
 
-        server.disconnect_client();
+        server.disconnect_client(None);
         assert!(matches!(
             first.next(Duration::from_secs(5)),
             Event::Closed(Some(close::CLOSED_BY_SERVER))
         ));
+        // `clients` agrees with `is_connected` from the moment it is false.
+        assert!(!server.is_connected());
+        assert!(server.clients().is_empty());
         wait("disconnect", || !server.is_connected());
         assert!(server.is_running());
 
@@ -2850,8 +2991,9 @@ mod connection_tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 if !is_accepted && accepted.try_recv().is_ok() {
-                    let update = serialize::<_, 32>(&ServerHeader::Update(0.0)).unwrap();
-                    socket.send(Message::Binary(update.into_bytes())).unwrap();
+                    // A server accepts a client with the role it grants.
+                    let granted = serialize::<_, 32>(&ServerHeader::Role(Role::Active)).unwrap();
+                    socket.send(Message::Binary(granted.into_bytes())).unwrap();
                     is_accepted = true;
                 }
                 match socket.read() {
@@ -3155,6 +3297,123 @@ mod connection_tests {
         server.stop();
     }
 
+    /// `clients` lists the connected client exactly while it is connected,
+    /// and a kept `ClientInfo` disconnects only its own connection, also
+    /// after a stop and a start of the server.
+    #[test]
+    fn clients_follow_the_connection_and_a_stale_info_disconnects_nothing() {
+        if crate::test_support::isolated() {
+            return;
+        }
+        let (server, _value, port) = server(ServerOptions::new(), None);
+        let (sender, events) = mpsc::channel::<(&str, ClientInfo)>();
+        let connect = sender.clone();
+        let _on_connect = server.on_connect(move |client| {
+            connect.send(("connect", client)).unwrap();
+        });
+        let _on_disconnect = server.on_disconnect(move |client| {
+            sender.send(("disconnect", client)).unwrap();
+        });
+        let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(server.clients().is_empty());
+
+        let (_state, client) =
+            ClientBuilder::<ClientTestState>::new(egui::Context::default(), port)
+                .description("operator")
+                .build();
+        client.connect();
+        wait("connected", || {
+            client.get_state() == ConnectionState::Connected
+        });
+        let (event, first) = next();
+        assert_eq!(event, "connect");
+        assert_eq!(first.role(), Role::Active);
+        assert_eq!(first.description(), "operator");
+        assert_eq!(server.clients(), std::slice::from_ref(&first));
+
+        server.stop();
+        assert_eq!(next(), ("disconnect", first.clone()));
+        assert!(server.clients().is_empty());
+        server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+        wait("disconnected", || {
+            client.get_state() != ConnectionState::Connected
+        });
+        client.connect();
+        wait("connected again", || {
+            client.get_state() == ConnectionState::Connected
+        });
+        let (event, second) = next();
+        assert_eq!(event, "connect");
+        assert_ne!(second, first, "a new connection kept the old info");
+        assert_eq!(second.address().split(':').next(), Some("127.0.0.1"));
+
+        server.disconnect_client(Some(&first));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(client.get_state(), ConnectionState::Connected);
+        assert_eq!(server.clients(), std::slice::from_ref(&second));
+
+        server.disconnect_client(Some(&second));
+        wait("disconnected by the server", || {
+            client.get_state() == ConnectionState::Disconnected
+        });
+        assert_eq!(client.last_reason(), Some(CloseReason::ClosedByServer));
+        assert!(server.clients().is_empty());
+        assert_eq!(next(), ("disconnect", second));
+        server.stop();
+    }
+
+    /// `connect_as` while the client waits for approval or is connected
+    /// changes neither the role asked for nor the granted one, so the
+    /// automatic reconnect after the server went away asks for the active
+    /// role again and gets it.
+    #[test]
+    fn connect_as_during_a_connection_keeps_the_role_across_a_reconnect() {
+        if crate::test_support::isolated() {
+            return;
+        }
+        let (server, _value, port) = server(ServerOptions::new(), None);
+        let (answer, answers) = mpsc::channel::<bool>();
+        let answers = Mutex::new(answers);
+        let decide = server.on_connect_request(move |_| {
+            answers
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or(false)
+        });
+        let (_state, client) =
+            ClientBuilder::<ClientTestState>::new(egui::Context::default(), port)
+                .reconnect(Reconnect {
+                    delay: Duration::from_millis(50),
+                    max_delay: Duration::from_millis(100),
+                    busy_delay: Duration::from_millis(100),
+                })
+                .build();
+        client.connect();
+        wait("waiting for approval", || {
+            client.get_state() == ConnectionState::WaitingForApproval
+        });
+        client.connect_as(Role::Passive);
+        assert_eq!(client.role(), Role::Active);
+        answer.send(true).unwrap();
+        wait("accepted", || {
+            client.get_state() == ConnectionState::Connected
+        });
+        assert_eq!(client.role(), Role::Active);
+        client.connect_as(Role::Passive);
+        assert_eq!(client.role(), Role::Active);
+
+        drop(decide);
+        server.stop();
+        wait("lost", || client.get_state() != ConnectionState::Connected);
+        assert_eq!(client.role(), Role::Active, "the grant was forgotten");
+        server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+        wait("reconnected", || {
+            client.get_state() == ConnectionState::Connected
+        });
+        assert_eq!(client.role(), Role::Active);
+        server.stop();
+    }
+
     /// A panicking connect-request callback refuses the client at once and
     /// reports the panic.
     #[test]
@@ -3218,7 +3477,7 @@ mod connection_tests {
         assert_eq!(first.last_reason(), Some(CloseReason::Replaced));
         assert!(first.last_error().is_some());
 
-        server.disconnect_client();
+        server.disconnect_client(None);
         wait("disconnected by the server", || {
             second.get_state() == ConnectionState::Disconnected
         });
@@ -3285,7 +3544,7 @@ mod connection_tests {
             client.get_state() == ConnectionState::Connected
         });
 
-        server.disconnect_client();
+        server.disconnect_client(None);
         wait("disconnected by the server", || {
             client.get_state() == ConnectionState::Disconnected
         });
@@ -4682,7 +4941,7 @@ mod connection_tests {
             let query = Query::<String, bool>::new(&server, "root.query", 1).unwrap();
             let (sender, busy) = mpsc::channel();
             let watched = query.clone();
-            let _on_disconnect = server.on_disconnect(move || {
+            let _on_disconnect = server.on_disconnect(move |_| {
                 let _ = sender.send(watched.is_busy());
                 watched.cancel();
             });
@@ -5084,3 +5343,7 @@ mod connection_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "client"))]
+#[path = "passive_connection_tests.rs"]
+mod passive_connection_tests;

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 
+use crate::client::role::RoleCell;
 use crate::file_transfer::engine::{Engine, OfferToken, Reserve};
 use crate::file_transfer::shared::TransferShared;
 use crate::file_transfer::sink::Sink;
@@ -103,6 +104,8 @@ pub struct Upload<M = ()> {
     pub(crate) endpoint: u64,
     pub(crate) engine: Engine,
     view: Arc<EndpointView>,
+    /// The client's role: a passive client sends nothing.
+    role: Arc<RoleCell>,
     _meta: PhantomData<fn() -> M>,
 }
 
@@ -752,13 +755,29 @@ impl<M: TransferMeta> Download<M> {
 }
 
 impl<M: TransferMeta> Upload<M> {
-    pub(crate) fn new(endpoint: u64, engine: Engine, view: Arc<EndpointView>) -> Self {
+    pub(crate) fn new(
+        endpoint: u64,
+        engine: Engine,
+        view: Arc<EndpointView>,
+        role: Arc<RoleCell>,
+    ) -> Self {
         Self {
             endpoint,
             engine,
             view,
+            role,
             _meta: PhantomData,
         }
+    }
+
+    /// Fails the send with [`TransferError::Passive`] on a passive client,
+    /// before anything is picked, read or offered; returns whether it did.
+    fn refused_as_passive(&self) -> bool {
+        if !self.role.is_passive() {
+            return false;
+        }
+        self.view.fail_now(TransferError::Passive);
+        true
     }
 
     /// Returns where the endpoint stands.
@@ -813,7 +832,9 @@ impl<M: TransferMeta> Upload<M> {
     /// Returns `false` while the endpoint is busy: then nothing is sent and
     /// nothing changes. Otherwise it returns `true`, and the status belongs
     /// to this send; a send that cannot start, for example without a
-    /// connection or with an invalid name, shows as `Failed` at once.
+    /// connection or with an invalid name, shows as `Failed` at once. On a
+    /// passive client every send fails with [`TransferError::Passive`], before
+    /// a file is picked or read.
     pub fn send_bytes(&self, data: Vec<u8>, name: impl Into<String>, meta: M) -> bool {
         let name = name.into();
         let body = OfferBody {
@@ -917,6 +938,9 @@ impl<M: TransferMeta> Upload<M> {
         name: Option<String>,
         meta: M,
     ) -> bool {
+        if self.refused_as_passive() {
+            return true;
+        }
         let (reserved, meta) = match self
             .engine
             .client_reserve(self.endpoint, encode_meta(&meta))
@@ -960,6 +984,9 @@ impl<M: TransferMeta> Upload<M> {
         name: Option<String>,
         meta: M,
     ) -> bool {
+        if self.refused_as_passive() {
+            return true;
+        }
         let (reserved, meta) = match self
             .engine
             .client_reserve(self.endpoint, encode_meta(&meta))
@@ -988,6 +1015,9 @@ impl<M: TransferMeta> Upload<M> {
     }
 
     pub(crate) fn send(&self, body: OfferBody, meta: M, source: Source) -> bool {
+        if self.refused_as_passive() {
+            return true;
+        }
         self.engine
             .client_send(self.endpoint, body, encode_meta(&meta), source)
     }
@@ -1020,6 +1050,9 @@ impl<M: TransferMeta> Upload<M> {
         config: impl FnOnce(rfd::AsyncFileDialog) -> rfd::AsyncFileDialog,
         meta: M,
     ) -> bool {
+        if self.refused_as_passive() {
+            return true;
+        }
         if self.is_busy() {
             return false;
         }
@@ -1045,6 +1078,9 @@ impl<M: TransferMeta> Upload<M> {
         name: impl Into<String>,
         meta: M,
     ) -> bool {
+        if self.refused_as_passive() {
+            return true;
+        }
         if self.is_busy() {
             return false;
         }
@@ -1199,6 +1235,7 @@ impl<M> Clone for Upload<M> {
             endpoint: self.endpoint,
             engine: self.engine.clone(),
             view: self.view.clone(),
+            role: self.role.clone(),
             _meta: PhantomData,
         }
     }
@@ -1231,6 +1268,8 @@ mod tests {
         data_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         runtime: tokio::runtime::Runtime,
         pub(super) repaints: Arc<std::sync::atomic::AtomicUsize>,
+        /// The client's role, which the uploads read.
+        pub(super) role: Arc<RoleCell>,
     }
 
     pub(super) const UP: u64 = 7;
@@ -1270,6 +1309,7 @@ mod tests {
                 data_tx,
                 runtime,
                 repaints,
+                role: Arc::new(RoleCell::new()),
             }
         }
 
@@ -1320,7 +1360,12 @@ mod tests {
         }
 
         pub(super) fn upload<M: TransferMeta>(&self) -> Upload<M> {
-            Upload::new(UP, self.engine.clone(), self.view.clone())
+            Upload::new(
+                UP,
+                self.engine.clone(),
+                self.view.clone(),
+                self.role.clone(),
+            )
         }
 
         /// The next control frame the client sent.
@@ -2250,6 +2295,10 @@ mod tests {
         let (frame, reason) = f.frame();
         assert!(matches!(frame, TransferFrame::Reject { serial: 1, .. }));
         assert_eq!(&reason[..], b"I/O error: picking the destination panicked");
+        // The picker's thread sends the frame before it records the failure.
+        until("the offer fails", || {
+            download.status() != TransferStatus::Pending
+        });
         let failed = TransferError::Io("picking the destination panicked".to_string());
         assert_eq!(download.status(), TransferStatus::Failed(failed));
         assert!(!download.is_busy());
@@ -2396,5 +2445,88 @@ mod tests {
         assert!(!ran.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(upload.status(), TransferStatus::Pending);
         f.no_frame();
+    }
+
+    /// Every send of a passive client fails with `Passive` at once: no
+    /// picker runs, no file is read and nothing is offered.
+    #[test]
+    fn every_send_of_a_passive_client_fails_before_anything_starts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let f = Fixture::connected();
+        f.role.grant(crate::protocol::Role::Passive);
+        let upload = f.upload::<()>();
+        let ran = Arc::new(AtomicBool::new(false));
+        let failed = || TransferStatus::Failed(TransferError::Passive);
+        let missing = || LocalFile::from(std::path::PathBuf::from("/nonexistent/passive.bin"));
+
+        assert!(upload.send_bytes(vec![1], "a.bin", ()));
+        assert_eq!(upload.status(), failed());
+        assert!(upload.send_file(missing(), ()));
+        assert_eq!(upload.status(), failed());
+        assert!(upload.send_files(vec![missing()], "set", ()));
+        assert_eq!(upload.status(), failed());
+        let pick = ran.clone();
+        assert!(upload.send_file_with(
+            move || {
+                pick.store(true, Ordering::Relaxed);
+                None
+            },
+            ()
+        ));
+        assert_eq!(upload.status(), failed());
+        let pick = ran.clone();
+        assert!(upload.send_files_with(
+            move || {
+                pick.store(true, Ordering::Relaxed);
+                None
+            },
+            "set",
+            ()
+        ));
+        let pick = ran.clone();
+        assert!(upload.send_file_with_async(
+            async move {
+                pick.store(true, Ordering::Relaxed);
+                None
+            },
+            ()
+        ));
+        let pick = ran.clone();
+        assert!(upload.send_files_with_async(
+            async move {
+                pick.store(true, Ordering::Relaxed);
+                None
+            },
+            "set",
+            ()
+        ));
+        #[cfg(feature = "rfd")]
+        {
+            let config = ran.clone();
+            assert!(upload.send_file_with_dialog_config(
+                move |dialog| {
+                    config.store(true, Ordering::Relaxed);
+                    dialog
+                },
+                ()
+            ));
+            let config = ran.clone();
+            assert!(upload.send_files_with_dialog_config(
+                move |dialog| {
+                    config.store(true, Ordering::Relaxed);
+                    dialog
+                },
+                "set",
+                ()
+            ));
+        }
+        assert_eq!(upload.status(), failed());
+        assert!(!upload.is_busy());
+        f.no_frame();
+        assert!(
+            !ran.load(Ordering::Relaxed),
+            "a picker ran on a passive client"
+        );
     }
 }

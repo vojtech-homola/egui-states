@@ -240,3 +240,55 @@ pub fn upload_pattern(upload: &crate::Upload, size: u64) -> bool {
     };
     upload.send(body, (), Source::Pattern { remaining: size })
 }
+
+pub use crate::server_core::passive::stats::PassiveCounts;
+
+/// The counters of the passive connections of `server`, or `None` when it
+/// admits no passive client.
+pub fn passive_counts(server: &crate::server::StateServer) -> Option<PassiveCounts> {
+    server.passive_counts()
+}
+
+/// A passive client that stopped reading; dropping it closes its socket.
+pub struct StalledPassive {
+    _socket: tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream>,
+}
+
+/// Connects a passive client to the server on loopback `port`, reads what
+/// the server sends until it is quiet for 300 ms, and then never reads
+/// again, so the server's writes to it fill the socket buffers and stay
+/// blocked.
+pub fn stalled_passive(port: u16) -> StalledPassive {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::{self, Message};
+    let stream =
+        std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).expect("connect");
+    let (mut socket, _) =
+        tungstenite::client(format!("ws://127.0.0.1:{port}"), stream).expect("websocket");
+    let handshake = crate::protocol::handshake_frame(
+        crate::PROTOCOL_VERSION,
+        None,
+        None,
+        crate::protocol::Role::Passive,
+        "stalled",
+    );
+    socket
+        .send(Message::Binary(handshake.into()))
+        .expect("handshake");
+    socket
+        .get_ref()
+        .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+        .expect("read timeout");
+    loop {
+        match socket.read() {
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                break;
+            }
+            Err(error) => panic!("the stalled passive client lost its connection: {error}"),
+        }
+    }
+    StalledPassive { _socket: socket }
+}

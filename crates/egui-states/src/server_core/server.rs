@@ -19,14 +19,15 @@ use crate::hashing::{MAX_RESERVED_ID, NoHashMap, generate_value_id};
 use crate::protocol::close::{self, Close};
 use crate::protocol::data::DataType;
 use crate::protocol::{ServerHeader, check_value_size, serialize};
-use crate::server_core::admission::AdmissionSettings;
+use crate::server_core::admission::{AdmissionSettings, ClientInfo, ClientPolicy};
 use crate::server_core::file_transfer::{TransferEndpoint, record_event};
 use crate::server_core::http::origin::OriginPolicy;
 use crate::server_core::http::web::{LoadError, WebSite, WebSlot};
 use crate::server_core::net::heartbeat::Heartbeat;
 use crate::server_core::net::sender::{MessageReceiver, MessageSender};
-use crate::server_core::net::session::{self, CloseSlot};
+use crate::server_core::net::session::{self, CloseSlot, Seat};
 use crate::server_core::net::transport::SocketListener;
+use crate::server_core::passive::{Class, Hub, Mirror, Mirrored};
 use crate::server_core::signals::SignalsManager;
 use crate::server_core::states::data::{Data, DataMulti};
 use crate::server_core::states::data_take::{DataMultiTake, DataTake};
@@ -130,6 +131,28 @@ impl StateRef {
             | Self::Upload(_) => {
                 return None;
             }
+        })
+    }
+
+    /// The kinds passive clients receive, with how they are served.
+    fn passive(&self) -> Option<Mirrored> {
+        Some(match self {
+            Self::Value(state) => (state.clone(), Class::Small),
+            Self::ValueTake(state) => (state.clone(), Class::Small),
+            Self::Static(state) => (state.clone(), Class::Small),
+            Self::Vec(state) => (state.clone(), Class::Small),
+            Self::Map(state) => (state.clone(), Class::Small),
+            Self::Image(state) => (state.clone(), Class::Bulk),
+            Self::ImageMulti(state) => (state.clone(), Class::Bulk),
+            Self::Data(state) => (state.clone(), Class::Bulk),
+            Self::DataMulti(state) => (state.clone(), Class::Bulk),
+            Self::DataTake(state) => (state.clone(), Class::Bulk),
+            Self::DataMultiTake(state) => (state.clone(), Class::Bulk),
+            Self::Signal(_)
+            | Self::Request(_)
+            | Self::Query(_)
+            | Self::Download(_)
+            | Self::Upload(_) => return None,
         })
     }
 
@@ -353,6 +376,11 @@ impl ServerConfig {
                 "the connect request timeout must be greater than zero".to_string(),
             ));
         }
+        if admission.policy == ClientPolicy::Passive && admission.max_passive == 0 {
+            return Err(LoadError::Invalid(
+                "the Passive client policy needs max_passive_clients above 0".to_string(),
+            ));
+        }
         let web_path = web_path
             .map(|path| {
                 std::path::absolute(path).map_err(|e| {
@@ -408,6 +436,10 @@ pub(crate) struct Server {
     connected: Arc<AtomicBool>,
     /// Why the server ends the current connection.
     close: CloseSlot,
+    /// The connected client: written before `connected` turns `true` and
+    /// cleared after it turned `false`, so it holds the client whenever
+    /// `connected` is `true`.
+    seat: Seat,
     stop_event: Event,
     sender: MessageSender,
     states: StatesList,
@@ -419,6 +451,11 @@ pub(crate) struct Server {
     transfers: Engine,
     /// Whether any state uses the low-priority lane.
     low_priority: bool,
+    /// The passive connections; `None` when the server admits none.
+    hub: Option<Arc<Hub>>,
+    /// The mirrored states, by mirror index, with how they are served. The
+    /// hub refers to them weakly; the server keeps them.
+    mirrored: Vec<Mirrored>,
 
     /// Held by `start` and `stop` for their whole run, including the join of
     /// the server thread, so they never overlap. Nothing that a connected
@@ -466,6 +503,7 @@ fn listen(
 
 impl Server {
     pub(crate) fn new(config: ServerConfig) -> Self {
+        let hub = (config.admission.max_passive > 0).then(Hub::new);
         let connected = Arc::new(AtomicBool::new(false));
         let (sender, rx) = MessageSender::new();
         let signals = SignalsManager::new();
@@ -477,6 +515,7 @@ impl Server {
         Self {
             connected,
             close: CloseSlot::default(),
+            seat: Seat::default(),
             stop_event: Event::new(),
             sender,
             states: StatesList::default(),
@@ -486,6 +525,8 @@ impl Server {
             web: WebSlot::default(),
             transfers,
             low_priority: false,
+            hub,
+            mirrored: Vec::new(),
             runner_state: Mutex::new(RunnerState::Stopped(rx)),
         }
     }
@@ -496,6 +537,9 @@ impl Server {
             None => {
                 let states_server = self.states.get_server_list();
                 self.states_server = Some(states_server);
+                if let Some(hub) = &self.hub {
+                    hub.install(&self.mirrored);
+                }
                 Some(self.states.clone())
             }
         }
@@ -545,6 +589,7 @@ impl Server {
                 let sender = self.sender.clone();
                 let connected = self.connected.clone();
                 let close = self.close.clone();
+                let seat = self.seat.clone();
                 let stop_event = self.stop_event.clone();
                 let values = states_server.clone();
                 let signals = self.signals.clone();
@@ -554,6 +599,9 @@ impl Server {
                 let request_timeout = self.config.admission.request_timeout;
                 let transfers = self.transfers.clone();
                 let low_priority = self.low_priority;
+                let passives = self.hub.clone();
+                let max_passive = self.config.admission.max_passive;
+                let thread_signals = self.signals.clone();
                 #[cfg(feature = "tls")]
                 let tls = self.config.tls.as_ref().map(|tls| tls.acceptor.clone());
 
@@ -571,11 +619,12 @@ impl Server {
                 let server_thread = thread::Builder::new().name("StatesServer".to_string());
                 stop_event.clear();
                 let thread_handle_res = server_thread.spawn(move || {
-                    runtime.block_on(async move {
+                    let outcome = runtime.block_on(async move {
                         let session = session::Session {
                             sender,
                             connected,
                             close,
+                            seat,
                             policy,
                             request_timeout,
                             values,
@@ -583,12 +632,25 @@ impl Server {
                             heartbeat,
                             transfers,
                             low_priority,
+                            passives,
+                            max_passive,
+                            #[cfg(test)]
+                            faults: Default::default(),
                         };
                         let listener = SocketListener::new(listener);
                         #[cfg(feature = "tls")]
                         let listener = listener.with_tls(tls);
                         session::run(listener, rx, stop_event, handshake, web, session).await
-                    })
+                    });
+                    // The sockets of passive clients stay registered with this
+                    // runtime; shutting it down makes the I/O of one that did
+                    // not end in time fail, so its thread ends too.
+                    let (rx, threads) = outcome;
+                    runtime.shutdown_timeout(Duration::from_secs(1));
+                    for thread in threads {
+                        session::report_join(thread, &thread_signals);
+                    }
+                    rx
                 });
 
                 match thread_handle_res {
@@ -625,6 +687,11 @@ impl Server {
                 *state = RunnerState::Stopped(rx);
             }
             RunnerState::Running(handle, _) => {
+                // The passive clients start closing at once; the run loop
+                // closes those it admits until it sees the stop.
+                if let Some(hub) = &self.hub {
+                    hub.close_all(Close::new(close::SERVER_STOPPED, "server stopped"));
+                }
                 self.close_with(close::SERVER_STOPPED, "server stopped");
                 self.connected.store(false, Ordering::Release);
                 self.stop_event.set();
@@ -639,7 +706,26 @@ impl Server {
         }
     }
 
-    pub(crate) fn disconnect_client(&self) {
+    /// Disconnects a client: the active one with `None`, otherwise the
+    /// client of the connection numbered `serial`, active or passive. A
+    /// client that has left already is ignored.
+    pub(crate) fn disconnect_client(&self, serial: Option<u64>) {
+        // Held while closing, so a client taking over meanwhile is not the
+        // one disconnected.
+        let seat = self.seat.lock();
+        if let Some(serial) = serial
+            && seat.as_ref().map(ClientInfo::serial) != Some(serial)
+        {
+            drop(seat);
+            if let Some(hub) = &self.hub {
+                let close = Close::new(
+                    close::CLOSED_BY_SERVER,
+                    "the server disconnected the client",
+                );
+                hub.close_one(serial, close);
+            }
+            return;
+        }
         if self.connected.load(Ordering::Acquire) {
             self.close_with(
                 close::CLOSED_BY_SERVER,
@@ -648,6 +734,26 @@ impl Server {
             self.connected.store(false, Ordering::Release);
             self.sender.close();
         }
+    }
+
+    /// The counters of the passive connections, or `None` when the server
+    /// admits no passive client.
+    #[cfg(any(all(test, feature = "client"), feature = "bench"))]
+    pub(crate) fn passive_counts(
+        &self,
+    ) -> Option<crate::server_core::passive::stats::PassiveCounts> {
+        self.hub.as_ref().map(|hub| hub.stats.counts())
+    }
+
+    /// The connected clients: the active one first, exactly while
+    /// [`Self::is_connected`] holds, then the passive ones in the order they
+    /// joined.
+    pub(crate) fn clients(&self) -> Vec<ClientInfo> {
+        let mut clients = session::seated(&self.seat, &self.connected);
+        if let Some(hub) = &self.hub {
+            clients.extend(hub.infos());
+        }
+        clients
     }
 
     /// Records why the server ends the current connection, if a client is
@@ -681,6 +787,8 @@ impl Server {
         }
     }
 
+    /// Whether the active client is connected; passive clients do not
+    /// count.
     pub(crate) fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }
@@ -720,6 +828,9 @@ impl Server {
     /// low-priority change made earlier, and nothing would repaint when that
     /// change arrives.
     pub(crate) fn update(&self, duration: Option<f32>) -> Result<(), ()> {
+        if let Some(hub) = &self.hub {
+            hub.repaint(duration.unwrap_or(0.0));
+        }
         if self.connected.load(Ordering::Acquire) {
             let duration = duration.unwrap_or(0.0);
             let header = ServerHeader::Update(duration);
@@ -731,13 +842,15 @@ impl Server {
         Ok(())
     }
 
-    /// Registers the state `make` builds for `name`'s id; `kind` names the
-    /// state in the duplicate error.
+    /// Registers the state `make` creates from `name`'s id and its mirror;
+    /// `kind` names the state in the duplicate error. A mirrored state of
+    /// `low_priority` is served after the others by the passive clients.
     fn register(
         &mut self,
         name: &str,
         kind: &str,
-        make: impl FnOnce(u64) -> Result<StateRef, String>,
+        low_priority: bool,
+        make: impl FnOnce(u64, Mirror) -> Result<StateRef, String>,
     ) -> Result<u64, String> {
         if self.states_server.is_some() {
             return Err("Cannot add new values after server has been finalized".to_string());
@@ -747,7 +860,16 @@ impl Server {
         if self.states.contains_id(id) {
             return Err(format!("{kind} with id {id} already exists"));
         }
-        let state = make(id)?;
+        // The next mirror index; it is taken only if the state is mirrored.
+        let mirror = Mirror::new(self.mirrored.len() as u32, self.hub.clone());
+        let state = make(id, mirror)?;
+        if let Some((passive, class)) = state.passive() {
+            let class = match (class, low_priority) {
+                (Class::Bulk, true) => Class::LowBulk,
+                (class, _) => class,
+            };
+            self.mirrored.push((passive, class));
+        }
         self.states.states.insert(id, state);
         Ok(id)
     }
@@ -777,9 +899,9 @@ impl Server {
         queue: bool,
     ) -> Result<u64, String> {
         let (sender, connected, signals) = self.channels();
-        let id = self.register(name, "Value", |id| {
+        let id = self.register(name, "Value", false, |id, mirror| {
             check_value_size(name, value.len())?;
-            Ok(StateRef::Value(ValueCore::new(
+            Ok(StateRef::Value(ValueCore::mirrored(
                 name.to_string(),
                 id,
                 type_id,
@@ -787,6 +909,7 @@ impl Server {
                 sender,
                 connected,
                 signals,
+                mirror,
             )))
         })?;
         if queue {
@@ -797,13 +920,14 @@ impl Server {
 
     pub(crate) fn add_value_take(&mut self, name: &str, type_id: u32) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
-        self.register(name, "ValueTake", |id| {
-            Ok(StateRef::ValueTake(ValueTakeCore::new(
+        self.register(name, "ValueTake", false, |id, mirror| {
+            Ok(StateRef::ValueTake(ValueTakeCore::mirrored(
                 name.to_string(),
                 id,
                 type_id,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -815,15 +939,16 @@ impl Server {
         value: Bytes,
     ) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
-        self.register(name, "Static value", |id| {
+        self.register(name, "Static value", false, |id, mirror| {
             check_value_size(name, value.len())?;
-            Ok(StateRef::Static(ValueStaticCore::new(
+            Ok(StateRef::Static(ValueStaticCore::mirrored(
                 name.to_string(),
                 id,
                 type_id,
                 value,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -835,7 +960,7 @@ impl Server {
         queue: bool,
     ) -> Result<u64, String> {
         let (_, _, signals) = self.channels();
-        let id = self.register(name, "Signal", |id| {
+        let id = self.register(name, "Signal", false, |id, _| {
             Ok(StateRef::Signal(SignalCore::new(
                 name.to_string(),
                 id,
@@ -860,7 +985,7 @@ impl Server {
         resp_type: u32,
     ) -> Result<u64, String> {
         let (sender, connected, signals) = self.channels();
-        let id = self.register(name, "Request", |id| {
+        let id = self.register(name, "Request", false, |id, _| {
             Ok(StateRef::Request(RequestCore::new(
                 name.to_string(),
                 id,
@@ -891,7 +1016,7 @@ impl Server {
             ));
         }
         let (sender, connected, _) = self.channels();
-        self.register(name, "Query", |id| {
+        self.register(name, "Query", false, |id, _| {
             Ok(StateRef::Query(QueryCore::new(
                 name.to_string(),
                 id,
@@ -906,26 +1031,28 @@ impl Server {
 
     pub(crate) fn add_vec(&mut self, name: &str, type_id: u32) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
-        self.register(name, "Vec", |id| {
-            Ok(StateRef::Vec(ValueList::new(
+        self.register(name, "Vec", false, |id, mirror| {
+            Ok(StateRef::Vec(ValueList::mirrored(
                 name.to_string(),
                 id,
                 type_id,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
 
     pub(crate) fn add_map(&mut self, name: &str, type_id: u32) -> Result<u64, String> {
         let (sender, connected, _) = self.channels();
-        self.register(name, "Map", |id| {
-            Ok(StateRef::Map(ValueMap::new(
+        self.register(name, "Map", false, |id, mirror| {
+            Ok(StateRef::Map(ValueMap::mirrored(
                 name.to_string(),
                 id,
                 type_id,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -940,13 +1067,14 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "Image", |id| {
-            Ok(StateRef::Image(Image::new(
+        self.register(name, "Image", low_priority, |id, mirror| {
+            Ok(StateRef::Image(Image::mirrored(
                 name.to_string(),
                 id,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -961,13 +1089,14 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "ImageMulti", |id| {
-            Ok(StateRef::ImageMulti(ImageMulti::new(
+        self.register(name, "ImageMulti", low_priority, |id, mirror| {
+            Ok(StateRef::ImageMulti(ImageMulti::mirrored(
                 name.to_string(),
                 id,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -983,14 +1112,15 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "Data", |id| {
-            Ok(StateRef::Data(Data::new(
+        self.register(name, "Data", low_priority, |id, mirror| {
+            Ok(StateRef::Data(Data::mirrored(
                 name.to_string(),
                 id,
                 data_type(type_id)?,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -1006,14 +1136,15 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "DataMulti", |id| {
-            Ok(StateRef::DataMulti(DataMulti::new(
+        self.register(name, "DataMulti", low_priority, |id, mirror| {
+            Ok(StateRef::DataMulti(DataMulti::mirrored(
                 name.to_string(),
                 id,
                 data_type(type_id)?,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -1029,14 +1160,15 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "DataTake", |id| {
-            Ok(StateRef::DataTake(DataTake::new(
+        self.register(name, "DataTake", low_priority, |id, mirror| {
+            Ok(StateRef::DataTake(DataTake::mirrored(
                 name.to_string(),
                 id,
                 data_type(type_id)?,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -1052,14 +1184,15 @@ impl Server {
         low_priority: bool,
     ) -> Result<u64, String> {
         let (sender, connected) = self.bulk_channels(low_priority);
-        self.register(name, "DataMultiTake", |id| {
-            Ok(StateRef::DataMultiTake(DataMultiTake::new(
+        self.register(name, "DataMultiTake", low_priority, |id, mirror| {
+            Ok(StateRef::DataMultiTake(DataMultiTake::mirrored(
                 name.to_string(),
                 id,
                 data_type(type_id)?,
                 header_type,
                 sender,
                 connected,
+                mirror,
             )))
         })
     }
@@ -1088,7 +1221,7 @@ impl Server {
         role: Role,
         meta_type: u32,
     ) -> Result<u64, String> {
-        let id = self.register(name, kind, |_| {
+        let id = self.register(name, kind, false, |_, _| {
             let endpoint = Arc::new(TransferEndpoint {
                 name: name.to_string(),
             });
@@ -1147,7 +1280,8 @@ mod tests {
         thread::spawn(move || {
             caller.update(None).unwrap();
             caller.is_connected();
-            caller.disconnect_client();
+            caller.clients();
+            caller.disconnect_client(None);
             let _ = done.send(());
         });
         assert!(

@@ -10,7 +10,7 @@ from typing import Any, override
 import weakref
 
 import pytest
-from egui_states import Request, RequestEmpty, RequestRejected, signals
+from egui_states import ClientInfo, Request, RequestEmpty, RequestRejected, signals
 
 from egui_states_test_bindings import (  # ty: ignore[import-not-found]
     State,
@@ -754,15 +754,15 @@ def test_registration_methods_work_as_decorators(
         pass
 
     @server.on_connect
-    def connected(address: str) -> None:
+    def connected(client: ClientInfo) -> None:
         pass
 
     @server.on_disconnect
-    def disconnected() -> None:
+    def disconnected(client: ClientInfo) -> None:
         pass
 
     @server.on_client_message
-    def client_message(message: str) -> None:
+    def client_message(client: ClientInfo, message: str) -> None:
         pass
 
     @server.on_connect_request

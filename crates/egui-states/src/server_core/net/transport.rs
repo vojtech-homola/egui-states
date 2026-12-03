@@ -410,6 +410,9 @@ pub(crate) mod memory {
     pub(crate) struct MemorySink {
         frames: UnboundedSender<Outgoing>,
         closed: Arc<parking_lot::Mutex<Option<Close>>>,
+        /// When set, every frame waits for a permit, which the test gives
+        /// out to let frames through.
+        gate: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     /// The client end of an in-memory connection. Dropping it closes the
@@ -454,6 +457,17 @@ pub(crate) mod memory {
     impl MemoryConnector {
         /// Opens a connection; `None` once the listener is gone.
         pub(crate) fn connect(&self) -> Option<MemoryClient> {
+            self.connect_with(None)
+        }
+
+        /// Opens a connection whose frames each wait for a permit of the
+        /// returned gate.
+        pub(crate) fn connect_gated(&self) -> Option<(MemoryClient, Arc<tokio::sync::Semaphore>)> {
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            Some((self.connect_with(Some(gate.clone()))?, gate))
+        }
+
+        fn connect_with(&self, gate: Option<Arc<tokio::sync::Semaphore>>) -> Option<MemoryClient> {
             let (to_server, from_client) = unbounded_channel();
             let (to_client, from_server) = unbounded_channel();
             let closed = Arc::new(parking_lot::Mutex::new(None));
@@ -461,6 +475,7 @@ pub(crate) mod memory {
                 sink: MemorySink {
                     frames: to_client,
                     closed: closed.clone(),
+                    gate,
                 },
                 source: MemorySource(from_client),
             };
@@ -517,6 +532,12 @@ pub(crate) mod memory {
 
     impl FrameSink for MemorySink {
         async fn send_frame(&mut self, frame: Outgoing) -> Result<(), String> {
+            if let Some(gate) = &self.gate {
+                gate.acquire()
+                    .await
+                    .map_err(|_| "the gate is closed".to_string())?
+                    .forget();
+            }
             self.frames
                 .send(frame)
                 .map_err(|_| "the client is gone".to_string())

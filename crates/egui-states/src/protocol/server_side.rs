@@ -135,7 +135,8 @@ impl ClientHeader {
             | Self::Transfer(.., size)
             | Self::Request(.., size)
             | Self::QueryAnswer(.., size)
-            | Self::QueryFailed(.., size) => *size,
+            | Self::QueryFailed(.., size)
+            | Self::Join(_, size) => *size,
             Self::Ack(_)
             | Self::AckKey(..)
             | Self::Handshake(..)

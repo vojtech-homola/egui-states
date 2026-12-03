@@ -6,7 +6,7 @@ and images that can be controlled from Python.
 """
 
 from egui_states import version
-from egui_states.server import ClientPolicy, ConnectRequest
+from egui_states.server import ClientInfo, ClientPolicy, ConnectRequest, Role
 from egui_states.signals import CallbackError
 from egui_states.structures import (
     UNSET,
@@ -88,8 +88,10 @@ __all__ = [
     "Upload",
     "UploadWithMeta",
     "UNSET",
+    "ClientInfo",
     "ClientPolicy",
     "ConnectRequest",
+    "Role",
     "OfferedFile",
     "TransferError",
     "TransferErrorKind",

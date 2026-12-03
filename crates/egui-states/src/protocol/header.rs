@@ -9,6 +9,7 @@ use crate::protocol::file_transfer::TransferFrame;
 use crate::protocol::image::{ImageHeader, ImageMultiHeader};
 use crate::protocol::query::QueryFailure;
 use crate::protocol::request::RequestFailure;
+use crate::protocol::role::Role;
 
 // ServerHeader ---------------------------------------------------------------
 // ----------------------------------------------------------------------------
@@ -30,7 +31,8 @@ pub(crate) enum ServerHeader {
     /// A file transfer frame: endpoint id, frame, payload length.
     Transfer(u64, TransferFrame, u32),
     /// The window and the chunk size of file transfers on this connection, in
-    /// bytes. The first message of every connection.
+    /// bytes. Follows [`ServerHeader::Role`] on an active connection, before
+    /// any transfer frame.
     TransferLimits(u32, u32),
     /// Follows every frame of the low-priority lane. The client answers with
     /// [`ClientHeader::LaneAck`] once it has handled everything before it,
@@ -41,9 +43,11 @@ pub(crate) enum ServerHeader {
     /// other message; it does not mean the client is accepted.
     ConnectPending(u32),
     /// The server's heartbeat timeout in milliseconds: a client that receives
-    /// nothing for this long treats the connection as lost. Follows
-    /// [`ServerHeader::TransferLimits`] when the heartbeat is on; without it
-    /// the client waits for the server indefinitely.
+    /// nothing for this long treats the connection as lost. Sent in the first
+    /// frame of a connection when the heartbeat is on: after
+    /// [`ServerHeader::TransferLimits`] to an active client, right after
+    /// [`ServerHeader::Role`] to a passive one, which gets no transfer
+    /// limits. Without it the client waits for the server indefinitely.
     Heartbeat(u32),
     /// Sent when the server had nothing else to send for a heartbeat
     /// interval, so that the client keeps hearing from it.
@@ -60,6 +64,9 @@ pub(crate) enum ServerHeader {
     /// Takes back a question the client has not answered yet: state id,
     /// question number.
     QueryWithdraw(u64, u32),
+    /// The role the server granted. The first message of every accepted
+    /// connection, before the synchronization.
+    Role(Role),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -85,6 +92,27 @@ pub(crate) enum ClientHeader {
     /// A question the client could not answer: state id, question number,
     /// why, payload length.
     QueryFailed(u64, u32, QueryFailure, u32),
+    /// The role the client asks for and the length of its description, which
+    /// follows as UTF-8. Sent right after `Handshake`, in the same frame.
+    Join(Role, u32),
+}
+
+/// The first frame of a client: its handshake, followed by the role it asks
+/// for and its description.
+#[cfg(any(test, feature = "client"))]
+pub(crate) fn handshake_frame(
+    protocol: u16,
+    version: Option<u64>,
+    token: Option<String>,
+    role: Role,
+    description: &str,
+) -> Vec<u8> {
+    let mut frame = postcard::to_stdvec(&ClientHeader::Handshake(protocol, version, token))
+        .expect("Failed to serialize handshake");
+    let join = ClientHeader::Join(role, description.len() as u32);
+    frame.extend(postcard::to_stdvec(&join).expect("Failed to serialize join"));
+    frame.extend_from_slice(description.as_bytes());
+    frame
 }
 
 #[cfg(test)]
@@ -158,6 +186,7 @@ mod tests {
             ServerHeader::RequestFailed(1, 3, RequestFailure::NoHandler, 0),
             ServerHeader::Query(1, 2, 3, 0),
             ServerHeader::QueryWithdraw(1, 3),
+            ServerHeader::Role(Role::Active),
         ];
         for (index, header) in server.iter().enumerate() {
             let data: FastVec<32> = serialize(header).unwrap();
@@ -188,6 +217,7 @@ mod tests {
             ClientHeader::RequestCancel(1, 3),
             ClientHeader::QueryAnswer(1, 2, 3, 0),
             ClientHeader::QueryFailed(1, 3, QueryFailure::TooLarge, 0),
+            ClientHeader::Join(Role::Active, 0),
         ];
         for (index, header) in client.iter().enumerate() {
             let data: FastVec<32> = serialize(header).unwrap();
@@ -361,6 +391,7 @@ mod tests {
                 RequestFailure::Protocol,
             ],
         );
+        assert_tags("Role", &[Role::Active, Role::Passive]);
         assert_tags(
             "QueryFailure",
             &[QueryFailure::TooLarge, QueryFailure::Protocol],
@@ -551,5 +582,18 @@ mod tests {
             bytes(&ClientHeader::Handshake(7, Some(1), None)),
             [4, 7, 1, 1, 0]
         );
+        assert_eq!(bytes(&ServerHeader::Role(Role::Passive)), [22, 1]);
+        assert_eq!(
+            bytes(&ClientHeader::Join(Role::Passive, 300)),
+            [12, 1, 0xac, 0x02]
+        );
+    }
+
+    /// The handshake keeps its layout; the role and the description follow
+    /// it in the same frame.
+    #[test]
+    fn the_handshake_frame_carries_the_join_after_the_handshake() {
+        let frame = handshake_frame(8, Some(1), None, Role::Passive, "ab");
+        assert_eq!(frame, [4, 8, 1, 1, 0, 12, 1, 2, b'a', b'b']);
     }
 }

@@ -187,6 +187,7 @@ def test_state_groups_named_like_the_imports_of_the_bindings(awkward_bindings):
     assert hints["allowed_origins"] == Sequence[str]
     assert hints["transfer_profile"] is TransferProfile
     assert hints["client_policy"] is ClientPolicy
+    assert hints["max_passive_clients"] is int
     assert hints["error_handler"] == Callable[[CallbackError], None] | None
     assert hints["web_path"] == str | PathLike[str] | None
     assert isinstance(server, StateServerBase)

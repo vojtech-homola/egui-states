@@ -4,14 +4,20 @@ use std::sync::atomic::AtomicBool;
 use parking_lot::RwLock;
 
 use crate::hashing::NoHashMap;
-use crate::protocol::data::{DataHeader, DataType, MultiDataHeader, TransportType};
-use crate::protocol::{FastVec, TRANSFER_CHUNK_SIZE};
+use crate::protocol::TRANSFER_CHUNK_SIZE;
+use crate::protocol::data::{DataHeader, DataType, HeaderBytes, MultiDataHeader, TransportType};
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
+#[cfg(test)]
+use crate::server_core::passive::GapHook;
+use crate::server_core::passive::{
+    EntryCell, KeyedSize, Kind, Mirror, PassiveSync, Turn, active_messages, share, sized,
+    take_keyed, take_whole,
+};
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
 use crate::server_core::states::scheduler::Scheduler;
-use crate::server_core::transfer::{Chunk, chunk_transfer};
+use crate::server_core::transfer::{Chunk, Messages, chunk_transfer};
 
 /// The input of a Data operation, as the front-ends hand it to the cores,
 /// which copy what they keep: native-endian elements and, optionally, a new
@@ -54,10 +60,15 @@ impl Stored {
             self.header.extend_from_slice(header);
         }
     }
+
+    /// The bytes a snapshot of this data sends, about.
+    fn size(&self) -> usize {
+        self.bytes.len() + self.header.len()
+    }
 }
 
 // Data --------------------------------------------------
-struct DataStorage {
+pub(crate) struct DataStorage {
     /// `None` while the data is not set.
     value: Option<Stored>,
 }
@@ -81,11 +92,16 @@ pub(crate) struct Data {
     pub(crate) data_type: DataType,
     item_size: usize,
     header_type: HeaderType,
-    storage: RwLock<DataStorage>,
+    pub(crate) storage: RwLock<DataStorage>,
     scheduler: Scheduler,
+    mirror: Mirror,
+    /// Pauses `set` in its encoding gap.
+    #[cfg(test)]
+    pub(crate) gap: GapHook,
 }
 
 impl Data {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -94,6 +110,27 @@ impl Data {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::mirrored(
+            name,
+            id,
+            data_type,
+            header_type,
+            sender,
+            connected,
+            Mirror::default(),
+        )
+    }
+
+    /// A data state whose changes `mirror` reports to the passive clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        data_type: DataType,
+        header_type: Option<u32>,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
             data_type,
@@ -101,6 +138,9 @@ impl Data {
             header_type: HeaderType::new("Data", header_type),
             storage: RwLock::new(DataStorage { value: None }),
             scheduler: Scheduler::new(id, sender, connected),
+            mirror,
+            #[cfg(test)]
+            gap: GapHook::default(),
         })
     }
 
@@ -114,6 +154,26 @@ impl Data {
         let elements = check_data_type(&data, self.data_type, self.item_size)?;
         let header = self.header_type.check(&self.name, data.header)?;
         let slice = data.bytes;
+        let count = elements as u64;
+        let pack = || {
+            pack_data(
+                self.scheduler.id,
+                slice,
+                TransportType::Set(count),
+                count,
+                self.data_type,
+                None,
+                self.header_type.change(header),
+            )
+        };
+        // The passive clients' base, encoded before any lock; a set that
+        // keeps the stored header does not describe the data on its own.
+        let shared = match self.mirror.wants_encoding() && self.header_type.is_complete(header) {
+            true => Some(share(pack()?)),
+            false => None,
+        };
+        #[cfg(test)]
+        self.gap.pause();
 
         let lock = self.scheduler.lock(KEY);
         let generation = {
@@ -126,22 +186,17 @@ impl Data {
                     w.value = Some(Stored::new(slice, elements, header));
                 }
             }
+            self.mirror.base(shared.as_ref());
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
             return Ok(());
         };
 
-        let count = elements as u64;
-        let messages = pack_data(
-            self.scheduler.id,
-            slice,
-            TransportType::Set(count),
-            count,
-            self.data_type,
-            None,
-            self.header_type.change(header),
-        )?;
+        let messages = match &shared {
+            Some(shared) => active_messages(shared),
+            None => pack()?,
+        };
         self.scheduler.send_set(lock, messages, wait, generation);
         Ok(())
     }
@@ -151,6 +206,23 @@ impl Data {
         let header = self.header_type.check(&self.name, data.header)?;
         let slice = data.bytes;
 
+        let count = elements as u64;
+        let pack = || {
+            pack_data(
+                self.scheduler.id,
+                slice,
+                TransportType::Add(count),
+                count,
+                self.data_type,
+                None,
+                self.header_type.change(header),
+            )
+        };
+        let shared = match self.mirror.wants_encoding() {
+            true => Some(share(pack()?)),
+            false => None,
+        };
+
         let lock = self.scheduler.lock(KEY);
         let generation = {
             let mut w = self.storage.write();
@@ -158,22 +230,17 @@ impl Data {
             value.bytes.extend_from_slice(slice);
             value.count += elements;
             value.store_header(header);
+            self.mirror.update(shared.as_ref(), value.size());
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
             return Ok(());
         };
 
-        let count = elements as u64;
-        let messages = pack_data(
-            self.scheduler.id,
-            slice,
-            TransportType::Add(count),
-            count,
-            self.data_type,
-            None,
-            self.header_type.change(header),
-        )?;
+        let messages = match &shared {
+            Some(shared) => active_messages(shared),
+            None => pack()?,
+        };
         self.scheduler.send_set(lock, messages, wait, generation);
         Ok(())
     }
@@ -187,6 +254,23 @@ impl Data {
         let elements = check_data_type(&data, self.data_type, self.item_size)?;
         let header = self.header_type.check(&self.name, data.header)?;
         let slice = data.bytes;
+
+        let count = elements as u64;
+        let pack = || {
+            pack_data(
+                self.scheduler.id,
+                slice,
+                TransportType::Replace(index as u64, count),
+                count,
+                self.data_type,
+                None,
+                self.header_type.change(header),
+            )
+        };
+        let shared = match self.mirror.wants_encoding() {
+            true => Some(share(pack()?)),
+            false => None,
+        };
 
         let lock = self.scheduler.lock(KEY);
         let generation = {
@@ -205,22 +289,17 @@ impl Data {
             let byte_index = index * self.item_size;
             value.bytes[byte_index..byte_index + slice.len()].copy_from_slice(slice);
             value.store_header(header);
+            self.mirror.update(shared.as_ref(), value.size());
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
             return Ok(());
         };
 
-        let count = elements as u64;
-        let messages = pack_data(
-            self.scheduler.id,
-            slice,
-            TransportType::Replace(index as u64, count),
-            count,
-            self.data_type,
-            None,
-            self.header_type.change(header),
-        )?;
+        let messages = match &shared {
+            Some(shared) => active_messages(shared),
+            None => pack()?,
+        };
         self.scheduler.send_set(lock, messages, wait, generation);
         Ok(())
     }
@@ -236,6 +315,17 @@ impl Data {
             return Err("Invalid remove size: size must be greater than 0".into());
         }
         let header = self.header_type.check(&self.name, header)?;
+        let pack = || {
+            let change = self.header_type.change(header);
+            change.message(|| {
+                DataHeader::Drain(index as u64, size as u64, change.update)
+                    .serialize(self.scheduler.id, false)
+            })
+        };
+        let shared = match self.mirror.wants_encoding() {
+            true => Some(share(vec![(pack()?.into(), false)])),
+            false => None,
+        };
 
         let lock = self.scheduler.lock(KEY);
         let generation = {
@@ -254,19 +344,18 @@ impl Data {
                 .drain(byte_index..byte_index + size * self.item_size);
             value.count -= size;
             value.store_header(header);
+            self.mirror.update(shared.as_ref(), value.size());
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
             return Ok(());
         };
 
-        let change = self.header_type.change(header);
-        let message = change.message(|| {
-            DataHeader::Drain(index as u64, size as u64, change.update)
-                .serialize(self.scheduler.id, false)
-        })?;
-        self.scheduler
-            .send_set(lock, vec![(message, false)], wait, generation);
+        let messages = match &shared {
+            Some(shared) => active_messages(shared),
+            None => vec![(pack()?.into(), false)],
+        };
+        self.scheduler.send_set(lock, messages, wait, generation);
         Ok(())
     }
 
@@ -279,6 +368,7 @@ impl Data {
         value.bytes.clear();
         value.count = 0;
         value.store_header(header);
+        self.mirror.full();
 
         // The client does not acknowledge a clear, so it is queued at once.
         if let Some(generation) = self.scheduler.sendable() {
@@ -299,19 +389,34 @@ impl Data {
     /// header that change carries.
     pub(crate) fn set_header(&self, header: &[u8]) -> Result<(), CoreError> {
         self.header_type.check(&self.name, Some(header))?;
+        let pack = |bytes: HeaderBytes| {
+            let change = WireHeader::set(bytes.type_id, header);
+            change.message(|| DataHeader::Header(bytes).serialize(self.scheduler.id, false))
+        };
+        // Encoded before the locks only for the passive clients: it needs
+        // only the caller's header.
+        let shared = match self.header_type.bytes(header) {
+            Some(bytes) if self.mirror.wants_encoding() => {
+                Some(share(vec![(pack(bytes)?.into(), false)]))
+            }
+            _ => None,
+        };
         let lock = self.scheduler.lock(KEY);
         let mut w = self.storage.write();
         let value = w.value.as_mut().ok_or_else(|| self.not_set())?;
         value.store_header(Some(header));
+        self.mirror.update(shared.as_ref(), value.size());
 
         if let Some(generation) = self.scheduler.sendable()
             && let Some(bytes) = self.header_type.bytes(header)
         {
             drop(w);
-            let change = WireHeader::set(bytes.type_id, header);
-            let message =
-                change.message(|| DataHeader::Header(bytes).serialize(self.scheduler.id, false))?;
-            self.scheduler.send_unacked(lock, message, generation);
+            match &shared {
+                Some(shared) => self
+                    .scheduler
+                    .send_unacked(lock, shared[0].0.clone(), generation),
+                None => self.scheduler.send_unacked(lock, pack(bytes)?, generation),
+            }
         }
 
         Ok(())
@@ -327,6 +432,7 @@ impl Data {
             let lock = self.scheduler.lock(KEY);
             let mut w = self.storage.write();
             let previous = w.value.take();
+            self.mirror.full();
             let generation = self.scheduler.sendable();
             drop(w);
             if let Some(generation) = generation
@@ -386,6 +492,21 @@ impl Acknowledge for Data {
     }
 }
 
+impl PassiveSync for Data {
+    fn kind(&self) -> Kind {
+        Kind::Whole
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+        take_whole(
+            entry,
+            |wait| self.storage.try_read_for(wait),
+            |w| self.sync_messages(w.value.as_ref()),
+            out,
+        )
+    }
+}
+
 impl SyncTrait for Data {
     fn sync(&self) -> Result<(), ()> {
         // The scheduler's lock keeps a producer that was released by the
@@ -395,40 +516,49 @@ impl SyncTrait for Data {
         let lock = self.scheduler.lock_all();
         let w = self.storage.write();
 
-        // The client keeps its data across a disconnect, so a synchronization
-        // always says what the data is: not set, or a set of its elements,
-        // also when there are none, with the stored header.
-        match &w.value {
-            None => {
-                let message = DataHeader::Reset
-                    .serialize(self.scheduler.id, false)
-                    .map_err(|_| ())?;
-                self.scheduler
-                    .begin_sync(&lock, vec![(message, false)], &[]);
-            }
-            Some(value) => {
-                let count = value.count as u64;
-                let messages = pack_data(
-                    self.scheduler.id,
-                    &value.bytes,
-                    TransportType::Set(count),
-                    count,
-                    self.data_type,
-                    None,
-                    self.header_type.change(Some(&value.header)),
-                )
-                .map_err(|_| ())?;
-                self.scheduler.begin_sync(&lock, messages, &[KEY]);
-            }
-        }
-
+        let messages = self.sync_messages(w.value.as_ref())?;
+        let keys: &[u32] = match w.value {
+            Some(_) => &[KEY],
+            None => &[],
+        };
+        self.scheduler.begin_sync(&lock, messages, keys);
         Ok(())
+    }
+}
+
+impl Data {
+    /// The synchronization of `value`, the stored data under the storage
+    /// lock. The client keeps its data across a disconnect, so it always
+    /// says what the data is: a `Reset` when it is not set, otherwise a set
+    /// of its elements, also when there are none, with the stored header.
+    /// It touches no connection bookkeeping.
+    fn sync_messages(&self, value: Option<&Stored>) -> Result<Messages, ()> {
+        let Some(value) = value else {
+            let message = DataHeader::Reset
+                .serialize(self.scheduler.id, false)
+                .map_err(|_| ())?;
+            return Ok(vec![(message.into(), false)]);
+        };
+        let count = value.count as u64;
+        pack_data(
+            self.scheduler.id,
+            &value.bytes,
+            TransportType::Set(count),
+            count,
+            self.data_type,
+            None,
+            self.header_type.change(Some(&value.header)),
+        )
+        .map_err(|_| ())
     }
 }
 
 // DataMulti --------------------------------------------------
 struct MultiStorage {
     values: NoHashMap<u32, Stored>,
+    /// The sizes of `values` together, kept only when the state has a
+    /// mirror (`Mirror::exists`): only its keyed marks need it.
+    total: usize,
 }
 
 fn missing_key(index: u32) -> CoreError {
@@ -449,9 +579,11 @@ pub(crate) struct DataMulti {
     header_type: HeaderType,
     storage: RwLock<MultiStorage>,
     scheduler: Scheduler,
+    mirror: Mirror,
 }
 
 impl DataMulti {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -460,6 +592,28 @@ impl DataMulti {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::mirrored(
+            name,
+            id,
+            data_type,
+            header_type,
+            sender,
+            connected,
+            Mirror::default(),
+        )
+    }
+
+    /// A data collection whose changes `mirror` reports to the passive
+    /// clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        data_type: DataType,
+        header_type: Option<u32>,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
             data_type,
@@ -467,8 +621,10 @@ impl DataMulti {
             header_type: HeaderType::new("Data", header_type),
             storage: RwLock::new(MultiStorage {
                 values: NoHashMap::default(),
+                total: 0,
             }),
             scheduler: Scheduler::new(id, sender, connected),
+            mirror,
         })
     }
 
@@ -476,9 +632,20 @@ impl DataMulti {
     pub(crate) fn remove_index(&self, index: u32) -> Result<(), String> {
         let lock = self.scheduler.lock(index);
         let mut w = self.storage.write();
-        if w.values.remove(&index).is_some()
-            && let Some(generation) = self.scheduler.sendable()
+        let removed = w.values.remove(&index);
+        if let Some(value) = &removed
+            && self.mirror.exists()
         {
+            w.total -= value.size();
+            let size = KeyedSize {
+                key: 0,
+                state: w.total,
+                keys: w.values.len(),
+            };
+            self.mirror.full_key(index, size);
+        }
+        let removed = removed.is_some();
+        if removed && let Some(generation) = self.scheduler.sendable() {
             drop(w);
             let message = MultiDataHeader::Remove(index)
                 .serialize(self.scheduler.id)
@@ -495,6 +662,8 @@ impl DataMulti {
         let mut w = self.storage.write();
         if !w.values.is_empty() {
             w.values.clear();
+            w.total = 0;
+            self.mirror.full_all_keys();
             if let Some(generation) = self.scheduler.sendable() {
                 drop(w);
                 let message = MultiDataHeader::Reset
@@ -513,20 +682,49 @@ impl DataMulti {
         let elements = check_data_type(&data, self.data_type, self.item_size)?;
         let header = self.header_type.check(&self.name, data.header)?;
         let slice = data.bytes;
+        let count = elements as u64;
+        let pack = || {
+            pack_data(
+                self.scheduler.id,
+                slice,
+                TransportType::Set(count),
+                count,
+                self.data_type,
+                Some(index),
+                self.header_type.change(header),
+            )
+        };
+        // See `Data::set`.
+        let shared = match self.mirror.wants_encoding() && self.header_type.is_complete(header) {
+            true => Some(share(pack()?)),
+            false => None,
+        };
 
+        let tracked = self.mirror.exists();
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
-            match w.values.get_mut(&index) {
-                Some(value) => value.set(slice, elements, header),
+            let MultiStorage { values, total } = &mut *w;
+            let before = match values.get_mut(&index) {
+                Some(value) => {
+                    let before = if tracked { value.size() } else { 0 };
+                    value.set(slice, elements, header);
+                    before
+                }
                 None => {
                     self.header_type.require(
                         &self.name,
                         header,
                         format_args!("to create index {index}"),
                     )?;
-                    w.values.insert(index, Stored::new(slice, elements, header));
+                    values.insert(index, Stored::new(slice, elements, header));
+                    0
                 }
+            };
+            if tracked {
+                let after = values.get(&index).map_or(0, Stored::size);
+                let size = sized(total, before, after, values.len());
+                self.mirror.base_key(index, shared.as_ref(), size);
             }
             self.scheduler.sendable()
         };
@@ -534,16 +732,10 @@ impl DataMulti {
             return Ok(());
         };
 
-        let count = elements as u64;
-        let messages = pack_data(
-            self.scheduler.id,
-            slice,
-            TransportType::Set(count),
-            count,
-            self.data_type,
-            Some(index),
-            self.header_type.change(header),
-        )?;
+        let messages = match &shared {
+            Some(shared) => active_messages(shared),
+            None => pack()?,
+        };
         self.scheduler.send_set(lock, messages, wait, generation);
         Ok(())
     }
@@ -553,29 +745,48 @@ impl DataMulti {
         let header = self.header_type.check(&self.name, data.header)?;
         let slice = data.bytes;
 
+        let count = elements as u64;
+        let pack = || {
+            pack_data(
+                self.scheduler.id,
+                slice,
+                TransportType::Add(count),
+                count,
+                self.data_type,
+                Some(index),
+                self.header_type.change(header),
+            )
+        };
+        let shared = match self.mirror.wants_encoding() {
+            true => Some(share(pack()?)),
+            false => None,
+        };
+
+        let tracked = self.mirror.exists();
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
-            let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+            let MultiStorage { values, total } = &mut *w;
+            let keys = values.len();
+            let value = values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+            let before = if tracked { value.size() } else { 0 };
             value.bytes.extend_from_slice(slice);
             value.count += elements;
             value.store_header(header);
+            if tracked {
+                let size = sized(total, before, value.size(), keys);
+                self.mirror.update_key(index, shared.as_ref(), size);
+            }
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
             return Ok(());
         };
 
-        let count = elements as u64;
-        let messages = pack_data(
-            self.scheduler.id,
-            slice,
-            TransportType::Add(count),
-            count,
-            self.data_type,
-            Some(index),
-            self.header_type.change(header),
-        )?;
+        let messages = match &shared {
+            Some(shared) => active_messages(shared),
+            None => pack()?,
+        };
         self.scheduler.send_set(lock, messages, wait, generation);
         Ok(())
     }
@@ -591,10 +802,30 @@ impl DataMulti {
         let header = self.header_type.check(&self.name, data.header)?;
         let slice = data.bytes;
 
+        let count = elements as u64;
+        let pack = || {
+            pack_data(
+                self.scheduler.id,
+                slice,
+                TransportType::Replace(data_index as u64, count),
+                count,
+                self.data_type,
+                Some(index),
+                self.header_type.change(header),
+            )
+        };
+        let shared = match self.mirror.wants_encoding() {
+            true => Some(share(pack()?)),
+            false => None,
+        };
+
+        let tracked = self.mirror.exists();
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
-            let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+            let MultiStorage { values, total } = &mut *w;
+            let keys = values.len();
+            let value = values.get_mut(&index).ok_or_else(|| missing_key(index))?;
             if data_index
                 .checked_add(elements)
                 .is_none_or(|end| end > value.count)
@@ -604,25 +835,24 @@ impl DataMulti {
                     index, data_index, elements, value.count
                 ).into());
             }
+            let before = if tracked { value.size() } else { 0 };
             let byte_index = data_index * self.item_size;
             value.bytes[byte_index..byte_index + slice.len()].copy_from_slice(slice);
             value.store_header(header);
+            if tracked {
+                let size = sized(total, before, value.size(), keys);
+                self.mirror.update_key(index, shared.as_ref(), size);
+            }
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
             return Ok(());
         };
 
-        let count = elements as u64;
-        let messages = pack_data(
-            self.scheduler.id,
-            slice,
-            TransportType::Replace(data_index as u64, count),
-            count,
-            self.data_type,
-            Some(index),
-            self.header_type.change(header),
-        )?;
+        let messages = match &shared {
+            Some(shared) => active_messages(shared),
+            None => pack()?,
+        };
         self.scheduler.send_set(lock, messages, wait, generation);
         Ok(())
     }
@@ -640,11 +870,25 @@ impl DataMulti {
             return Err("Invalid remove size: size must be greater than 0".into());
         }
         let header = self.header_type.check(&self.name, header)?;
+        let pack = || {
+            let change = self.header_type.change(header);
+            change.message(|| {
+                let header = DataHeader::Drain(data_index as u64, size as u64, change.update);
+                MultiDataHeader::serialize_modify(self.scheduler.id, index, header)
+            })
+        };
+        let shared = match self.mirror.wants_encoding() {
+            true => Some(share(vec![(pack()?.into(), false)])),
+            false => None,
+        };
 
+        let tracked = self.mirror.exists();
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
-            let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+            let MultiStorage { values, total } = &mut *w;
+            let keys = values.len();
+            let value = values.get_mut(&index).ok_or_else(|| missing_key(index))?;
             if data_index
                 .checked_add(size)
                 .is_none_or(|end| end > value.count)
@@ -654,25 +898,28 @@ impl DataMulti {
                     index, data_index, size, value.count
                 ).into());
             }
+            let before = if tracked { value.size() } else { 0 };
             let byte_index = data_index * self.item_size;
             value
                 .bytes
                 .drain(byte_index..byte_index + size * self.item_size);
             value.count -= size;
             value.store_header(header);
+            if tracked {
+                let sizes = sized(total, before, value.size(), keys);
+                self.mirror.update_key(index, shared.as_ref(), sizes);
+            }
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
             return Ok(());
         };
 
-        let change = self.header_type.change(header);
-        let message = change.message(|| {
-            let header = DataHeader::Drain(data_index as u64, size as u64, change.update);
-            MultiDataHeader::serialize_modify(self.scheduler.id, index, header)
-        })?;
-        self.scheduler
-            .send_set(lock, vec![(message, false)], wait, generation);
+        let messages = match &shared {
+            Some(shared) => active_messages(shared),
+            None => vec![(pack()?.into(), false)],
+        };
+        self.scheduler.send_set(lock, messages, wait, generation);
         Ok(())
     }
 
@@ -682,10 +929,18 @@ impl DataMulti {
         let header = self.header_type.check(&self.name, header)?;
         let lock = self.scheduler.lock(index);
         let mut w = self.storage.write();
-        let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+        let MultiStorage { values, total } = &mut *w;
+        let keys = values.len();
+        let value = values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+        let tracked = self.mirror.exists();
+        let before = if tracked { value.size() } else { 0 };
         value.bytes.clear();
         value.count = 0;
         value.store_header(header);
+        if tracked {
+            let size = sized(total, before, value.size(), keys);
+            self.mirror.full_key(index, size);
+        }
 
         // Not acknowledged by the client: queued at once.
         if let Some(generation) = self.scheduler.sendable() {
@@ -704,21 +959,43 @@ impl DataMulti {
     /// Replaces the header of `index` alone; queued at once like a clear.
     pub(crate) fn set_header(&self, index: u32, header: &[u8]) -> Result<(), CoreError> {
         self.header_type.check(&self.name, Some(header))?;
+        let pack = |bytes: HeaderBytes| {
+            let change = WireHeader::set(bytes.type_id, header);
+            change.message(|| {
+                MultiDataHeader::Modify(index, DataHeader::Header(bytes))
+                    .serialize(self.scheduler.id)
+            })
+        };
+        // See `Data::set_header`.
+        let shared = match self.header_type.bytes(header) {
+            Some(bytes) if self.mirror.wants_encoding() => {
+                Some(share(vec![(pack(bytes)?.into(), false)]))
+            }
+            _ => None,
+        };
         let lock = self.scheduler.lock(index);
         let mut w = self.storage.write();
-        let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+        let MultiStorage { values, total } = &mut *w;
+        let keys = values.len();
+        let value = values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+        let tracked = self.mirror.exists();
+        let before = if tracked { value.size() } else { 0 };
         value.store_header(Some(header));
+        if tracked {
+            let size = sized(total, before, value.size(), keys);
+            self.mirror.update_key(index, shared.as_ref(), size);
+        }
 
         if let Some(generation) = self.scheduler.sendable()
             && let Some(bytes) = self.header_type.bytes(header)
         {
             drop(w);
-            let change = WireHeader::set(bytes.type_id, header);
-            let message = change.message(|| {
-                MultiDataHeader::Modify(index, DataHeader::Header(bytes))
-                    .serialize(self.scheduler.id)
-            })?;
-            self.scheduler.send_unacked(lock, message, generation);
+            match &shared {
+                Some(shared) => self
+                    .scheduler
+                    .send_unacked(lock, shared[0].0.clone(), generation),
+                None => self.scheduler.send_unacked(lock, pack(bytes)?, generation),
+            }
         }
 
         Ok(())
@@ -803,6 +1080,25 @@ impl Acknowledge for DataMulti {
     }
 }
 
+/// Keys are served in the order the active synchronization sends them: the
+/// storage's.
+impl PassiveSync for DataMulti {
+    fn kind(&self) -> Kind {
+        Kind::Keyed
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+        take_keyed(
+            entry,
+            |wait| self.storage.try_read_for(wait),
+            |w| w.values.keys().copied().collect(),
+            || self.reset_messages(),
+            |w, index| self.key_messages(w, index),
+            out,
+        )
+    }
+}
+
 impl SyncTrait for DataMulti {
     fn sync(&self) -> Result<(), ()> {
         // See `Data::sync` for why the scheduler's lock is taken.
@@ -813,22 +1109,12 @@ impl SyncTrait for DataMulti {
         // meanwhile before sending the current keys. Each key is packed and
         // queued on its own, so the whole collection is never copied at once;
         // no acknowledgement can arrive before its key is queued.
-        let message = MultiDataHeader::Reset.serialize(self.scheduler.id)?;
         let keys = w.values.keys().copied().collect::<Vec<_>>();
         self.scheduler
-            .begin_sync(&lock, vec![(message, false)], &keys);
-        for (index, value) in w.values.iter() {
-            let messages = pack_data(
-                self.scheduler.id,
-                &value.bytes,
-                TransportType::Set(value.count as u64),
-                value.count as u64,
-                self.data_type,
-                Some(*index),
-                self.header_type.change(Some(&value.header)),
-            )
-            .map_err(|_| ())?;
-            self.scheduler.send_synced(&lock, messages);
+            .begin_sync(&lock, self.reset_messages()?, &keys);
+        for &index in &keys {
+            self.scheduler
+                .send_synced(&lock, self.key_messages(&w, index)?);
 
             if !self.scheduler.is_connected() {
                 return Ok(());
@@ -836,6 +1122,35 @@ impl SyncTrait for DataMulti {
         }
 
         Ok(())
+    }
+}
+
+impl DataMulti {
+    /// The `Reset` that drops every key a client holds.
+    fn reset_messages(&self) -> Result<Messages, ()> {
+        let message = MultiDataHeader::Reset.serialize(self.scheduler.id)?;
+        Ok(vec![(message.into(), false)])
+    }
+
+    /// The synchronization of key `index` in `storage`, the storage under its
+    /// lock: a set of its elements with its header, or a `Remove` when
+    /// `storage` holds no such key. It touches no connection bookkeeping.
+    fn key_messages(&self, storage: &MultiStorage, index: u32) -> Result<Messages, ()> {
+        let Some(value) = storage.values.get(&index) else {
+            let message = MultiDataHeader::Remove(index).serialize(self.scheduler.id)?;
+            return Ok(vec![(message.into(), false)]);
+        };
+        let count = value.count as u64;
+        pack_data(
+            self.scheduler.id,
+            &value.bytes,
+            TransportType::Set(count),
+            count,
+            self.data_type,
+            Some(index),
+            self.header_type.change(Some(&value.header)),
+        )
+        .map_err(|_| ())
     }
 }
 
@@ -887,7 +1202,7 @@ pub(crate) fn pack_data(
     data_type: DataType,
     multi_data: Option<u32>,
     header: WireHeader,
-) -> Result<Vec<(FastVec<32>, bool)>, String> {
+) -> Result<Messages, String> {
     pack_data_chunked(
         id,
         data,
@@ -912,7 +1227,7 @@ pub(in crate::server_core) fn pack_data_chunked(
     multi_data: Option<u32>,
     header: WireHeader,
     chunk_limit: usize,
-) -> Result<Vec<(FastVec<32>, bool)>, String> {
+) -> Result<Messages, String> {
     chunk_transfer(
         data.len(),
         data_type.item_size(),
@@ -950,16 +1265,14 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::server_core::net::sender::{SenderData, plain};
 
     fn holder(values: &[u16]) -> DataSlice<'_> {
         u16_slice(values)
     }
 
-    fn contents(message: &FastVec<32>) -> Vec<u8> {
-        match message {
-            FastVec::Heap(data) => data.clone(),
-            FastVec::Stack(data) => data.as_ref().to_vec(),
-        }
+    fn contents(message: &SenderData) -> Vec<u8> {
+        message.to_vec()
     }
 
     /// Every message queued so far, as plain bytes.
@@ -971,7 +1284,7 @@ mod tests {
         messages
     }
 
-    fn packed(messages: Vec<(FastVec<32>, bool)>) -> Vec<Vec<u8>> {
+    fn packed(messages: Messages) -> Vec<Vec<u8>> {
         messages
             .iter()
             .map(|(message, _)| contents(message))
@@ -1198,7 +1511,7 @@ mod tests {
         );
         let reset = MultiDataHeader::Reset.serialize(5).unwrap();
         let mut expected = packed(expected.unwrap());
-        expected.insert(0, contents(&reset));
+        expected.insert(0, contents(&reset.into()));
         assert_eq!(queued(&mut receiver), expected);
     }
 
@@ -1360,7 +1673,7 @@ mod tests {
             WireHeader::KEEP,
         );
         let mut expected = packed(key.unwrap());
-        expected.insert(0, contents(&reset));
+        expected.insert(0, contents(&reset.into()));
         assert_eq!(queued(&mut receiver), expected);
     }
 
@@ -1410,6 +1723,126 @@ mod tests {
             .unwrap();
         waiter.join().unwrap();
         data.get(1, |v| assert_eq!(v, Some(&[5, 0, 6, 0][..])));
+    }
+
+    /// Without data the synchronization is a `Reset`; with data it is a set
+    /// of the stored elements. `sync` queues exactly the builder's output.
+    #[test]
+    fn a_data_synchronization_queues_the_builder_output() {
+        let new = || {
+            let (sender, receiver) = MessageSender::new();
+            let connected = Arc::new(AtomicBool::new(false));
+            let data = Data::new(
+                "root.data".into(),
+                5,
+                DataType::U16,
+                None,
+                sender,
+                connected.clone(),
+            );
+            (data, connected, receiver)
+        };
+
+        let (data, connected, mut receiver) = new();
+        connected.store(true, Ordering::Release);
+        let reset = DataHeader::Reset.serialize(5, false).unwrap();
+        let expected = vec![(SenderData::from(reset).to_vec(), false)];
+        assert_eq!(plain(&data.sync_messages(None).unwrap()), expected);
+        data.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
+
+        let (data, connected, mut receiver) = new();
+        data.set(holder(&[1, 2, 3]), false).unwrap();
+        connected.store(true, Ordering::Release);
+        let bytes = u16_bytes(&[1, 2, 3]);
+        let expected = pack_data(
+            5,
+            &bytes,
+            TransportType::Set(3),
+            3,
+            DataType::U16,
+            None,
+            WireHeader::KEEP,
+        )
+        .unwrap();
+        let expected = plain(&expected);
+        let built = plain(
+            &data
+                .sync_messages(data.storage.read().value.as_ref())
+                .unwrap(),
+        );
+        assert_eq!(built, expected);
+        data.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
+    }
+
+    /// The synchronization is a `Reset` followed by every key's set; a key
+    /// the storage does not hold is a `Remove`.
+    #[test]
+    fn a_data_multi_synchronization_queues_the_builder_output() {
+        let (sender, mut receiver) = MessageSender::new();
+        let connected = Arc::new(AtomicBool::new(false));
+        let data = DataMulti::new(
+            "root.data".into(),
+            5,
+            DataType::U16,
+            None,
+            sender,
+            connected.clone(),
+        );
+        data.set(4, holder(&[1, 2]), false).unwrap();
+        data.set(2, holder(&[3]), false).unwrap();
+        connected.store(true, Ordering::Release);
+
+        let message = |header: MultiDataHeader| {
+            let message = header.serialize(5).unwrap();
+            (SenderData::from(message).to_vec(), false)
+        };
+        let set = |index, values: &[u16]| {
+            let bytes = u16_bytes(values);
+            let count = values.len() as u64;
+            let messages = pack_data(
+                5,
+                &bytes,
+                TransportType::Set(count),
+                count,
+                DataType::U16,
+                Some(index),
+                WireHeader::KEEP,
+            );
+            plain(&messages.unwrap())
+        };
+
+        let storage = data.storage.read();
+        let keys = storage.values.keys().copied().collect::<Vec<_>>();
+        assert_eq!(
+            plain(&data.reset_messages().unwrap()),
+            [message(MultiDataHeader::Reset)]
+        );
+        assert_eq!(
+            plain(&data.key_messages(&storage, 4).unwrap()),
+            set(4, &[1, 2])
+        );
+        assert_eq!(
+            plain(&data.key_messages(&storage, 2).unwrap()),
+            set(2, &[3])
+        );
+        assert_eq!(
+            plain(&data.key_messages(&storage, 9).unwrap()),
+            [message(MultiDataHeader::Remove(9))]
+        );
+        drop(storage);
+
+        // Keys go in the storage's order, as before the builders existed.
+        let mut expected = vec![message(MultiDataHeader::Reset)];
+        for key in keys {
+            expected.extend(match key {
+                4 => set(4, &[1, 2]),
+                _ => set(2, &[3]),
+            });
+        }
+        data.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
     }
 }
 
@@ -1577,8 +2010,13 @@ mod transfer_tests {
         /// Connects and waits until the run loop has accepted the client.
         fn connect(&mut self) {
             let client = self.connector.connect().unwrap();
-            let handshake = ClientHeader::Handshake(crate::PROTOCOL_VERSION, None, None);
-            let handshake = postcard::to_stdvec(&handshake).unwrap();
+            let handshake = crate::protocol::handshake_frame(
+                crate::PROTOCOL_VERSION,
+                None,
+                None,
+                crate::protocol::Role::Active,
+                "",
+            );
             client
                 .send
                 .send(Incoming::Binary(handshake.into()))
@@ -1624,7 +2062,9 @@ mod transfer_tests {
                 let mut next = Some(first);
                 while let Some((header, payload)) = next {
                     match header {
-                        ServerHeader::Update(_) | ServerHeader::TransferLimits(..) => {}
+                        ServerHeader::Update(_)
+                        | ServerHeader::TransferLimits(..)
+                        | ServerHeader::Role(_) => {}
                         ServerHeader::Data(51, header) => {
                             self.single.update_data((header, payload)).unwrap()
                         }
@@ -1711,6 +2151,7 @@ mod transfer_tests {
                 sender: sender.clone(),
                 connected: connected.clone(),
                 close: Default::default(),
+                seat: Default::default(),
                 policy: Default::default(),
                 request_timeout: std::time::Duration::from_secs(5),
                 values,
@@ -1721,6 +2162,9 @@ mod transfer_tests {
                     None,
                 ),
                 low_priority: false,
+                passives: None,
+                max_passive: 0,
+                faults: Default::default(),
             },
         ));
 

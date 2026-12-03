@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures_util::FutureExt;
 
-use crate::protocol::ClientHeader;
 use crate::protocol::file_transfer::TransferFrame;
 use crate::protocol::query::QueryFailure;
+use crate::protocol::{ClientHeader, Role};
 use crate::server_core::net::heartbeat::Activity;
 use crate::server_core::net::transport::{FrameSource, Incoming};
 
@@ -30,6 +31,8 @@ pub(crate) enum ClientMessage {
     /// A question the client could not answer: state id, question number,
     /// why, message.
     QueryFailed(u64, u32, QueryFailure, Bytes),
+    /// The role the client asks for and its description.
+    Join(Role, Bytes),
 }
 
 /// What a client did while it waited to be served.
@@ -55,6 +58,16 @@ impl<S: FrameSource> SocketReader<S> {
         }
     }
 
+    /// The same reader over `wrap(socket)`, with the rest of the frame read
+    /// last and the record of the client's activity.
+    pub(crate) fn map_source<T: FrameSource>(self, wrap: impl FnOnce(S) -> T) -> SocketReader<T> {
+        SocketReader {
+            socket: wrap(self.socket),
+            previous: self.previous,
+            activity: self.activity,
+        }
+    }
+
     /// Returns the record of when the client last sent any frame.
     pub(crate) fn activity(&self) -> Arc<Activity> {
         self.activity.clone()
@@ -74,6 +87,19 @@ impl<S: FrameSource> SocketReader<S> {
                 Some(Ok(Incoming::Close)) | Some(Err(_)) | None => return Watched::Left,
             }
         }
+    }
+
+    /// Reads the next message of the frame read last, without waiting for
+    /// another frame; `None` when that frame has no message left.
+    pub(crate) fn next_in_frame(&mut self) -> Option<Result<ClientMessage, String>> {
+        self.previous.as_ref()?;
+        // With a message of the frame left, `next` parses it without waiting.
+        // `next` stays one function: moving its parsing into a function of
+        // its own slows the reading of every client message measurably.
+        let next = self.next().now_or_never()?;
+        Some(
+            next.map_err(|error| error.unwrap_or_else(|| "Failed to read the message".to_string())),
+        )
     }
 
     pub(crate) async fn next(&mut self) -> Result<ClientMessage, Option<String>> {
@@ -142,6 +168,7 @@ impl<S: FrameSource> SocketReader<S> {
             ClientHeader::QueryFailed(id, number, failure, _) => {
                 ClientMessage::QueryFailed(id, number, failure, payload)
             }
+            ClientHeader::Join(role, _) => ClientMessage::Join(role, payload),
         })
     }
 }

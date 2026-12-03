@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{VecDeque, hash_map};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -12,18 +12,24 @@ use crate::protocol::image::{
 };
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::{
+    EntryCell, Kind, Mirror, PassiveSync, Turn, active_messages, share, sized, take_keyed,
+};
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
 use crate::server_core::states::image::common::{
     ImageData, ImageFill, StoredImage, checked_image_rect, checked_image_size, checked_max_lines,
     checked_stored_size, known_header, pack_image_set, pack_image_update,
 };
-use crate::server_core::states::image::single::pack_header;
+use crate::server_core::states::image::single::{pack_header, shared_set, shared_update};
 use crate::server_core::states::scheduler::Scheduler;
 use crate::server_core::transfer::Messages;
 
 struct ImageMultiInner {
     images: NoHashMap<u32, StoredImage>,
+    /// The encoded sizes of `images` together, kept only when the state has
+    /// a mirror (`Mirror::exists`): only its keyed marks need it.
+    total: usize,
 }
 
 pub(crate) struct ImageMulti {
@@ -32,9 +38,11 @@ pub(crate) struct ImageMulti {
     inner: RwLock<ImageMultiInner>,
     header_type: HeaderType,
     transfer: Scheduler,
+    mirror: Mirror,
 }
 
 impl ImageMulti {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -42,13 +50,28 @@ impl ImageMulti {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::mirrored(name, id, header_type, sender, connected, Mirror::default())
+    }
+
+    /// An image collection whose changes `mirror` reports to the passive
+    /// clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        header_type: Option<u32>,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
             inner: RwLock::new(ImageMultiInner {
                 images: NoHashMap::default(),
+                total: 0,
             }),
             header_type: HeaderType::new("ImageMulti", header_type),
             transfer: Scheduler::new(id, sender, connected),
+            mirror,
         })
     }
 
@@ -111,29 +134,50 @@ impl ImageMulti {
         checked_stored_size(image.size)?;
         let header = self.header_type.check(&self.name, header)?;
         let id = self.transfer.id;
+        // See `Image::set_image`.
+        let wants = self.mirror.wants_encoding();
         let to_send = match known_header(&self.header_type, header, true) {
-            Some(wire) if self.transfer.is_connected() => {
+            Some(wire) if wants || self.transfer.is_connected() => {
                 Some(pack_set_data(id, index, &image, wire)?)
             }
             _ => None,
         };
+        let (shared, to_send) = shared_set(wants, to_send);
+        let tracked = self.mirror.exists();
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        if !inner.images.contains_key(&index) {
-            self.require_header(index, header)?;
-        }
-        let stored = inner.images.entry(index).or_insert_with(StoredImage::empty);
+        let ImageMultiInner { images, total } = &mut *inner;
+        let mut keys = images.len();
+        let (before, stored) = match images.entry(index) {
+            hash_map::Entry::Occupied(entry) => {
+                let stored = entry.into_mut();
+                (if tracked { stored.encoded_size() } else { 0 }, stored)
+            }
+            hash_map::Entry::Vacant(entry) => {
+                self.require_header(index, header)?;
+                keys += 1;
+                (0, entry.insert(StoredImage::empty()))
+            }
+        };
         stored.set(&image);
         stored.store_header(header);
+        if tracked {
+            let size = sized(total, before, stored.encoded_size(), keys);
+            self.mirror.base_key(index, shared.as_ref(), size);
+        }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
-        let to_send = match to_send {
-            Some(messages) => {
+        let to_send = match (to_send, &shared) {
+            (Some(messages), _) => {
                 drop(inner);
                 messages
             }
-            None => {
+            (None, Some(shared)) => {
+                drop(inner);
+                active_messages(shared)
+            }
+            (None, None) => {
                 let stored_header = stored.header().to_vec();
                 drop(inner);
                 let wire = self.header_type.change(Some(&stored_header));
@@ -159,29 +203,50 @@ impl ImageMulti {
         let wire_size = checked_stored_size(size)?;
         let header = self.header_type.check(&self.name, header)?;
         let id = self.transfer.id;
+        // See `Image::set_all_image`.
+        let wants = self.mirror.wants_encoding();
         let to_send = match known_header(&self.header_type, header, true) {
-            Some(wire) if self.transfer.is_connected() => {
+            Some(wire) if wants || self.transfer.is_connected() => {
                 Some(pack_fill_data(id, index, wire_size, rgba, wire)?)
             }
             _ => None,
         };
+        let (shared, to_send) = shared_set(wants, to_send);
+        let tracked = self.mirror.exists();
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        if !inner.images.contains_key(&index) {
-            self.require_header(index, header)?;
-        }
-        let stored = inner.images.entry(index).or_insert_with(StoredImage::empty);
+        let ImageMultiInner { images, total } = &mut *inner;
+        let mut keys = images.len();
+        let (before, stored) = match images.entry(index) {
+            hash_map::Entry::Occupied(entry) => {
+                let stored = entry.into_mut();
+                (if tracked { stored.encoded_size() } else { 0 }, stored)
+            }
+            hash_map::Entry::Vacant(entry) => {
+                self.require_header(index, header)?;
+                keys += 1;
+                (0, entry.insert(StoredImage::empty()))
+            }
+        };
         stored.fill(size, fill);
         stored.store_header(header);
+        if tracked {
+            let sizes = sized(total, before, stored.encoded_size(), keys);
+            self.mirror.base_key(index, shared.as_ref(), sizes);
+        }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
-        let to_send = match to_send {
-            Some(messages) => {
+        let to_send = match (to_send, &shared) {
+            (Some(messages), _) => {
                 drop(inner);
                 messages
             }
-            None => {
+            (None, Some(shared)) => {
+                drop(inner);
+                active_messages(shared)
+            }
+            (None, None) => {
                 let stored_header = stored.header().to_vec();
                 drop(inner);
                 let wire = self.header_type.change(Some(&stored_header));
@@ -211,24 +276,34 @@ impl ImageMulti {
         checked_max_lines(max_lines)?;
         let header = self.header_type.check(&self.name, header)?;
         let id = self.transfer.id;
+        // See `Image::update_image`.
+        let wants = self.mirror.wants_encoding();
         let to_send = match known_header(&self.header_type, header, force) {
-            Some(wire) if self.transfer.is_connected() => Some(pack_update_data(
+            Some(wire) if wants || self.transfer.is_connected() => Some(pack_update_data(
                 id, index, origin, &image, max_lines, wire,
             )?),
             _ => None,
         };
+        let (shared, to_send) = shared_update(wants, to_send);
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        let stored = inner
-            .images
+        let ImageMultiInner { images, total } = &mut *inner;
+        let keys = images.len();
+        let stored = images
             .get_mut(&index)
             .ok_or_else(|| CoreError::from("ImageMulti index not found."))?;
         if !stored.contains(origin, image.size) {
             return Err(format!("ImageMulti index {} update exceeds bounds", index).into());
         }
+        let tracked = self.mirror.exists();
+        let before = if tracked { stored.encoded_size() } else { 0 };
         // Widens the stored image first when the update has more channels.
         stored.update(&image, origin);
         stored.store_header(header);
+        if tracked {
+            let size = sized(total, before, stored.encoded_size(), keys);
+            self.mirror.update_key(index, shared.as_ref(), size);
+        }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
@@ -261,29 +336,53 @@ impl ImageMulti {
             .header_type
             .check(&self.name, Some(header))?
             .unwrap_or_default();
+        let pack = || {
+            pack_header(&self.header_type, header, |header| {
+                serialize_image_multi_header(self.transfer.id, index, header, 0)
+            })
+        };
+        // See `Image::set_header`.
+        let shared = match self.mirror.wants_encoding() {
+            true => Some(share(vec![(pack()?.into(), false)])),
+            false => None,
+        };
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        let stored = inner
-            .images
+        let ImageMultiInner { images, total } = &mut *inner;
+        let keys = images.len();
+        let stored = images
             .get_mut(&index)
             .ok_or_else(|| CoreError::from("ImageMulti index not found."))?;
+        let tracked = self.mirror.exists();
+        let before = if tracked { stored.encoded_size() } else { 0 };
         stored.store_header(Some(header));
+        if tracked {
+            let size = sized(total, before, stored.encoded_size(), keys);
+            self.mirror.update_key(index, shared.as_ref(), size);
+        }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
         drop(inner);
-        let message = pack_header(&self.header_type, header, |header| {
-            serialize_image_multi_header(self.transfer.id, index, header, 0)
-        })?;
-        self.transfer.send_after(lock, message, generation);
+        match &shared {
+            Some(shared) => self
+                .transfer
+                .send_after(lock, shared[0].0.clone(), generation),
+            None => self.transfer.send_after(lock, pack()?, generation),
+        }
         Ok(())
     }
 
     pub(crate) fn remove_index(&self, index: u32) -> Result<(), String> {
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        if inner.images.remove(&index).is_none() {
+        let Some(removed) = inner.images.remove(&index) else {
             return Ok(());
+        };
+        if self.mirror.exists() {
+            let ImageMultiInner { images, total } = &mut *inner;
+            let size = sized(total, removed.encoded_size(), 0, images.len());
+            self.mirror.full_key(index, size);
         }
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
@@ -303,6 +402,8 @@ impl ImageMulti {
             return Ok(());
         }
         inner.images.clear();
+        inner.total = 0;
+        self.mirror.full_all_keys();
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
@@ -332,6 +433,29 @@ impl Acknowledge for ImageMulti {
     }
 }
 
+/// Keys are served in the order the active synchronization sends them:
+/// ascending.
+impl PassiveSync for ImageMulti {
+    fn kind(&self) -> Kind {
+        Kind::Keyed
+    }
+
+    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+        take_keyed(
+            entry,
+            |wait| self.inner.try_read_for(wait),
+            |inner| {
+                let mut keys = inner.images.keys().copied().collect::<Vec<_>>();
+                keys.sort_unstable();
+                keys
+            },
+            || self.reset_messages(),
+            |inner, index| self.key_messages(inner, index),
+            out,
+        )
+    }
+}
+
 impl SyncTrait for ImageMulti {
     fn sync(&self) -> Result<(), ()> {
         let lock = self.transfer.lock_all();
@@ -340,25 +464,41 @@ impl SyncTrait for ImageMulti {
             return Ok(());
         }
 
-        let reset = ImageMultiHeader::Reset
-            .serialize(self.transfer.id)
-            .map_err(|_| ())?;
-        self.transfer.sender.send(reset);
-
+        // The client keeps its images across a disconnect; the `Reset` drops
+        // them before the current ones are sent, in ascending key order.
+        let mut messages = self.reset_messages()?;
         let mut indices = inner.images.keys().copied().collect::<Vec<_>>();
         indices.sort_unstable();
-        let mut messages = Vec::new();
         for &index in &indices {
-            let image = inner.images.get(&index).ok_or(())?;
-            // Sent in the stored format; the client expands it to RGBA.
-            let wire = self.header_type.change(Some(image.header()));
-            messages.extend(
-                pack_set_data(self.transfer.id, index, &image.image_data(), wire)
-                    .map_err(|_| ())?,
-            );
+            messages.extend(self.key_messages(&inner, index)?);
         }
         self.transfer.begin_sync(&lock, messages, &indices);
         Ok(())
+    }
+}
+
+impl ImageMulti {
+    /// The `Reset` that drops every image a client holds.
+    fn reset_messages(&self) -> Result<Messages, ()> {
+        let reset = ImageMultiHeader::Reset
+            .serialize(self.transfer.id)
+            .map_err(|_| ())?;
+        Ok(vec![(reset.into(), false)])
+    }
+
+    /// The synchronization of the image at `index` in `inner`, the storage
+    /// under its lock: its set in the stored format, which the client
+    /// expands to RGBA, or a `Remove` when `inner` holds no such key. It
+    /// touches no connection bookkeeping.
+    fn key_messages(&self, inner: &ImageMultiInner, index: u32) -> Result<Messages, ()> {
+        let Some(image) = inner.images.get(&index) else {
+            let remove = ImageMultiHeader::Remove(index)
+                .serialize(self.transfer.id)
+                .map_err(|_| ())?;
+            return Ok(vec![(remove.into(), false)]);
+        };
+        let wire = self.header_type.change(Some(image.header()));
+        pack_set_data(self.transfer.id, index, &image.image_data(), wire).map_err(|_| ())
     }
 }
 
@@ -372,7 +512,7 @@ fn pack_fill_data(
     checked_image_shape([size[0] as usize, size[1] as usize])?;
     let fill = ImageHeader::Fill(size, rgba, wire.update);
     let message = wire.message(|| serialize_image_multi_header(id, index, fill, 0))?;
-    Ok(vec![(message, false)])
+    Ok(vec![(message.into(), false)])
 }
 
 fn pack_set_data(
@@ -453,7 +593,7 @@ mod tests {
     use crate::protocol::image::ImageType;
     #[cfg(feature = "client")]
     use crate::protocol::image::{ImageHeader, ImageSetHeader, ImageUpdateHeader};
-    use crate::server_core::net::sender::MessageReceiver;
+    use crate::server_core::net::sender::{MessageReceiver, SenderData, plain};
 
     fn new_image_multi(is_connected: bool) -> (Arc<ImageMulti>, Arc<AtomicBool>, MessageReceiver) {
         let connected = Arc::new(AtomicBool::new(is_connected));
@@ -1063,6 +1203,55 @@ mod tests {
         assert_no_message(&mut receiver);
         images.acknowledge_key(1);
         assert!(images.is_idle());
+    }
+
+    /// The synchronization is a `Reset` followed by every image's set in
+    /// ascending key order; a key the storage does not hold is a `Remove`.
+    #[test]
+    fn an_image_multi_synchronization_queues_the_builder_output() {
+        let (images, connected, mut receiver) = new_image_multi(false);
+        let (one, three) = ([1, 2, 3, 4], [9, 8]);
+        images
+            .set_image(3, image_data(&three, [1, 2], ImageType::Gray), None, false)
+            .unwrap();
+        images
+            .set_image(1, image_data(&one, [2, 2], ImageType::Gray), None, false)
+            .unwrap();
+        connected.store(true, Ordering::Release);
+
+        let message = |header: ImageMultiHeader| {
+            let message = header.serialize(1).unwrap();
+            (SenderData::from(message).to_vec(), false)
+        };
+        let set = |index, data: &[u8], size| {
+            let image = image_data(data, size, ImageType::Gray);
+            plain(&pack_set_data(1, index, &image, WireHeader::KEEP).unwrap())
+        };
+        let mut expected = vec![message(ImageMultiHeader::Reset)];
+        expected.extend(set(1, &one, [2, 2]));
+        expected.extend(set(3, &three, [1, 2]));
+
+        let inner = images.inner.read();
+        assert_eq!(
+            plain(&images.reset_messages().unwrap()),
+            [message(ImageMultiHeader::Reset)]
+        );
+        assert_eq!(
+            plain(&images.key_messages(&inner, 1).unwrap()),
+            set(1, &one, [2, 2])
+        );
+        assert_eq!(
+            plain(&images.key_messages(&inner, 3).unwrap()),
+            set(3, &three, [1, 2])
+        );
+        assert_eq!(
+            plain(&images.key_messages(&inner, 5).unwrap()),
+            [message(ImageMultiHeader::Remove(5))]
+        );
+        drop(inner);
+
+        images.sync().unwrap();
+        assert_eq!(receiver.drain(), expected);
     }
 }
 
