@@ -1076,6 +1076,13 @@ fn data_headers(port: u16, state: &State, connection: Connection) {
     assert_eq!(h.transient.get_with_header(), None);
     s.command.emit(35u32);
     phase(s, 35);
+    // The header states use the low-priority lane, so the phase can arrive
+    // before them. The servers change `transient` last and the lane keeps
+    // their order, so once it is in, so are the other changes.
+    assert_eq!(
+        wait("transient data", || h.transient.get_with_header()),
+        (vec![9], meta(9.0, "transient", &[1]))
+    );
     h.series.read_with_header(|entry| {
         let (values, header) = entry.expect("series is set");
         assert_eq!(values, [1.0, 2.0, 3.0]);
@@ -1085,10 +1092,6 @@ fn data_headers(port: u16, state: &State, connection: Connection) {
     h.keyed.read_with_header(2, |entry| {
         assert_eq!(entry, Some((&[8][..], &meta(3.0, "renamed", &[]))));
     });
-    assert_eq!(
-        h.transient.get_with_header(),
-        Some((vec![9], meta(9.0, "transient", &[1])))
-    );
     once(
         "take with header",
         (vec![5], meta(0.5, "take", &[1])),
@@ -1102,6 +1105,10 @@ fn data_headers(port: u16, state: &State, connection: Connection) {
 
     s.command.emit(36u32);
     phase(s, 36);
+    // As for command 35: the servers reset `transient` last.
+    wait("transient reset", || {
+        h.transient.get_with_header().is_none().then_some(())
+    });
     // A clear keeps the data set, with an empty buffer; a reset does not.
     assert_eq!(
         h.series.get_with_header(),
@@ -1145,10 +1152,13 @@ fn apply_texture_deltas(
                 }
                 Some([x, y]) => {
                     let texture = textures.get_mut(&id).expect("patch for a missing texture");
-                    for row in 0..image.size[1] {
-                        for column in 0..image.size[0] {
-                            texture.pixels[(y + row) * texture.size[0] + x + column] =
-                                image.pixels[row * image.size[0] + column];
+                    let [width, height] = image.resolution();
+                    let texture_width = texture.width();
+                    let texture_pixels = texture.pixels_mut();
+                    for row in 0..height {
+                        for column in 0..width {
+                            texture_pixels[(y + row) * texture_width + x + column] =
+                                image.pixels()[row * width + column];
                         }
                     }
                 }
@@ -1161,7 +1171,7 @@ fn apply_texture_deltas(
 
 fn rgba(texture: &egui::ColorImage) -> Vec<[u8; 4]> {
     texture
-        .pixels
+        .pixels()
         .iter()
         .map(|pixel| pixel.to_array())
         .collect()
@@ -1191,7 +1201,7 @@ fn images_wire(port: u16) {
     apply_texture_deltas(&context, &mut textures);
     let pixel = |r: u8| [r, r + 1, r + 2, 255];
     let image = &textures[&state.image.image.get_id().unwrap()];
-    assert_eq!(image.size, [3, 2]);
+    assert_eq!(image.resolution(), [3, 2]);
     assert_eq!(
         rgba(image),
         [

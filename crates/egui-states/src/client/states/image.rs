@@ -213,13 +213,14 @@ impl<H: HeaderValue> Image<H> {
 
     fn place(&self, image: ColorImage, header: Option<H>) -> Result<(), String> {
         // Renderers such as wgpu panic on zero-sized textures.
-        if image.size[0] == 0 || image.size[1] == 0 {
+        let size = image.resolution();
+        if size[0] == 0 || size[1] == 0 {
             return Err(format!(
                 "Placeholder for image {} has zero dimensions",
                 self.name
             ));
         }
-        checked_image_bytes(image.size, 4)?;
+        checked_image_bytes(size, 4)?;
         let mut placeholder = self.placeholder.lock();
         let mut texture = self.texture.write();
         if texture.is_none() {
@@ -237,7 +238,7 @@ impl<H: HeaderValue> Image<H> {
         let mut texture = self.texture.write();
         match (placeholder.as_ref(), texture.as_mut()) {
             (Some((image, header)), Some(((texture_handle, size), current))) => {
-                *size = image.size;
+                *size = image.resolution();
                 texture_handle.set(image.clone(), self.texture_options());
                 *current = header.clone();
             }
@@ -276,7 +277,7 @@ impl<H: HeaderValue> Image<H> {
         };
         match texture.as_mut() {
             Some(((texture_handle, saved_size), current)) => {
-                *saved_size = image.size;
+                *saved_size = image.resolution();
                 texture_handle.set(image, self.texture_options());
                 if header.is_some() {
                     *current = header;
@@ -288,7 +289,7 @@ impl<H: HeaderValue> Image<H> {
     }
 
     fn create_texture(&self, image: ColorImage) -> Texture {
-        let size = image.size;
+        let size = image.resolution();
         let name = format!("image_{}", self.id);
         let options = self.texture_options();
         (load_texture(&self.context, name, image, options), size)
@@ -411,7 +412,7 @@ impl<H: HeaderValue> Image<H> {
         let mut texture = self.texture.write();
         let ((texture_handle, saved_size), current) =
             texture.as_mut().ok_or_else(|| self.no_texture())?;
-        check_update(*saved_size, &self.name, origin, image.size)?;
+        check_update(*saved_size, &self.name, origin, image.resolution())?;
         put_update(
             texture_handle,
             *saved_size,
@@ -764,7 +765,7 @@ impl<H: HeaderValue> ImageMulti<H> {
         let ((texture, saved_size), current) = images
             .get_mut(&index)
             .ok_or_else(|| self.not_found(index))?;
-        check_update(*saved_size, &self.label(index), origin, image.size)?;
+        check_update(*saved_size, &self.label(index), origin, image.resolution())?;
         put_update(texture, *saved_size, origin, image, self.texture_options());
         if let Some(header) = header {
             *current = header;
@@ -817,9 +818,9 @@ impl<H: HeaderValue> ImageMulti<H> {
     /// key, which needs a header if the state has a header type. A given
     /// header replaces the current one.
     fn set_texture(&self, index: u32, image: ColorImage, header: Option<H>) -> Result<(), String> {
-        checked_image_bytes(image.size, 4)?;
+        let size = image.resolution();
+        checked_image_bytes(size, 4)?;
         let mut images = self.images.write();
-        let size = image.size;
         let options = self.texture_options();
         if let Some(((texture, saved_size), current)) = images.get_mut(&index) {
             texture.set(image, options);
@@ -1023,7 +1024,7 @@ fn put_update(
     image: ColorImage,
     options: egui::TextureOptions,
 ) {
-    if texture_size == image.size && origin == [0, 0] {
+    if texture_size == image.resolution() && origin == [0, 0] {
         texture.set(image, options);
     } else {
         texture.set_partial(origin, image, options);
@@ -1508,7 +1509,7 @@ mod tests {
             let changes = &delta[&texture];
             assert_eq!(changes.len(), 1);
             assert_eq!(changes[0].pos, Some([1, 1]));
-            assert_eq!(changes[0].image.size(), [2, 2]);
+            assert_eq!(changes[0].image.resolution(), [2, 2]);
         }
         assert!(image.buffer.lock().is_none());
         assert!(images.buffers.lock().is_empty());
@@ -1689,7 +1690,7 @@ mod tests {
             let delta = crate::test_support::texture_updates(&context);
             assert_eq!(delta.len(), 1);
             assert_eq!(delta[&id].len(), 1);
-            assert_eq!(delta[&id][0].image.size(), [2, 1]);
+            assert_eq!(delta[&id][0].image.resolution(), [2, 1]);
 
             image
                 .fill_image([3, 2], [0; 4], HeaderUpdate::Keep, &[])
@@ -1723,8 +1724,7 @@ mod tests {
             let error = image.initialize(placeholder(size)).unwrap_err();
             assert!(error.contains("zero dimensions"), "{error}");
         }
-        let mut oversized = placeholder([1, 1]);
-        oversized.size = [65_537, 1];
+        let oversized = placeholder([65_537, 1]);
         assert!(image.initialize(oversized).unwrap_err().contains("65536"));
         assert!(image.get().is_none());
         assert!(crate::test_support::texture_updates(&context).is_empty());
@@ -1864,10 +1864,10 @@ mod tests {
         let delta = crate::test_support::texture_updates(&context);
         assert_eq!(delta.len(), 1);
         let egui::ImageData::Color(pixels) = &delta.values().next().unwrap()[0].image;
-        assert_eq!(pixels.size, [2, 1]);
+        assert_eq!(pixels.resolution(), [2, 1]);
         assert_eq!(
             pixels
-                .pixels
+                .pixels()
                 .iter()
                 .map(|p| p.to_array())
                 .collect::<Vec<_>>(),
@@ -1886,10 +1886,10 @@ mod tests {
         let delta = crate::test_support::texture_updates(&context);
         assert_eq!(delta.len(), 1);
         let egui::ImageData::Color(pixels) = &delta.values().next().unwrap()[0].image;
-        assert_eq!(pixels.size, [2, 1]);
+        assert_eq!(pixels.resolution(), [2, 1]);
         assert_eq!(
             pixels
-                .pixels
+                .pixels()
                 .iter()
                 .map(|p| p.to_array())
                 .collect::<Vec<_>>(),
