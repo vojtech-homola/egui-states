@@ -1,16 +1,19 @@
-//! The thread of a passive connection.
+//! The async task of a passive connection on the server's shared passive
+//! runtime.
 //!
-//! Each passive connection has a thread of its own with a current-thread
-//! runtime, so a slow viewer never holds up the server runtime's workers,
-//! which serve the active client. The socket stays registered with the
-//! server runtime's I/O driver, which only delivers its readiness; the
-//! frames are built, encrypted and written here.
+//! All passive connections run as lightweight tasks on one dedicated Tokio
+//! runtime separate from the server runtime's workers, so a large number of
+//! passive clients never contend with the active client's workers or spawn
+//! dozens of OS threads.
 //!
-//! The thread takes the entries of its connection in turns: every small
-//! state that is owed, then one unit of a bulk state, then a pending repaint.
-//! It sends one frame per iteration of its loop and checks the stop request
-//! and the heartbeat before every frame, so a long bulk unit cannot outlast
-//! the heartbeat of a viewer that reads.
+//! Each task owns a private `Vec<Cursor>` (one per mirrored state) and serves
+//! its connection in turns: every eligible dirty small state, one unit of one
+//! eligible dirty bulk state, and any pending repaint. Storage locks are tried
+//! non-blockingly (`try_read` / `try_lock`), so a contended state waits on its
+//! own per-state retry timer without blocking the shared runtime or delaying
+//! other states. After a completed turn with no remaining multi-unit work, the
+//! task paces briefly ([`PACE`]) so continuous bursts coalesce into smooth
+//! periodic updates while the first change after idle goes out immediately.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -18,6 +21,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::time::Instant;
 
 use crate::protocol::close::Close;
 use crate::protocol::{Role, ServerHeader, serialize};
@@ -27,56 +31,41 @@ use crate::server_core::net::heartbeat::{
 use crate::server_core::net::session::STARVATION_GUARD;
 use crate::server_core::net::socket_reader::{ClientMessage, SocketReader};
 use crate::server_core::net::transport::{FrameSink, FrameSource, Incoming, Outgoing};
-use crate::server_core::passive::{Class, Hub, Installed, PassiveConn, Turn, frames};
+use crate::server_core::passive::{Class, Cursor, Hub, Installed, PassiveConn, Turn, frames};
 use crate::server_core::signals::SignalsManager;
 
 /// How long a passive connection that ends between two frames may take to
 /// send its close frame before the socket is dropped.
 pub(crate) const PASSIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How long the thread of a passive connection that just had work waits
-/// before it looks for more, instead of waiting for a wake-up, when no work
-/// is there already.
+/// Minimum interval between completed turns during continuous streams (250 Hz).
 ///
-/// During a burst a viewer that keeps up drains its entries between two
-/// changes, so without it every change would find the thread waiting and
-/// pay for waking it, and the thread would build and write a frame per
-/// change. Lingering, the thread is not waiting for the wake-up, so the
-/// producers' marks cost no wake, and the changes of the last two
-/// milliseconds go out in one turn. Work that is there after a turn, a
-/// change that came during the send or more units of a keyed or bulk
-/// state, starts the next turn at once: a pause before every turn would
-/// slow a keyed snapshot to one key per two milliseconds. A thread whose
-/// last turn had no work waits for the wake-up, so the first change after a
-/// quiet time goes out at once.
-///
-/// Two milliseconds, the timer's resolution being one: with one, the
-/// active client's bursts with three viewers kept up only in some runs.
-const LINGER: Duration = Duration::from_millis(2);
+/// The first change after an idle period goes out immediately (0 ms delay),
+/// and multi-unit work (such as initial sync across bulk states or keyed
+/// states) sends unit after unit without pausing. Only after a completed turn
+/// does the task pause for `PACE`, coalescing high-rate bursts into smooth
+/// updates while guaranteeing convergence to the final state within `PACE`
+/// once changes stop.
+const PACE: Duration = Duration::from_millis(4);
 
-/// How long the thread of a passive connection waits before it tries again
-/// a storage lock that was not free.
-///
-/// Meanwhile its runtime reads the socket, so the thread notices a client
-/// that leaves, and sends the pings. A reader of a storage, such as a read
-/// callback, can hold it for long, with a producer waiting behind it, and
-/// the thread behind that producer.
+/// How long a passive task waits before retrying one state whose storage lock
+/// was busy. Other states of the same viewer are not delayed.
 const RETRY: Duration = Duration::from_millis(5);
 
-/// Faults a test injects into a passive thread.
+/// Faults a test injects into a passive task.
 #[cfg(test)]
 pub(crate) struct Faults {
-    /// The thread fails to build its runtime.
+    /// The task fails to start its runtime/loop.
     pub(crate) fail_runtime: std::sync::atomic::AtomicBool,
-    /// The thread panics in its first turn.
+    /// The task panics in its first turn.
     pub(crate) panic_first_turn: std::sync::atomic::AtomicBool,
     /// Pauses a connection that ends right after it left the hub, before
     /// its `on_disconnect` is queued.
     pub(crate) leaving: crate::test_support::Pause,
-    /// Pauses the thread before its first frame, before it looks at its
-    /// stop request.
+    /// Pauses the task before its first frame, before it looks at its stop
+    /// request.
     pub(crate) starting: crate::test_support::Pause,
-    /// Set when the thread begins to send a frame of messages.
+    /// Set when the task begins to send a frame of messages.
     pub(crate) sending: crate::event::Event,
 }
 
@@ -120,7 +109,7 @@ impl<S: FrameSource> FrameSource for PassiveSource<S> {
     }
 }
 
-/// What a passive thread serves.
+/// What a passive task serves.
 pub(crate) struct Passive<K, S> {
     pub(crate) conn: Arc<PassiveConn>,
     pub(crate) hub: Arc<Hub>,
@@ -132,14 +121,10 @@ pub(crate) struct Passive<K, S> {
     pub(crate) faults: Arc<Faults>,
 }
 
-/// Cleans up after a passive thread, however it ends, also when it
-/// panics: the connection leaves the hub and its `on_disconnect` is queued
-/// if its `on_connect` was, as one step for the run loop's admission, then
-/// `done` is set.
-///
-/// A client admitted into the room this connection leaves gets its
-/// `on_connect` queued only after this `on_disconnect`, so the callbacks
-/// never show more passive clients than the server admits.
+/// Cleans up after a passive task, however it ends, also when it panics:
+/// the connection leaves the hub and its `on_disconnect` is queued if its
+/// `on_connect` was, as one step for the run loop's admission, then `done`
+/// is set.
 struct Cleanup {
     conn: Arc<PassiveConn>,
     hub: Arc<Hub>,
@@ -182,12 +167,12 @@ impl Drop for Cleanup {
     }
 }
 
-/// The body of a passive connection's thread.
+/// The body of a passive connection's async task on the shared passive runtime.
 ///
-/// It waits until the run loop has queued the connection's `on_connect`, so
-/// its `on_disconnect` always comes after it.
-pub(crate) fn run<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
-    passive.conn.admitted.wait();
+/// Waits until the run loop has queued the connection's `on_connect`, so its
+/// `on_disconnect` always comes after it.
+pub(crate) async fn serve_task<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
+    passive.conn.admitted.wait_async().await;
     let _cleanup = Cleanup {
         conn: passive.conn.clone(),
         hub: passive.hub.clone(),
@@ -195,26 +180,15 @@ pub(crate) fn run<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
         #[cfg(test)]
         faults: passive.faults.clone(),
     };
-    // A connection stopped before its thread ran still gets its close
-    // frame: `serve` checks the stop request before its first frame.
     #[cfg(test)]
-    let runtime = match passive.faults.fail_runtime.load(Ordering::Relaxed) {
-        true => Err(std::io::Error::other("injected runtime failure")),
-        false => tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build(),
-    };
-    #[cfg(not(test))]
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build();
-    match runtime {
-        Ok(runtime) => runtime.block_on(serve(passive)),
-        Err(error) => passive.signals.error(format_args!(
-            "failed to start the thread of a passive client ({}): {error}",
+    if passive.faults.fail_runtime.load(Ordering::Relaxed) {
+        passive.signals.error(format_args!(
+            "failed to start the passive task ({}): injected runtime failure",
             passive.conn.info().address()
-        )),
+        ));
+        return;
     }
+    serve(passive).await;
 }
 
 /// How the writing of a passive connection ended.
@@ -233,34 +207,60 @@ enum Sent {
     Failed,
 }
 
-/// Sends `frame`, raced against the stop request and the heartbeat.
-async fn send<K: FrameSink>(
-    sink: &mut K,
-    frame: Outgoing,
-    conn: &PassiveConn,
+/// Owns the passive connection's sink and heartbeat/send bookkeeping.
+struct Writer<'a, K> {
+    sink: &'a mut K,
+    conn: &'a PassiveConn,
     heartbeat: Option<Heartbeat>,
-    activity: &Activity,
-    signals: &SignalsManager,
-) -> Sent {
-    tokio::select! {
-        biased;
-        () = conn.stop.wait_async() => Sent::Stopped,
-        sent = unless_silent(sink.send_frame(frame), heartbeat, activity) => match sent {
-            Some(Ok(())) => Sent::Done,
-            Some(Err(error)) => {
-                signals.warning(format_args!(
-                    "sending to the passive client {} failed: {error}",
-                    conn.info().address()
-                ));
-                Sent::Failed
-            }
-            None => {
-                if let Some(heartbeat) = heartbeat {
-                    report_silent(signals, heartbeat);
+    activity: &'a Activity,
+    signals: &'a SignalsManager,
+    keep_alive: Bytes,
+    sent_message: bool,
+}
+
+impl<K: FrameSink> Writer<'_, K> {
+    /// Sends `frame`, raced against the stop request and the heartbeat.
+    async fn send(&mut self, frame: Outgoing) -> Sent {
+        tokio::select! {
+            biased;
+            () = self.conn.stop.wait_async() => Sent::Stopped,
+            sent = unless_silent(self.sink.send_frame(frame), self.heartbeat, self.activity) => match sent {
+                Some(Ok(())) => Sent::Done,
+                Some(Err(error)) => {
+                    self.signals.warning(format_args!(
+                        "sending to the passive client {} failed: {error}",
+                        self.conn.info().address()
+                    ));
+                    Sent::Failed
                 }
-                Sent::Failed
+                None => {
+                    if let Some(heartbeat) = self.heartbeat {
+                        report_silent(self.signals, heartbeat);
+                    }
+                    Sent::Failed
+                }
+            },
+        }
+    }
+
+    /// Handles a due heartbeat ping, sending a keep-alive message first when
+    /// the connection was idle. Returns `true` to keep serving or `false` to
+    /// drop.
+    async fn ping(&mut self, has_work: bool) -> bool {
+        if let Some(heartbeat) = self.heartbeat
+            && self.activity.silent_for() >= heartbeat.timeout
+        {
+            report_silent(self.signals, heartbeat);
+            return false;
+        }
+        if !std::mem::take(&mut self.sent_message) && !has_work {
+            let frame = Outgoing::Binary(self.keep_alive.clone());
+            match self.send(frame).await {
+                Sent::Done => {}
+                Sent::Stopped | Sent::Failed => return false,
             }
-        },
+        }
+        matches!(self.send(Outgoing::Ping).await, Sent::Done)
     }
 }
 
@@ -300,83 +300,113 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
     let keep_alive = serialize::<_, 32>(&ServerHeader::KeepAlive)
         .map(|message| message.into_bytes())
         .unwrap_or_default();
-    let mut sent_message = true;
-    // A ping was sent and no frame since: the next frame goes before the
-    // next ping, so a viewer that reads slowly still gets its states.
+    let mut writer = Writer {
+        sink: &mut sink,
+        conn: &conn,
+        heartbeat,
+        activity: &activity,
+        signals: &signals,
+        keep_alive,
+        sent_message: true,
+    };
+    // A ping was sent and no frame since: the next frame goes before the next
+    // ping, so a viewer that reads slowly still gets its states.
     let mut pinged = false;
     let mut turns = Turns::default();
-    // The last turn had work: look again after `LINGER` before waiting for
-    // a wake-up.
-    let mut linger = false;
-    // A storage lock was not free in the last turn: the next turn comes
-    // after `RETRY`, not at once.
-    let mut blocked = false;
+    let mut cursors: Vec<Cursor> = hub
+        .states()
+        .iter()
+        .map(|state| Cursor::new(state.kind))
+        .collect();
+    // Per-state retry deadlines for states whose non-blocking `try_read` was
+    // contended. Never delays other states or other passive clients.
+    let mut retry_at: Vec<Option<Instant>> = vec![None; cursors.len()];
+    // True after a completed turn with no remaining multi-unit work: pause
+    // `PACE` before polling again so bursts coalesce.
+    let mut pacing = false;
     let mut pings = heartbeat::pings(heartbeat);
     activity.touch();
     #[cfg(test)]
     faults.starting.pause_async().await;
 
     let ending = loop {
-        // What can be sent now: a pending frame, or a turn, unless the last
-        // one waits for a storage lock.
-        let work = !pending.is_empty() || (!blocked && (conn.any_dirty() || conn.has_repaint()));
-        // The stop request and a due ping go first, before every frame; a
-        // ping waits for one frame after the previous ping when there is
-        // work, and the heartbeat watches every send meanwhile. The wake-up
-        // only ends a wait for work; after a turn with work the thread
-        // lingers instead (`LINGER`), and after a turn that found a storage
-        // lock taken it waits `RETRY`, raced against the same stop and ping.
+        let states = hub.states();
+        let now = Instant::now();
+        let has_eligible =
+            |now: Instant| {
+                cursors.iter().enumerate().any(|(i, c)| {
+                    c.is_dirty(&states[i].slot) && retry_at[i].is_none_or(|t| now >= t)
+                }) || conn.has_repaint()
+            };
+        let next_retry = retry_at
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &t)| t.filter(|_| cursors[i].is_dirty(&states[i].slot)))
+            .min();
+        let work = !pending.is_empty() || (!pacing && has_eligible(now));
+
+        if !work && !pacing {
+            // Register as a waiter BEFORE re-checking state sequence numbers
+            // to prevent lost wakeups.
+            let notified = hub.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            hub.waiters.fetch_add(1, Ordering::SeqCst);
+            if conn.stop.is_set() {
+                break Ending::Between;
+            }
+            if has_eligible(Instant::now()) {
+                continue;
+            }
+            let retry_sleep = async {
+                match next_retry {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = conn.stop.wait_async() => break Ending::Between,
+                () = next_ping(&mut pings) => {
+                    if !writer.ping(false).await {
+                        break Ending::Drop;
+                    }
+                    pinged = true;
+                    continue;
+                }
+                () = retry_sleep => continue,
+                () = &mut notified => continue,
+            }
+        }
+
         tokio::select! {
             biased;
             () = conn.stop.wait_async() => break Ending::Between,
             () = next_ping(&mut pings), if !(work && pinged) => {
-                if let Some(heartbeat) = heartbeat
-                    && activity.silent_for() >= heartbeat.timeout
-                {
-                    report_silent(&signals, heartbeat);
+                if !writer.ping(work).await {
                     break Ending::Drop;
                 }
-                // A frame of work tells the client the server is there; an
-                // idle connection gets a keep-alive message.
-                if !std::mem::take(&mut sent_message) && !work {
-                    let frame = Outgoing::Binary(keep_alive.clone());
-                    match send(&mut sink, frame, &conn, heartbeat, &activity, &signals).await {
-                        Sent::Done => {}
-                        Sent::Stopped | Sent::Failed => break Ending::Drop,
-                    }
-                }
-                match send(&mut sink, Outgoing::Ping, &conn, heartbeat, &activity, &signals).await {
-                    Sent::Done => {
-                        pinged = true;
-                        continue;
-                    }
-                    Sent::Stopped | Sent::Failed => break Ending::Drop,
-                }
+                pinged = true;
+                continue;
             }
             () = std::future::ready(()), if work => {}
-            () = tokio::time::sleep(RETRY), if blocked => {
-                (blocked, linger) = (false, false);
+            () = tokio::time::sleep(PACE), if pacing => {
+                pacing = false;
                 continue;
             }
-            () = tokio::time::sleep(LINGER), if linger && !blocked => {
-                linger = false;
-                continue;
-            }
-            () = conn.woken(), if !linger && !blocked => continue,
         }
 
         if pending.is_empty() {
             #[cfg(test)]
             if faults.panic_first_turn.load(Ordering::Relaxed) {
-                panic!("injected panic in the first turn of a passive thread");
+                panic!("injected panic in the first turn of a passive task");
             }
-            match turns.build(&conn, &hub) {
-                Ok((frames, waits)) => {
+            match turns.build(&conn, &hub, &mut cursors, &mut retry_at, Instant::now()) {
+                Ok((frames, more_units)) => {
                     #[cfg(any(test, feature = "bench"))]
                     hub.stats
                         .in_flight(frames.iter().map(Bytes::len).sum::<usize>());
-                    linger = !frames.is_empty();
-                    blocked = waits;
+                    pacing = !frames.is_empty() && !more_units;
                     pending = frames;
                 }
                 Err(()) => {
@@ -394,17 +424,8 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
         };
         #[cfg(test)]
         faults.sending.set();
-        match send(
-            &mut sink,
-            Outgoing::Binary(frame),
-            &conn,
-            heartbeat,
-            &activity,
-            &signals,
-        )
-        .await
-        {
-            Sent::Done => (sent_message, pinged) = (true, false),
+        match writer.send(Outgoing::Binary(frame)).await {
+            Sent::Done => (writer.sent_message, pinged) = (true, false),
             Sent::Stopped | Sent::Failed => break Ending::Drop,
         }
     };
@@ -428,19 +449,41 @@ struct Turns {
 }
 
 impl Turns {
-    /// Builds the frames of one turn: every owed small state, one unit of
-    /// one bulk state, and a pending repaint; and whether a state stayed
-    /// owed because its storage lock was not free.
-    fn build(&mut self, conn: &PassiveConn, hub: &Hub) -> Result<(VecDeque<Bytes>, bool), ()> {
+    /// Builds the frames of one turn: every eligible dirty small state, one
+    /// unit of one eligible dirty bulk state, and a pending repaint; returns
+    /// `(frames, more_units)`.
+    fn build(
+        &mut self,
+        conn: &PassiveConn,
+        hub: &Hub,
+        cursors: &mut [Cursor],
+        retry_at: &mut [Option<Instant>],
+        now: Instant,
+    ) -> Result<(VecDeque<Bytes>, bool), ()> {
         let states = hub.states();
         let mut turn = Turn::default();
+        let mut more_units = false;
+
         for (index, state) in states.iter().enumerate() {
-            if state.class == Class::Small {
-                take(conn, states, index, &mut turn)?;
+            if state.class == Class::Small
+                && cursors[index].is_dirty(&state.slot)
+                && retry_at[index].is_none_or(|t| now >= t)
+            {
+                let more = take_one(states, cursors, retry_at, index, now, &mut turn)?;
+                more_units |= more;
             }
         }
-        if let Some(index) = self.next_bulk(conn, states) {
-            take(conn, states, index, &mut turn)?;
+        if let Some(index) = self.next_bulk(states, cursors, retry_at, now) {
+            let more = take_one(states, cursors, retry_at, index, now, &mut turn)?;
+            more_units |= more;
+            // Continue immediately if another eligible bulk state is also owed
+            // (for example, during initial synchronization).
+            more_units |= states.iter().enumerate().any(|(i, s)| {
+                i != index
+                    && s.class != Class::Small
+                    && cursors[i].is_dirty(&s.slot)
+                    && retry_at[i].is_none_or(|t| now >= t)
+            });
         }
         if let Some(duration) = conn.take_repaint()
             && let Ok(update) = serialize::<_, 32>(&ServerHeader::Update(duration))
@@ -449,17 +492,28 @@ impl Turns {
         }
         #[cfg(any(test, feature = "bench"))]
         hub.stats.snapshots(turn.snapshots);
-        Ok((frames::frames(turn.messages), turn.blocked))
+        Ok((frames::frames(turn.messages), more_units))
     }
 
-    /// The bulk state to take one unit of: on every `STARVATION_GUARD`-th
-    /// turn a low-priority one instead of a normal one, otherwise the next
-    /// owed normal one, or a low-priority one when no normal one is owed.
-    fn next_bulk(&mut self, conn: &PassiveConn, states: &[Installed]) -> Option<usize> {
+    /// The eligible bulk state to take one unit of: on every
+    /// `STARVATION_GUARD`-th turn a low-priority one instead of a normal one,
+    /// otherwise the next eligible normal one, or a low-priority one when no
+    /// normal one is eligible.
+    fn next_bulk(
+        &mut self,
+        states: &[Installed],
+        cursors: &[Cursor],
+        retry_at: &[Option<Instant>],
+        now: Instant,
+    ) -> Option<usize> {
         let next = |class: Class, start: usize| {
             (0..states.len())
                 .map(|offset| (start + offset) % states.len())
-                .find(|&index| states[index].class == class && conn.is_dirty(index))
+                .find(|&index| {
+                    states[index].class == class
+                        && cursors[index].is_dirty(&states[index].slot)
+                        && retry_at[index].is_none_or(|t| now >= t)
+                })
         };
         self.bulk_turns += 1;
         if self.bulk_turns.is_multiple_of(STARVATION_GUARD)
@@ -478,31 +532,40 @@ impl Turns {
     }
 }
 
-/// Takes one unit of the state at `index` if it is owed, and leaves its
-/// dirty bit set when more is owed.
-fn take(conn: &PassiveConn, states: &[Installed], index: usize, turn: &mut Turn) -> Result<(), ()> {
-    if !conn.clear_dirty(index) {
-        return Ok(());
-    }
-    // A state is gone only with its server, which stops this thread.
+/// Takes one unit of `index`, updating `retry_at[index]` if its storage lock
+/// was contended without affecting other states. Returns `true` only when
+/// unblocked multi-unit work remains for `index`.
+fn take_one(
+    states: &[Installed],
+    cursors: &mut [Cursor],
+    retry_at: &mut [Option<Instant>],
+    index: usize,
+    now: Instant,
+    turn: &mut Turn,
+) -> Result<bool, ()> {
     let Some(state) = states[index].state() else {
-        return Ok(());
+        retry_at[index] = None;
+        return Ok(false);
     };
-    let more = state.take(conn.entry(index), turn)?;
-    if more {
-        conn.set_dirty(index);
+    turn.blocked = false;
+    let more = state.take(&states[index].slot, &mut cursors[index], turn)?;
+    if turn.blocked {
+        retry_at[index] = Some(now + RETRY);
+        turn.blocked = false;
+        Ok(false)
+    } else {
+        retry_at[index] = None;
+        Ok(more)
     }
-    Ok(())
 }
 
-/// Messages the reader handles before it lets the writer and the heartbeat
-/// of its thread run: the messages of a frame already read come without a
-/// wait, and one frame can hold millions of small ones.
+/// Messages the reader handles before yielding to sibling tasks on the shared
+/// passive runtime.
 const READ_BATCH: u32 = 64;
 
 /// Reads what a passive client sends: its error reports reach the
-/// client-message callbacks, everything else is dropped. Ends the
-/// connection when the client leaves.
+/// client-message callbacks, everything else is dropped. Ends the connection
+/// when the client leaves.
 async fn read<S: FrameSource>(
     conn: Arc<PassiveConn>,
     mut reader: SocketReader<PassiveSource<S>>,
@@ -532,12 +595,6 @@ async fn read<S: FrameSource>(
     conn.stop.set();
 }
 
-/// Passes an error report of a passive client to the client-message
-/// callbacks, or to the log without one, unless too many of the client's
-/// reports, or of all passive clients', wait there already: then it is
-/// dropped, the first time with a warning, and counted; the count is
-/// logged when the connection ends. A report keeps a copy of its own
-/// bytes, not the frame they came in.
 fn report(conn: &PassiveConn, signals: &SignalsManager, data: &Bytes) {
     match conn.reserve_report(data.len()) {
         Ok(hold) => {
@@ -554,11 +611,6 @@ fn report(conn: &PassiveConn, signals: &SignalsManager, data: &Bytes) {
     }
 }
 
-/// Reports a message a passive client must not send: the first of each
-/// kind on a connection as a warning. Later ones are only counted and
-/// reported once, when the connection ends: one frame can hold millions of
-/// small messages, and a log record each would flood the log and the
-/// queue of its consumer.
 fn dropped(conn: &PassiveConn, signals: &SignalsManager, message: &ClientMessage) {
     let (kind, name) = match message {
         ClientMessage::Value(..) => (0, "a value change"),
@@ -587,7 +639,6 @@ mod read_tests {
     use crate::protocol::ClientHeader;
     use crate::server_core::admission::ClientInfo;
 
-    /// A client that sent one frame and then stays silent.
     struct OneFrame(Option<Incoming>);
 
     impl FrameSource for OneFrame {
@@ -599,8 +650,6 @@ mod read_tests {
         }
     }
 
-    /// The reader lets the other tasks of its thread run while it works
-    /// through a frame of many messages.
     #[test]
     fn the_reader_yields_inside_a_frame() {
         const MESSAGES: u64 = 10_000;
@@ -619,8 +668,6 @@ mod read_tests {
         runtime.block_on(async {
             let reading = tokio::spawn(read(conn.clone(), reader, SignalsManager::new()));
             tokio::task::yield_now().await;
-            // The first acknowledgement is warned about, the later ones
-            // counted.
             let seen = conn.dropped() + 1;
             assert!(conn.dropped() > 0, "the reader did not run");
             assert!(seen < MESSAGES / 2, "handled {seen} messages at once");

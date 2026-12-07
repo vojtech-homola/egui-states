@@ -6,7 +6,8 @@
 //!
 //! - `single`: a server that admits no passive client, the reference.
 //! - `multi idle`: a server that admits passive clients, with none connected.
-//! - `keep up x1`, `keep up x3`: one or three passive clients on loopback.
+//! - `keep up x1`, `keep up x3`, `keep up x12`, `keep up x20`: passive clients
+//!   on loopback.
 //! - `slow`: one passive client behind a 2 Mbit/s link with 20 ms each way.
 //! - `stalled`: one passive client that reads the first synchronization and
 //!   then never reads again; the heartbeat is off, so it stays.
@@ -15,14 +16,15 @@
 //!
 //! Workloads: the idle round trip of `latency` (client `Value` -> server
 //! callback -> `Static`), the `value x1` and `static x16` bursts of `burst`,
+//! a burst of `Value` writes from the active client (`client val`),
 //! a burst of item sets of a 64-item `VecState`,
 //! a burst of 1 KiB `Data` adds, a stream of 64-line updates of a 4 MiB
 //! image as fast as the active client acknowledges them, and 4 MiB image sets
 //! at 30 per second, of which it reports each set's latency at the active
 //! client. Each workload reports the active client's time and how much later
 //! the passive clients that keep up had the final state; the case ends with
-//! what the passive threads did: snapshots, the most bytes a thread held
-//! for a turn and an entry held pending, and the fallbacks to a snapshot by
+//! what the passive tasks did: snapshots, the most bytes a task held
+//! for a turn and a slot held pending, and the fallbacks to a snapshot by
 //! reason.
 //!
 //! ```sh
@@ -49,6 +51,8 @@ const REPEATS: usize = 5;
 const ROUND_TRIPS: usize = 200;
 /// Sets per run of the value and static bursts.
 const SMALL_BURST: u64 = 20_000;
+/// Active-client `Value` writes per run of the client-value burst.
+const CLIENT_VALUE_BURST: u64 = 5_000;
 /// Items of the list whose items the item burst sets in turn.
 const ITEMS: usize = 64;
 /// Adds per run of the `Data` burst, of 1 KiB each.
@@ -111,7 +115,7 @@ struct Case {
     passives: Passives,
 }
 
-const CASES: [Case; 7] = [
+const CASES: [Case; 9] = [
     Case {
         label: "single",
         max_passive: 0,
@@ -137,6 +141,18 @@ const CASES: [Case; 7] = [
         passives: Passives::KeepUp(3),
     },
     Case {
+        label: "keep up x12",
+        max_passive: 16,
+        heartbeat: true,
+        passives: Passives::KeepUp(12),
+    },
+    Case {
+        label: "keep up x20",
+        max_passive: 24,
+        heartbeat: true,
+        passives: Passives::KeepUp(20),
+    },
+    Case {
         label: "slow",
         max_passive: 4,
         heartbeat: true,
@@ -159,6 +175,7 @@ const CASES: [Case; 7] = [
 struct Server {
     server: StateServer,
     value: server::Value<u64>,
+    input: server::Value<u64>,
     statics: Vec<server::Static<u64>>,
     data: server::Data<u8>,
     image: server::Image<u64>,
@@ -205,6 +222,7 @@ fn start_server(case: &Case) -> Server {
     Server {
         server,
         value,
+        input,
         statics,
         data,
         image,
@@ -235,6 +253,7 @@ fn connect(port: u16, role: Role) -> (PassiveStates, Client) {
 enum Final {
     Echo(u64),
     Value(u64),
+    ClientValue(u64),
     Static(usize, u64),
     /// The data's length and its first byte, which marks the repetition.
     Data(usize, u8),
@@ -248,6 +267,7 @@ impl Final {
         match self {
             Self::Echo(echo) => states.echo.get() == echo,
             Self::Value(value) => states.value.get() == value,
+            Self::ClientValue(value) => states.input.get() == value,
             Self::Static(index, value) => states.statics[index].get() == value,
             Self::Data(len, marker) => states
                 .data
@@ -292,7 +312,12 @@ impl Bench {
     ) -> (Duration, Option<Duration>) {
         let start = Instant::now();
         let target = workload(self);
-        wait_until("the active client", || target.reached(&self.active.0));
+        match target {
+            Final::ClientValue(value) => {
+                wait_until("the server", || self.server.input.get().ok() == Some(value));
+            }
+            _ => wait_until("the active client", || target.reached(&self.active.0)),
+        }
         let active = start.elapsed();
         let passive = self.wait_passives.then(|| {
             let done = Instant::now();
@@ -327,6 +352,14 @@ impl Bench {
             self.server.value.set(next).expect("value");
         }
         Final::Value(self.next)
+    }
+
+    fn client_value_burst(&mut self) -> Final {
+        for _ in 0..CLIENT_VALUE_BURST {
+            let next = self.next();
+            self.active.0.input.set(next);
+        }
+        Final::ClientValue(self.next)
     }
 
     fn static_burst(&mut self) -> Final {
@@ -416,9 +449,10 @@ impl Bench {
 
 type Workload = fn(&mut Bench) -> Final;
 
-const WORKLOADS: [(&str, Workload); 7] = [
+const WORKLOADS: [(&str, Workload); 8] = [
     ("round trip", Bench::round_trips),
     ("value x1", Bench::value_burst),
+    ("client val", Bench::client_value_burst),
     ("static x16", Bench::static_burst),
     ("vec items", Bench::item_burst),
     ("data adds", Bench::data_burst),
@@ -521,7 +555,7 @@ fn run_case(case: &Case, link: Option<Link>, repeats: usize) {
     if let Some(counts) = passive_counts(&bench.server.server) {
         let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
         println!(
-            "passive threads: {} snapshots, at most {:.1} MiB in flight, {:.1} MiB pending",
+            "passive tasks: {} snapshots, at most {:.1} MiB in flight, {:.1} MiB pending",
             counts.snapshots,
             mib(counts.peak_in_flight),
             mib(counts.peak_pending),

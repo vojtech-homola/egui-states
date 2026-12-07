@@ -13,7 +13,7 @@ use crate::protocol::image::{
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
 use crate::server_core::passive::{
-    EntryCell, Kind, Mirror, PassiveSync, Turn, active_messages, share, sized, take_keyed,
+    Cursor, Kind, Mirror, PassiveSync, StateSlot, Turn, active_messages, share, sized, take_keyed,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
@@ -440,10 +440,11 @@ impl PassiveSync for ImageMulti {
         Kind::Keyed
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         take_keyed(
-            entry,
-            |wait| self.inner.try_read_for(wait),
+            slot,
+            cursor,
+            || self.inner.try_read(),
             |inner| {
                 let mut keys = inner.images.keys().copied().collect::<Vec<_>>();
                 keys.sort_unstable();

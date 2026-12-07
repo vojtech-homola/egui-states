@@ -76,11 +76,15 @@ impl MessageSender {
     }
 
     pub(crate) fn send_ack(&self, id: u64) {
-        self.send(ChannelMessage::Ack(id));
+        if !self.is_passive() {
+            self.send(ChannelMessage::Ack(id));
+        }
     }
 
     pub(crate) fn send_ack_key(&self, id: u64, key: u32) {
-        self.send(ChannelMessage::AckKey(id, key));
+        if !self.is_passive() {
+            self.send(ChannelMessage::AckKey(id, key));
+        }
     }
 
     pub(crate) fn close(&self) {

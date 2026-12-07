@@ -11,8 +11,8 @@ use crate::server_core::net::sender::{MessageSender, SenderData};
 #[cfg(test)]
 use crate::server_core::passive::GapHook;
 use crate::server_core::passive::{
-    EntryCell, Kind, Mirror, PassiveSync, TakeControl, Turn, Update, active_messages, share,
-    take_takes,
+    Cursor, Kind, Mirror, PassiveSync, StateSlot, TakeControl, Turn, Update, active_messages,
+    share, take_takes,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::data::{DataSlice, check_data_type};
@@ -168,10 +168,11 @@ impl PassiveSync for DataTake {
         Kind::Takes
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         take_takes(
-            entry,
-            |wait| self.cache.try_lock_for(wait),
+            slot,
+            cursor,
+            || self.cache.try_lock(),
             |cache| Ok((self.sync_messages(cache.as_ref())?, Vec::new())),
             |_, _| Ok(Vec::new()),
             false,
@@ -421,10 +422,11 @@ impl PassiveSync for DataMultiTake {
         Kind::Takes
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         take_takes(
-            entry,
-            |wait| self.cache.try_lock_for(wait),
+            slot,
+            cursor,
+            || self.cache.try_lock(),
             |cache| Ok((self.reset_messages()?, cache.keys().copied().collect())),
             |cache, index| self.key_messages(cache, index),
             false,

@@ -152,6 +152,9 @@ pub(crate) struct Session {
     pub(crate) passives: Option<Arc<Hub>>,
     /// How many passive clients the server admits.
     pub(crate) max_passive: usize,
+    /// Shared Tokio runtime handle for passive connection tasks, when provided
+    /// by `Server`. Falls back to the current runtime in unit tests.
+    pub(crate) passive_runtime: Option<tokio::runtime::Handle>,
     /// Faults a test injects.
     #[cfg(test)]
     pub(crate) faults: Arc<SessionFaults>,
@@ -192,12 +195,11 @@ impl Default for SessionFaults {
     }
 }
 
-/// The thread of a passive connection.
+/// The task of a passive connection on the shared passive runtime.
 ///
-/// Only the connection's `done` is kept, not the connection: what a viewer
-/// that left was still owed is freed when its thread ends, not when the run
-/// loop next wakes up.
-type PassiveThread = (Event, std::thread::JoinHandle<()>);
+/// Only the connection's `done` event and task handle are kept, not the
+/// connection itself, so its resources are freed as soon as its task ends.
+type PassiveTask = (Event, JoinHandle<()>);
 
 /// Where a client that passed its handshake goes.
 #[derive(Debug, PartialEq, Eq)]
@@ -256,8 +258,9 @@ impl Drop for AdmitGuard {
     }
 }
 
-/// Admits a passive client: registers its connection, starts its thread,
-/// and queues its `on_connect`, in the order the run loop admits clients.
+/// Admits a passive client: registers its connection, spawns its task on the
+/// shared passive runtime, and queues its `on_connect`, in the order the run
+/// loop admits clients.
 #[allow(clippy::too_many_arguments)]
 fn admit_passive<L: Listener>(
     hub: &Arc<Hub>,
@@ -266,7 +269,7 @@ fn admit_passive<L: Listener>(
     socket_reader: SocketReader<L::Source>,
     session: &Session,
     pending: &mut JoinSet<Accepted<L>>,
-    threads: &mut Vec<PassiveThread>,
+    tasks: &mut Vec<PassiveTask>,
 ) {
     let conn = hub.join(client.clone());
     let passive = Passive {
@@ -279,33 +282,24 @@ fn admit_passive<L: Listener>(
         #[cfg(test)]
         faults: session.faults.passive.clone(),
     };
-    // Given back when the thread cannot start, so the client is told why.
-    let slot = Arc::new(Mutex::new(Some(passive)));
-    let thread_slot = slot.clone();
     #[cfg(test)]
-    let spawned = match session.faults.fail_spawn.load(Ordering::Relaxed) {
-        true => Err(std::io::Error::other("injected spawn failure")),
-        false => spawn_passive(thread_slot),
-    };
-    #[cfg(not(test))]
-    let spawned = spawn_passive(thread_slot);
-    let handle = match spawned {
-        Ok(handle) => handle,
-        Err(error) => {
-            hub.leave(&conn);
-            session.signals.error(format_args!(
-                "failed to start the thread of a passive client ({}): {error}",
-                client.address()
-            ));
-            if let Some(passive) = slot.lock().take() {
-                let close = Close::new(
-                    close::CLOSED_BY_SERVER,
-                    "the server could not serve the client",
-                );
-                close_unread(pending, passive.sink.0, close);
-            }
-            return;
-        }
+    if session.faults.fail_spawn.load(Ordering::Relaxed) {
+        hub.leave(&conn);
+        session.signals.error(format_args!(
+            "failed to start the thread of a passive client ({}): injected spawn failure",
+            client.address()
+        ));
+        let close = Close::new(
+            close::CLOSED_BY_SERVER,
+            "the server could not serve the client",
+        );
+        close_unread(pending, passive.sink.0, close);
+        return;
+    }
+    let _ = pending;
+    let handle = match &session.passive_runtime {
+        Some(rt) => rt.spawn(serve::serve_task(passive)),
+        None => tokio::spawn(serve::serve_task(passive)),
     };
     let mut guard = AdmitGuard(Some(conn.clone()));
     session.signals.info(format_args!(
@@ -314,49 +308,40 @@ fn admit_passive<L: Listener>(
     ));
     session.signals.on_connect(&client);
     conn.announced.store(true, Ordering::Release);
-    threads.push((conn.done.clone(), handle));
+    tasks.push((conn.done.clone(), handle));
     guard.0 = None;
     conn.admitted.set();
 }
 
-/// Starts the thread of the passive connection in `slot`.
-fn spawn_passive<K: FrameSink, S: FrameSource>(
-    slot: Arc<Mutex<Option<Passive<K, S>>>>,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("StatesPassive".to_string())
-        .spawn(move || {
-            let passive = slot.lock().take();
-            if let Some(passive) = passive {
-                serve::run(passive);
-            }
-        })
-}
-
-/// Joins the threads of passive connections that have ended.
-fn join_ended(threads: &mut Vec<PassiveThread>, signals: &SignalsManager) {
+/// Reaps the tasks of passive connections that have ended, reporting panics.
+fn join_ended(tasks: &mut Vec<PassiveTask>, signals: &SignalsManager) {
     let mut index = 0;
-    while index < threads.len() {
-        if threads[index].1.is_finished() {
-            let (_, handle) = threads.swap_remove(index);
-            report_join(handle, signals);
+    while index < tasks.len() {
+        if tasks[index].1.is_finished() {
+            let (_, handle) = tasks.swap_remove(index);
+            if let Some(result) = handle.now_or_never() {
+                report_task_join(result, signals);
+            }
         } else {
             index += 1;
         }
     }
 }
 
-/// Joins the thread of a passive connection; a thread that panicked has
-/// already cleaned up after itself and is reported.
-pub(crate) fn report_join(handle: std::thread::JoinHandle<()>, signals: &SignalsManager) {
-    if let Err(panic) = handle.join() {
+/// Reports a panicked passive task; its `Cleanup` guard already removed the
+/// connection from the hub and queued `on_disconnect`.
+fn report_task_join(result: Result<(), tokio::task::JoinError>, signals: &SignalsManager) {
+    if let Err(err) = result
+        && err.is_panic()
+    {
+        let panic = err.into_panic();
         let message = panic
             .downcast_ref::<&str>()
             .map(|text| text.to_string())
             .or_else(|| panic.downcast_ref::<String>().cloned())
             .unwrap_or_default();
         signals.error(format_args!(
-            "the thread of a passive client panicked: {message}"
+            "the task of a passive client panicked: {message}"
         ));
     }
 }
@@ -381,7 +366,7 @@ pub(crate) async fn run<L: Listener>(
     handshake: Handshake,
     web: WebSlot,
     session: Session,
-) -> (MessageReceiver, Vec<std::thread::JoinHandle<()>>) {
+) -> MessageReceiver {
     let Session {
         sender,
         connected,
@@ -398,8 +383,8 @@ pub(crate) async fn run<L: Listener>(
         max_passive,
         ..
     } = session.clone();
-    // The threads of the passive connections, until they have ended.
-    let mut threads: Vec<PassiveThread> = Vec::new();
+    // The tasks of the passive connections, until they have ended.
+    let mut tasks: Vec<PassiveTask> = Vec::new();
     let admission = Admission {
         timeout: request_timeout,
         turn: Arc::default(),
@@ -417,7 +402,7 @@ pub(crate) async fn run<L: Listener>(
     let mut downloads: JoinSet<()> = JoinSet::new();
 
     loop {
-        join_ended(&mut threads, &signals);
+        join_ended(&mut tasks, &signals);
         // check for stop event, a finished handshake or incoming connection
         let client = tokio::select! {
             biased;
@@ -510,7 +495,7 @@ pub(crate) async fn run<L: Listener>(
                     socket_reader,
                     &session,
                     &mut pending,
-                    &mut threads,
+                    &mut tasks,
                 );
                 // The next connect request is decided against the passive
                 // clients it will see.
@@ -712,17 +697,24 @@ pub(crate) async fn run<L: Listener>(
         ChannelHolder::Rx(rx) => rx,
     };
     // A passive client that ends between frames closes within a second, one
-    // stopped in the middle of a frame at once; the server thread joins the
-    // threads once its runtime is shut down.
+    // stopped in the middle of a frame at once.
     let ended = async {
-        for (done, _) in &threads {
+        for (done, _) in &tasks {
             done.wait_async().await;
         }
     };
     if tokio::time::timeout(CLOSE_TIMEOUT, ended).await.is_err() {
         signals.warning("a passive client did not end within the stop's time");
     }
-    (rx, threads.into_iter().map(|(_, handle)| handle).collect())
+    for (done, handle) in tasks {
+        if done.is_set() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                report_task_join(handle.await, &signals);
+            })
+            .await;
+        }
+    }
+    rx
 }
 
 /// Sends `close` to a client the run loop will not serve, in a task of
@@ -1677,7 +1669,7 @@ mod tests {
     use crate::server_core::net::sender::SenderData;
 
     fn data(size: usize) -> SenderData {
-        SenderData::Owned(FastVec::Heap((0..size).map(|i| (i % 251) as u8).collect()))
+        SenderData::Heap((0..size).map(|i| (i % 251) as u8).collect())
     }
 
     async fn frames(messages: Vec<(SenderData, bool)>) -> Vec<Vec<u8>> {
@@ -1970,7 +1962,7 @@ mod run_tests {
         probe: Arc<ResetProbe>,
         transfers: Engine,
         faults: Arc<SessionFaults>,
-        handle: JoinHandle<(MessageReceiver, Vec<std::thread::JoinHandle<()>>)>,
+        handle: JoinHandle<MessageReceiver>,
     }
 
     impl TestServer {
@@ -2068,6 +2060,7 @@ mod run_tests {
                     low_priority: false,
                     passives: None,
                     max_passive: 0,
+                    passive_runtime: None,
                     faults: faults.clone(),
                 },
             ));
@@ -2190,6 +2183,7 @@ mod run_tests {
                 low_priority: true,
                 passives: None,
                 max_passive: 0,
+                passive_runtime: None,
                 faults: Default::default(),
             };
             let answers = Arc::new(LaneAnswers::default());

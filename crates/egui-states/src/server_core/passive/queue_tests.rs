@@ -1,6 +1,6 @@
-//! Bases, queued updates and takes of passive entries: the rules each mark
-//! applies, and what a connection receives. A connection that has not
-//! taken its entries yet stands for a gated passive client.
+//! Bases, queued updates and takes of passive slots: the rules each mark
+//! applies, and what a connection receives. A viewer that has not taken its
+//! cursors yet stands for a gated passive client.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -69,67 +69,118 @@ fn take_events(units: &[Frames]) -> Vec<String> {
     events
 }
 
-/// A set gives a base, which clears the flag and the queue; a newer set
-/// replaces a pending base; updates after a base are sent after it, in
-/// order, in the same unit; and the connection ends on the server's data.
+fn whole_journal(slot: &StateSlot) -> &slot::WholeSlot {
+    let slot::SlotInner::Whole(w) = &slot.inner else {
+        panic!("not a whole slot");
+    };
+    w
+}
+
+fn keyed_journal(slot: &StateSlot) -> &slot::KeyedSlot {
+    let slot::SlotInner::Keyed(k) = &slot.inner else {
+        panic!("not a keyed slot");
+    };
+    k
+}
+
+fn take_journal(slot: &StateSlot) -> &slot::TakeSlot {
+    let slot::SlotInner::Takes(t) = &slot.inner else {
+        panic!("not a take slot");
+    };
+    t
+}
+
+/// Whether `viewer` would miss the fast path of a whole state and fall back to
+/// a snapshot.
+fn whole_needs_snapshot(states: &States, viewer: &TestViewer, index: usize) -> bool {
+    let w = whole_journal(states.slot(index));
+    let Cursor::Whole(pos) = viewer.cursors[index] else {
+        panic!("not a whole cursor");
+    };
+    if w.item_burst.load(Ordering::Acquire) {
+        return true;
+    }
+    w.journal.lock().try_read(pos).is_none()
+}
+
+/// A set gives a base, which replaces any prior base and queue; updates after
+/// a base are sent after it, in order, in the same unit; and the connection
+/// ends on the server's data without taking a snapshot.
 #[test]
 fn a_set_gives_a_base_and_updates_follow_it_in_order() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
+    let mut viewer = states.join();
     states.data.set(u16_slice(&[1]), false).unwrap();
-    {
-        let entry = conn.entry(DATA).lock();
-        assert!(!entry.is_full() && entry.has_base(), "the join flag stays");
-    }
+    assert!(
+        whole_journal(states.slot(DATA))
+            .journal
+            .lock()
+            .base
+            .is_some()
+    );
+    assert!(!whole_needs_snapshot(&states, &viewer, DATA));
     states.data.add(u16_slice(&[2]), false).unwrap();
-    assert_eq!(conn.entry(DATA).lock().queued(), 1);
-    // A newer set replaces the base and the queue: section 4, test 5.
+    assert_eq!(
+        whole_journal(states.slot(DATA))
+            .journal
+            .lock()
+            .updates
+            .len(),
+        1
+    );
+    // A newer set replaces the base and the queue.
     states.data.set(u16_slice(&[5]), false).unwrap();
-    assert_eq!(conn.entry(DATA).lock().queued(), 0);
+    assert_eq!(
+        whole_journal(states.slot(DATA))
+            .journal
+            .lock()
+            .updates
+            .len(),
+        0
+    );
     states.data.add(u16_slice(&[6]), false).unwrap();
     states.data.add(u16_slice(&[7]), false).unwrap();
-    let units = states.drain(&conn, DATA);
+    let units = states.drain(&mut viewer, DATA);
     assert_eq!(units.len(), 1, "the base and its updates are one unit");
     assert_eq!(units[0].len(), 3);
     assert_eq!(applied_data(&units), raw(&[5, 6, 7]));
     assert_eq!(states.hub.stats.counts().snapshots, 0);
 }
 
-/// An update while the entry is flagged is dropped: the snapshot holds it.
+/// An update for a viewer that has never received a base still falls back to a
+/// snapshot that holds both the prior content and the update.
 #[test]
-fn an_update_while_flagged_is_dropped_and_the_snapshot_holds_it() {
+fn an_update_without_a_base_still_converges_via_snapshot() {
     let states = States::new();
     states.data.set(u16_slice(&[1]), false).unwrap();
-    let conn = states.hub.join(viewer());
+    let mut viewer = states.join();
     states.data.add(u16_slice(&[2]), false).unwrap();
-    {
-        let entry = conn.entry(DATA).lock();
-        assert!(entry.is_full());
-        assert_eq!(entry.queued(), 0);
-    }
-    let units = states.drain(&conn, DATA);
-    assert_eq!(applied_data(&units), raw(&[1, 2]));
+    assert!(whole_needs_snapshot(&states, &viewer, DATA));
+    let (turn, more) = states.take_turn(&mut viewer, DATA);
+    assert!(!more);
+    assert_eq!(turn.snapshots, 1);
+    assert_eq!(applied_data(&[turn.messages]), raw(&[1, 2]));
 }
 
-/// Section 4, test 4: a gated passive whose queue overflows gets one
-/// snapshot instead of the updates, by count (image updates) and by the
-/// queue's bytes (a base's own bytes do not count), and a pending base is
-/// dropped with the queue.
+/// A gated passive whose queue overflows gets one snapshot instead of the
+/// updates, by count (image updates) and by the queue's bytes (a base's own
+/// bytes do not count toward `updates_bytes`), and a pending base is dropped
+/// with the overflow.
 #[test]
 fn an_overflowing_queue_falls_back_to_one_snapshot() {
     let states = States::new();
     states.image.set_image(image(0), None, false).unwrap();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     for v in 0..=UPDATE_QUEUE_LIMIT as u8 {
         states
             .image
             .update_image(&[0, 0], image(v), None, false, None, false)
             .unwrap();
     }
-    assert!(conn.entry(IMAGE).lock().is_full());
+    assert!(whole_needs_snapshot(&states, &viewer, IMAGE));
     assert_eq!(states.hub.stats.counts().overflow_count, 1);
-    let units = states.drain(&conn, IMAGE);
+    let units = states.drain(&mut viewer, IMAGE);
     assert_eq!(units.len(), 1);
     assert!(matches!(
         header(&units[0][0].0),
@@ -149,66 +200,86 @@ fn an_overflowing_queue_falls_back_to_one_snapshot() {
             .unwrap();
     }
     {
-        let entry = conn.entry(DATA).lock();
-        assert!(!entry.is_full() && entry.has_base());
-        assert_eq!(entry.queued(), 15);
+        let j = whole_journal(states.slot(DATA)).journal.lock();
+        assert!(j.base.is_some());
+        assert_eq!(j.updates.len(), 15);
     }
+    assert!(!whole_needs_snapshot(&states, &viewer, DATA));
     states
         .data
         .replace(u16_slice(&elements(15, 2048)), 0, false)
         .unwrap();
     {
-        let entry = conn.entry(DATA).lock();
-        assert!(entry.is_full() && !entry.has_base(), "the base stayed");
+        let j = whole_journal(states.slot(DATA)).journal.lock();
+        assert!(j.base.is_none(), "the base stayed after byte overflow");
     }
+    assert!(whole_needs_snapshot(&states, &viewer, DATA));
     assert_eq!(states.hub.stats.counts().overflow_bytes, 1);
-    let units = states.drain(&conn, DATA);
+    let units = states.drain(&mut viewer, DATA);
     assert_eq!(units.len(), 1);
     let mut expected = elements(15, 2048);
     expected.extend(elements(1, 2048));
     assert_eq!(applied_data(&units), raw(&expected));
 }
 
-/// Below the floor a small state keeps queueing: one element added 32
-/// times to a buffer of two stays 32 queued updates.
+/// Below the floor a small state keeps queueing: one element added 32 times to
+/// a buffer of two stays 32 queued updates.
 #[test]
 fn a_small_state_keeps_queueing_below_the_floor() {
     let states = States::new();
     states.data.set(u16_slice(&[1, 2]), false).unwrap();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     for v in 0..UPDATE_QUEUE_LIMIT as u16 {
         states.data.add(u16_slice(&[v]), false).unwrap();
     }
-    let entry = conn.entry(DATA).lock();
-    assert!(!entry.is_full());
-    assert_eq!(entry.queued(), UPDATE_QUEUE_LIMIT);
+    assert!(!whole_needs_snapshot(&states, &viewer, DATA));
+    assert_eq!(
+        whole_journal(states.slot(DATA))
+            .journal
+            .lock()
+            .updates
+            .len(),
+        UPDATE_QUEUE_LIMIT
+    );
 }
 
-/// A pending base far larger than the state has become is dropped by the
-/// next update: 8 MiB set, then removed down to 4 KiB.
+/// A pending base far larger than the state has become is dropped by the next
+/// update: 8 MiB set, then removed down to 4 KiB.
 #[test]
 fn a_stale_base_is_dropped_when_the_state_shrank() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     let count = 4 << 20;
     states
         .data
         .set(u16_slice(&elements(3, count)), false)
         .unwrap();
-    assert!(conn.entry(DATA).lock().has_base());
+    assert!(
+        whole_journal(states.slot(DATA))
+            .journal
+            .lock()
+            .base
+            .is_some()
+    );
     states.data.remove(2048, count - 2048, None, false).unwrap();
-    let entry = conn.entry(DATA).lock();
-    assert!(entry.is_full() && !entry.has_base());
+    assert!(
+        whole_journal(states.slot(DATA))
+            .journal
+            .lock()
+            .base
+            .is_none()
+    );
+    assert!(whole_needs_snapshot(&states, &viewer, DATA));
     assert_eq!(states.hub.stats.counts().stale_base, 1);
 }
 
-/// A keyed entry collapses to a reset and every key when its keys' queues
-/// together reach the state's size, though each key alone stays below its
-/// own limit.
+/// A keyed slot collapses to a reset and every key when its keys' queues
+/// together reach the state's size, though each key alone stays below its own
+/// limit.
 #[test]
-fn a_keyed_entry_collapses_when_its_queues_together_reach_the_state() {
+fn a_keyed_slot_collapses_when_its_queues_together_reach_the_state() {
     let states = States::new();
     for key in 0..40 {
         states
@@ -216,14 +287,14 @@ fn a_keyed_entry_collapses_when_its_queues_together_reach_the_state() {
             .set(key, u16_slice(&elements(1, 512)), false)
             .unwrap();
     }
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     // 40 keys of 1 KiB: the state's limit is the floor, 64 KiB.
     for round in 0..2 {
         for key in 0..40 {
             // About 1 KiB per update: the 64th reaches 64 KiB.
             if round == 1 && key == 20 {
-                assert!(!conn.entry(MULTI).lock().is_full());
+                assert_eq!(states.hub.stats.counts().keyed_collapse, 0);
             }
             states
                 .multi
@@ -231,31 +302,39 @@ fn a_keyed_entry_collapses_when_its_queues_together_reach_the_state() {
                 .unwrap();
         }
     }
-    assert!(conn.entry(MULTI).lock().is_full());
     assert_eq!(states.hub.stats.counts().keyed_collapse, 1);
-    let units = states.drain(&conn, MULTI);
+    let units = states.drain(&mut viewer, MULTI);
     assert_eq!(units.len(), 41, "a reset and the 40 keys");
 }
 
-/// A keyed entry that runs empty, or collapses, frees a table sized for
-/// many keys: a viewer does not keep the room of the largest key set it was
-/// ever owed.
+/// A keyed cursor that finishes a large round, and a keyed journal that
+/// collapses, free tables sized for many keys.
 #[test]
-fn a_keyed_entry_frees_a_large_table_once_it_is_empty() {
+fn a_keyed_slot_and_cursor_free_large_tables_once_empty_or_collapsed() {
     const KEYS: u32 = 1000;
-    let small = |(keys, order): (usize, usize)| keys <= 64 && order <= 64;
+    let small = |(a, b): (usize, usize)| a <= 64 && b <= 64;
     let states = States::new();
     for key in 0..KEYS {
         states.multi.set(key, u16_slice(&[1]), false).unwrap();
     }
-    let conn = states.hub.join(viewer());
-    let (_, more) = states.take(&conn, MULTI);
+    let mut viewer = states.join();
+    let (_, more) = states.take(&mut viewer, MULTI);
     assert!(more, "the reset owes every key");
-    let (keys, order) = conn.entry(MULTI).lock().key_capacity();
-    assert!(keys >= KEYS as usize && order >= KEYS as usize);
-    states.drain(&conn, MULTI);
-    let capacity = conn.entry(MULTI).lock().key_capacity();
-    assert!(small(capacity), "kept after the round: {capacity:?}");
+    {
+        let Cursor::Keyed(kc) = &viewer.cursors[MULTI] else {
+            unreachable!()
+        };
+        assert!(kc.pending.capacity() >= KEYS as usize);
+        assert!(kc.pending_set.capacity() >= KEYS as usize);
+    }
+    states.drain(&mut viewer, MULTI);
+    {
+        let Cursor::Keyed(kc) = &viewer.cursors[MULTI] else {
+            unreachable!()
+        };
+        let cap = (kc.pending.capacity(), kc.pending_set.capacity());
+        assert!(small(cap), "cursor kept room after the round: {cap:?}");
+    }
 
     for key in 0..KEYS {
         states
@@ -263,20 +342,23 @@ fn a_keyed_entry_frees_a_large_table_once_it_is_empty() {
             .replace(key, 0, u16_slice(&[2]), false)
             .unwrap();
     }
-    let entry = conn.entry(MULTI).lock();
-    assert!(!entry.is_full());
-    assert!(entry.key_capacity().0 >= KEYS as usize);
-    drop(entry);
+    {
+        let j = keyed_journal(states.slot(MULTI)).journal.lock();
+        assert!(j.keys.capacity() >= KEYS as usize);
+    }
     states.multi.reset().unwrap();
-    let capacity = conn.entry(MULTI).lock().key_capacity();
-    assert!(small(capacity), "kept after a collapse: {capacity:?}");
+    {
+        let j = keyed_journal(states.slot(MULTI)).journal.lock();
+        let cap = (j.keys.capacity(), j.log.capacity());
+        assert!(small(cap), "journal kept room after a reset: {cap:?}");
+    }
 }
 
-/// A set that keeps the stored header of a state with a header type does
-/// not describe the data alone, and a forced image update without a header
-/// needs the stored one: both flag the entry.
+/// A set that keeps the stored header of a state with a header type does not
+/// describe the data alone, and a forced image update without a header needs
+/// the stored one: both clear the journal so viewers take a snapshot.
 #[test]
-fn incomplete_encodings_flag_the_entry() {
+fn incomplete_encodings_force_a_snapshot() {
     let hub = Hub::new();
     let (sender, _receiver) = MessageSender::new();
     let connected = Arc::new(AtomicBool::new(false));
@@ -310,29 +392,60 @@ fn incomplete_encodings_flag_the_entry() {
     image
         .set_image(super::image(1), Some(&header), false)
         .unwrap();
-    let conn = hub.join(viewer());
+    let _conn = hub.join(viewer());
+    let mut data_cursor = Cursor::new(Kind::Whole);
+    let mut img_cursor = Cursor::new(Kind::Whole);
+    let data_slot = &hub.states()[0].slot;
+    let img_slot = &hub.states()[1].slot;
     let mut turn = Turn::default();
-    data.take(conn.entry(0), &mut turn).unwrap();
-    image.take(conn.entry(1), &mut turn).unwrap();
+    data.take(data_slot, &mut data_cursor, &mut turn).unwrap();
+    image.take(img_slot, &mut img_cursor, &mut turn).unwrap();
 
     data.set(with_header(&[2]), false).unwrap();
+    let Cursor::Whole(pos) = data_cursor else {
+        unreachable!()
+    };
     assert!(
-        !conn.entry(0).lock().is_full(),
+        whole_journal(data_slot)
+            .journal
+            .lock()
+            .try_read(pos)
+            .is_some(),
         "a complete set gives a base"
     );
     data.set(u16_slice(&[3]), false).unwrap();
-    assert!(conn.entry(0).lock().is_full());
+    assert!(
+        whole_journal(data_slot)
+            .journal
+            .lock()
+            .try_read(pos)
+            .is_none()
+    );
+
     image
         .update_image(&[0, 0], super::image(2), None, false, None, false)
         .unwrap();
+    let Cursor::Whole(img_pos) = img_cursor else {
+        unreachable!()
+    };
     assert!(
-        !conn.entry(1).lock().is_full(),
+        whole_journal(img_slot)
+            .journal
+            .lock()
+            .try_read(img_pos)
+            .is_some(),
         "an update keeps the header"
     );
     image
         .update_image(&[0, 0], super::image(3), None, true, None, false)
         .unwrap();
-    assert!(conn.entry(1).lock().is_full());
+    assert!(
+        whole_journal(img_slot)
+            .journal
+            .lock()
+            .try_read(img_pos)
+            .is_none()
+    );
 }
 
 /// A queued message in a connected state's sender.
@@ -344,11 +457,15 @@ fn sent(receiver: &mut MessageReceiver) -> Vec<SenderData> {
     messages
 }
 
-/// Item changes of a collection reach a passive client that keeps up as
-/// items, the same bytes as the active client's; a burst falls back to a
-/// snapshot after `ITEM_QUEUE_LIMIT` of them, and the rest of the burst
-/// leaves the entry alone. The active client's messages stay its own, as
-/// without passive clients.
+fn is_owned_sender_data(message: &SenderData) -> bool {
+    !matches!(message, SenderData::Shared(_))
+}
+
+/// Item changes of a collection reach a passive client that keeps up as items,
+/// the same bytes as the active client's; a burst falls back to a snapshot
+/// after `ITEM_QUEUE_LIMIT` of them, and the rest of the burst enters lock-free
+/// burst mode. The active client's messages stay its own, as without passive
+/// clients.
 #[test]
 fn an_item_burst_falls_back_early_and_the_active_messages_stay_its_own() {
     let hub = Hub::new();
@@ -363,47 +480,52 @@ fn an_item_burst_falls_back_early_and_the_active_messages_stay_its_own() {
         Mirror::new(0, Some(hub.clone())),
     );
     hub.install(&[(list.clone() as Arc<dyn PassiveSync>, Class::Small)]);
-    let conn = hub.join(viewer());
-    list.take(conn.entry(0), &mut Turn::default()).unwrap();
+    let _conn = hub.join(viewer());
+    let slot = &hub.states()[0].slot;
+    let mut cursor = Cursor::new(Kind::Whole);
+    list.take(slot, &mut cursor, &mut Turn::default()).unwrap();
     sent(&mut receiver);
 
     let item = |value: u8| Bytes::from(vec![value]);
     list.append_item(item(1)).unwrap();
     let mut out = Turn::default();
-    list.take(conn.entry(0), &mut out).unwrap();
+    list.take(slot, &mut cursor, &mut out).unwrap();
     assert_eq!(out.snapshots, 0);
     let active = sent(&mut receiver);
-    assert!(matches!(&active[..], [SenderData::Owned(_)]));
+    assert_eq!(active.len(), 1);
+    assert!(is_owned_sender_data(&active[0]));
     assert_eq!(bytes(&[out.messages]), [active[0].to_vec()]);
 
     for value in 0..ITEM_QUEUE_LIMIT as u8 {
         list.set_item_py(0usize, item(value)).unwrap();
     }
-    assert_eq!(conn.entry(0).lock().queued(), ITEM_QUEUE_LIMIT);
+    assert_eq!(
+        whole_journal(slot).journal.lock().updates.len(),
+        ITEM_QUEUE_LIMIT
+    );
     list.set_item_py(0usize, item(100)).unwrap();
     assert!(
-        conn.entry(0).lock().is_full(),
-        "the burst did not fall back"
+        whole_journal(slot).item_burst.load(Ordering::Acquire),
+        "the burst did not enter burst mode"
     );
     for value in 0..100 {
         list.set_item_py(0usize, item(value)).unwrap();
     }
-    assert!(conn.entry(0).lock().is_full());
+    assert!(whole_journal(slot).item_burst.load(Ordering::Acquire));
     let active = sent(&mut receiver);
     assert_eq!(active.len(), ITEM_QUEUE_LIMIT + 101);
     assert!(
-        active
-            .iter()
-            .all(|message| matches!(message, SenderData::Owned(_))),
+        active.iter().all(is_owned_sender_data),
         "the active client got a shared item message"
     );
     let mut out = Turn::default();
-    list.take(conn.entry(0), &mut out).unwrap();
+    list.take(slot, &mut cursor, &mut out).unwrap();
     assert_eq!(out.snapshots, 1);
+    assert!(!whole_journal(slot).item_burst.load(Ordering::Acquire));
 }
 
-/// The active client and a passive one get the same bytes for a set and
-/// an update: one encoding, shared.
+/// The active client and a passive one get the same bytes for a set and an
+/// update: one encoding, shared.
 #[test]
 fn the_active_and_a_passive_client_get_the_same_bytes() {
     let hub = Hub::new();
@@ -421,18 +543,16 @@ fn the_active_and_a_passive_client_get_the_same_bytes() {
     hub.install(&[(data.clone() as Arc<dyn PassiveSync>, Class::Bulk)]);
     data.sync().unwrap();
     data.acknowledge();
-    let conn = hub.join(viewer());
+    let _conn = hub.join(viewer());
+    let slot = &hub.states()[0].slot;
     sent(&mut receiver);
     data.set(u16_slice(&[1]), false).unwrap();
     data.acknowledge();
     data.add(u16_slice(&[2]), false).unwrap();
     let active = sent(&mut receiver);
     assert_eq!(active.len(), 2);
-    let entry = conn.entry(0).lock();
-    let Entry::Whole(whole) = &*entry else {
-        panic!("not a whole entry");
-    };
-    let passive = [&whole.base.as_ref().unwrap()[0].0, &whole.queue[0][0].0];
+    let j = whole_journal(slot).journal.lock();
+    let passive = [&j.base.as_ref().unwrap()[0].0, &j.updates[0].1[0].0];
     for (active, passive) in active.iter().zip(passive) {
         let SenderData::Shared(active) = active else {
             panic!("the active client got its own copy");
@@ -441,9 +561,9 @@ fn the_active_and_a_passive_client_get_the_same_bytes() {
     }
 }
 
-/// A gray image updated with an RGBA rectangle in parts of one row: the
-/// active client gets one part per acknowledgement, the passive one queue
-/// entry with every part, the same bytes, and no fallback.
+/// A gray image updated with an RGBA rectangle in parts of one row: the active
+/// client gets one part per acknowledgement, the passive one queue entry with
+/// every part, the same bytes, and no fallback.
 #[test]
 fn a_split_image_update_is_one_change_for_a_passive_client() {
     let hub = Hub::new();
@@ -468,9 +588,11 @@ fn a_split_image_update_is_one_change_for_a_passive_client() {
         .unwrap();
     image.sync().unwrap();
     image.acknowledge();
-    let conn = hub.join(viewer());
+    let _conn = hub.join(viewer());
+    let slot = &hub.states()[0].slot;
+    let mut cursor = Cursor::new(Kind::Whole);
     let mut turn = Turn::default();
-    image.take(conn.entry(0), &mut turn).unwrap();
+    image.take(slot, &mut cursor, &mut turn).unwrap();
     sent(&mut receiver);
 
     let rgba = vec![200u8; 4 * 4 * 4];
@@ -486,9 +608,9 @@ fn a_split_image_update_is_one_change_for_a_passive_client() {
         image.acknowledge();
     }
     assert!(sent(&mut receiver).is_empty());
-    assert_eq!(conn.entry(0).lock().queued(), 1);
+    assert_eq!(whole_journal(slot).journal.lock().updates.len(), 1);
     let mut turn = Turn::default();
-    image.take(conn.entry(0), &mut turn).unwrap();
+    image.take(slot, &mut cursor, &mut turn).unwrap();
     let passive = turn
         .messages
         .into_iter()
@@ -498,7 +620,7 @@ fn a_split_image_update_is_one_change_for_a_passive_client() {
     assert_eq!(hub.stats.counts().fallbacks(), 0);
 }
 
-/// The take queue drops its oldest take by count and by bytes, keeps the
+/// The take journal drops its oldest take by count and by bytes, keeps the
 /// controls and a single take larger than its byte bound.
 #[test]
 fn the_take_queue_drops_the_oldest_takes_and_keeps_controls() {
@@ -506,36 +628,39 @@ fn the_take_queue_drops_the_oldest_takes_and_keeps_controls() {
         Arc::from(vec![(Bytes::from(vec![0u8; len]), false)].into_boxed_slice())
     };
     let control = take(3);
-    let mut entry = Entry::new(Kind::Takes);
-    let Entry::Takes(takes) = &mut entry else {
-        unreachable!()
-    };
-    takes.start_round([]);
-    entry.take(0, Some(&take(1)), false);
-    entry.take_control(TakeControl::Remove(9), Some(&control));
+    let slot = StateSlot::new(Kind::Takes);
+    slot.mark_take(0, Some(&take(1)), false);
+    slot.mark_take_control(TakeControl::Remove(9), Some(&control));
     for _ in 0..TAKE_QUEUE_LEN {
-        entry.take(0, Some(&take(2)), false);
+        slot.mark_take(0, Some(&take(2)), false);
     }
     // The first take was dropped; the control stays first.
-    let Entry::Takes(takes) = &mut entry else {
-        unreachable!()
-    };
-    assert_eq!(takes.queue.len(), TAKE_QUEUE_LEN + 1);
-    assert!(matches!(takes.queue[0], entry::TakeItem::Control(_)));
-    assert!(matches!(&takes.queue[1], entry::TakeItem::Take(_, 2)));
+    {
+        let j = take_journal(&slot).journal.lock();
+        assert_eq!(j.queue.len(), TAKE_QUEUE_LEN + 1);
+        assert!(matches!(j.queue[0].1, slot::TakeRecord::Control { .. }));
+        assert!(matches!(
+            j.queue[1].1,
+            slot::TakeRecord::Take { bytes: 2, .. }
+        ));
+    }
 
-    let mut entry = Entry::new(Kind::Takes);
-    let Entry::Takes(takes) = &mut entry else {
-        unreachable!()
-    };
-    takes.start_round([]);
-    entry.take(0, Some(&take(40 << 20)), false);
-    entry.take(0, Some(&take(40 << 20)), false);
-    assert_eq!(entry.queued(), 1, "the bytes bound kept both");
+    let slot = StateSlot::new(Kind::Takes);
+    slot.mark_take(0, Some(&take(40 << 20)), false);
+    slot.mark_take(0, Some(&take(40 << 20)), false);
+    assert_eq!(
+        take_journal(&slot).journal.lock().takes,
+        1,
+        "the bytes bound kept both"
+    );
     let huge = take(TAKE_QUEUE_BYTES + 1);
-    entry.take(0, Some(&huge), false);
-    assert_eq!(entry.queued(), 1, "the newest take was dropped");
-    assert_eq!(entry.pending(), huge[0].0.len());
+    let (_, pending) = slot.mark_take(0, Some(&huge), false);
+    assert_eq!(
+        take_journal(&slot).journal.lock().takes,
+        1,
+        "the newest take was dropped"
+    );
+    assert_eq!(pending, huge[0].0.len());
 }
 
 /// All leading controls go in one turn, without a take behind them, and
@@ -543,10 +668,10 @@ fn the_take_queue_drops_the_oldest_takes_and_keeps_controls() {
 #[test]
 fn leading_controls_go_in_one_turn() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     states.multi_take.remove_index(1).unwrap();
-    let (out, more) = states.take(&conn, MULTI_TAKE);
+    let (out, more) = states.take(&mut viewer, MULTI_TAKE);
     assert_eq!(take_events(&[out]), ["remove 1"]);
     assert!(!more);
 
@@ -560,7 +685,7 @@ fn leading_controls_go_in_one_turn() {
         .multi_take
         .set(4, take_slice(&[8]), false, false, false)
         .unwrap();
-    let (out, more) = states.take(&conn, MULTI_TAKE);
+    let (out, more) = states.take(&mut viewer, MULTI_TAKE);
     assert_eq!(take_events(&[out]), ["remove 1", "remove 2", "take 3 [7]"]);
     assert!(more);
 }
@@ -569,42 +694,58 @@ fn leading_controls_go_in_one_turn() {
 #[test]
 fn controls_start_a_new_round_only_beyond_their_limit() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
+    let Cursor::Takes(tc) = &viewer.cursors[MULTI_TAKE] else {
+        unreachable!()
+    };
+    let cursor_seq = tc.seq;
     for key in 0..TAKE_CONTROL_LIMIT as u32 {
         states.multi_take.remove_index(key).unwrap();
     }
-    assert!(!conn.entry(MULTI_TAKE).lock().is_full());
+    assert!(
+        take_journal(states.slot(MULTI_TAKE))
+            .journal
+            .lock()
+            .round_seq
+            <= cursor_seq
+    );
     states.multi_take.remove_index(0).unwrap();
-    assert!(conn.entry(MULTI_TAKE).lock().is_full());
+    assert!(
+        take_journal(states.slot(MULTI_TAKE))
+            .journal
+            .lock()
+            .round_seq
+            > cursor_seq
+    );
     assert_eq!(states.hub.stats.counts().control_limit, 1);
 }
 
-/// A burst of 65 removals does not resend a cached take a passive client
-/// that keeps up already received.
+/// A burst of 65 removals does not resend a cached take a passive client that
+/// keeps up already received.
 #[test]
 fn removals_do_not_resend_a_received_cached_take() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     states
         .multi_take
         .set(1, take_slice(&[5]), false, true, false)
         .unwrap();
     assert_eq!(
-        take_events(&states.drain(&conn, MULTI_TAKE)),
+        take_events(&states.drain(&mut viewer, MULTI_TAKE)),
         ["take 1 [5]"]
     );
     for key in 10..75 {
         states.multi_take.remove_index(key).unwrap();
     }
-    let events = take_events(&states.drain(&conn, MULTI_TAKE));
+    let events = take_events(&states.drain(&mut viewer, MULTI_TAKE));
     assert_eq!(events.len(), 65);
     assert!(events.iter().all(|event| event.starts_with("remove")));
 }
 
-/// A cached key still owed after a new round's reset is skipped once a
-/// newer take of it, here an uncached one, superseded it.
+/// A cached key still owed after a new round's reset is skipped once a newer
+/// take of it, here an uncached one, superseded it.
 #[test]
 fn a_pending_cached_key_superseded_by_a_take_is_skipped() {
     let states = States::new();
@@ -614,20 +755,20 @@ fn a_pending_cached_key_superseded_by_a_take_is_skipped() {
             .set(key, take_slice(&[key as u8]), false, true, false)
             .unwrap();
     }
-    let conn = states.hub.join(viewer());
-    let (reset, _) = states.take(&conn, MULTI_TAKE);
+    let mut viewer = states.join();
+    let (reset, _) = states.take(&mut viewer, MULTI_TAKE);
     assert_eq!(take_events(&[reset]), ["reset"]);
     states
         .multi_take
         .set(2, take_slice(&[9]), false, false, false)
         .unwrap();
-    let mut events = take_events(&states.drain(&conn, MULTI_TAKE));
+    let mut events = take_events(&states.drain(&mut viewer, MULTI_TAKE));
     events.sort();
     assert_eq!(events, ["take 1 [1]", "take 2 [9]"]);
 }
 
-/// A blocking `ValueTake` set reaches a passive client while the active
-/// client has not taken the one before it.
+/// A blocking `ValueTake` set reaches a passive client while the active client
+/// has not taken the one before it.
 #[test]
 fn a_blocking_value_take_reaches_a_passive_client_without_waiting() {
     let hub = Hub::new();
@@ -643,16 +784,18 @@ fn a_blocking_value_take_reaches_a_passive_client_without_waiting() {
     );
     hub.install(&[(take.clone() as Arc<dyn PassiveSync>, Class::Small)]);
     take.sync().unwrap();
-    let conn = hub.join(viewer());
+    let _conn = hub.join(viewer());
+    let slot = &hub.states()[0].slot;
+    let mut cursor = Cursor::new(Kind::Takes);
     let mut turn = Turn::default();
-    take.take(conn.entry(0), &mut turn).unwrap();
+    take.take(slot, &mut cursor, &mut turn).unwrap();
     take.set(Bytes::from_static(&[1]), true).unwrap();
     assert_eq!(sent(&mut receiver).len(), 1);
     // The active client has not taken the first one.
     let setting = take.clone();
     let second = std::thread::spawn(move || setting.set(Bytes::from_static(&[2]), true));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while conn.entry(0).lock().queued() < 2 {
+    while take_journal(slot).journal.lock().queue.len() < 2 {
         assert!(Instant::now() < deadline, "the passive client waited");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -663,21 +806,21 @@ fn a_blocking_value_take_reaches_a_passive_client_without_waiting() {
     assert_eq!(sent(&mut receiver).len(), 1);
 }
 
-/// In a server with only passive clients a set and an update are encoded
-/// once, for them, and reach them.
+/// In a server with only passive clients a set and an update are encoded once,
+/// for them, and reach them.
 #[test]
 fn a_passive_only_server_encodes_for_the_passive_clients() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     states.data.set(u16_slice(&[1]), false).unwrap();
     states.data.add(u16_slice(&[2]), false).unwrap();
     {
-        let entry = conn.entry(DATA).lock();
-        assert!(entry.has_base());
-        assert_eq!(entry.queued(), 1);
+        let j = whole_journal(states.slot(DATA)).journal.lock();
+        assert!(j.base.is_some());
+        assert_eq!(j.updates.len(), 1);
     }
-    let units = states.drain(&conn, DATA);
+    let units = states.drain(&mut viewer, DATA);
     assert_eq!(applied_data(&units), raw(&[1, 2]));
     assert_eq!(states.hub.stats.counts().snapshots, 0);
 }
@@ -755,17 +898,14 @@ fn single_client_mode_builds_no_shared_message() {
     let messages = sent(&mut receiver);
     assert!(messages.len() >= 18, "{} messages", messages.len());
     assert!(
-        messages
-            .iter()
-            .all(|message| matches!(message, SenderData::Owned(_))),
+        messages.iter().all(is_owned_sender_data),
         "a shared message was built"
     );
 }
 
-/// Section 4, test 14: two producers alternate adds on one `Data` while a
-/// passive client keeps up; the passive ends with the server's buffer,
-/// whose order is the storage's. The same per key for two keys of a
-/// `DataMulti`.
+/// Two producers alternate adds on one `Data` while a passive client keeps up;
+/// the passive ends with the server's buffer, whose order is the storage's. The
+/// same per key for two keys of a `DataMulti`.
 #[test]
 fn adds_reach_a_passive_client_in_storage_order() {
     let states = Arc::new(States::new());
@@ -773,30 +913,30 @@ fn adds_reach_a_passive_client_in_storage_order() {
     for key in [1, 2] {
         states.multi.set(key, u16_slice(&[]), false).unwrap();
     }
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     let running = Arc::new(AtomicBool::new(true));
     let passive = {
-        let (states, conn, running) = (states.clone(), conn.clone(), running.clone());
+        let (states, running) = (states.clone(), running.clone());
         std::thread::spawn(move || {
             let mut data = Vec::new();
             let mut keyed: HashMap<u32, Vec<u8>> = HashMap::new();
-            let mut take = |states: &States| {
-                for unit in states.drain(&conn, DATA) {
+            let mut take = |states: &States, viewer: &mut TestViewer| {
+                for unit in states.drain(viewer, DATA) {
                     for (message, _) in &unit {
                         apply_data(&mut data, message);
                     }
                 }
-                for unit in states.drain(&conn, MULTI) {
+                for unit in states.drain(viewer, MULTI) {
                     for (message, _) in &unit {
                         apply_multi_data(&mut keyed, message);
                     }
                 }
             };
             while running.load(Ordering::Acquire) {
-                take(&states);
+                take(&states, &mut viewer);
             }
-            take(&states);
+            take(&states, &mut viewer);
             (data, keyed)
         })
     };
@@ -857,21 +997,21 @@ fn apply_multi_data(keyed: &mut HashMap<u32, Vec<u8>>, message: &[u8]) {
     }
 }
 
-/// Section 4, test 15: a passive client writing an older base finishes it,
-/// then gets the newest set; the set in between is skipped, and the entry
-/// never holds more than one base.
+/// A passive client writing an older base finishes it, then gets the newest
+/// set; the set in between is skipped, and the slot never holds more than one
+/// base.
 #[test]
 fn a_newer_set_during_a_base_in_flight_skips_the_ones_between() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     let size = 64 << 10;
     states
         .data
         .set(u16_slice(&elements(1, size)), false)
         .unwrap();
-    // Base A is taken: the thread is writing it.
-    let (a, _) = states.take(&conn, DATA);
+    // Base A is taken: the task is writing it.
+    let (a, _) = states.take(&mut viewer, DATA);
     states
         .data
         .set(u16_slice(&elements(2, size)), false)
@@ -880,7 +1020,7 @@ fn a_newer_set_during_a_base_in_flight_skips_the_ones_between() {
         .data
         .set(u16_slice(&elements(3, size)), false)
         .unwrap();
-    let units = states.drain(&conn, DATA);
+    let units = states.drain(&mut viewer, DATA);
     assert_eq!(units.len(), 1);
     assert_eq!(applied_data(&[a]), raw(&elements(1, size)));
     assert_eq!(applied_data(&units), raw(&elements(3, size)));
@@ -888,9 +1028,9 @@ fn a_newer_set_during_a_base_in_flight_skips_the_ones_between() {
     assert!(states.hub.stats.counts().peak_pending < 2 * size * 2);
 }
 
-/// Section 4, test 17: a passive client that joins and takes its first
-/// snapshot between a producer's check for passive clients and its storage
-/// lock still ends with the new content.
+/// A passive client that joins and takes its first snapshot between a
+/// producer's check for passive clients and its storage lock still ends with
+/// the new content.
 #[test]
 fn the_encoding_gap_of_a_bulk_set_is_closed_by_the_flag() {
     let states = Arc::new(States::new());
@@ -899,18 +1039,18 @@ fn the_encoding_gap_of_a_bulk_set_is_closed_by_the_flag() {
     let setting = states.clone();
     let producer = std::thread::spawn(move || setting.data.set(u16_slice(&[2]), false));
     states.data.gap.reached.wait();
-    let conn = states.hub.join(viewer());
-    let first = states.drain(&conn, DATA);
+    let mut viewer = states.join();
+    let first = states.drain(&mut viewer, DATA);
     assert_eq!(applied_data(&first), raw(&[1]));
     states.data.gap.release.set();
     producer.join().unwrap().unwrap();
-    assert!(conn.entry(DATA).lock().is_full());
+    assert!(whole_needs_snapshot(&states, &viewer, DATA));
     assert_eq!(states.hub.stats.counts().encoding_gap, 1);
-    assert_eq!(applied_data(&states.drain(&conn, DATA)), raw(&[2]));
+    assert_eq!(applied_data(&states.drain(&mut viewer, DATA)), raw(&[2]));
 }
 
-/// Section 4, test 18: the same for a cached take, which reaches the
-/// passive client once, through its snapshot.
+/// The same for a cached take, which reaches the passive client once, through
+/// its snapshot.
 #[test]
 fn the_encoding_gap_of_a_cached_take_is_closed_by_the_flag() {
     let states = Arc::new(States::new());
@@ -919,17 +1059,19 @@ fn the_encoding_gap_of_a_cached_take_is_closed_by_the_flag() {
     let producer =
         std::thread::spawn(move || setting.data_take.set(take_slice(&[4]), false, true, false));
     states.data_take.gap.reached.wait();
-    let conn = states.hub.join(viewer());
-    assert!(states.drain(&conn, DATA_TAKE).is_empty());
+    let mut viewer = states.join();
+    assert!(states.drain(&mut viewer, DATA_TAKE).is_empty());
     states.data_take.gap.release.set();
     producer.join().unwrap().unwrap();
-    assert_eq!(take_events(&states.drain(&conn, DATA_TAKE)), ["take 0 [4]"]);
+    assert_eq!(
+        take_events(&states.drain(&mut viewer, DATA_TAKE)),
+        ["take 0 [4]"]
+    );
 }
 
-/// Section 4, test 19: the order of a take entry. A cached take made before
-/// the first turn arrives once, through the snapshot; later takes and
-/// controls follow in order; a removal is not overtaken; a reset drops what
-/// was queued before it.
+/// The order of a take slot: a cached take made before the first turn arrives
+/// once, through the snapshot; later takes and controls follow in order; a
+/// removal is not overtaken; a reset drops what was queued before it.
 #[test]
 fn a_take_entry_keeps_the_order_of_the_cache() {
     let states = States::new();
@@ -937,12 +1079,12 @@ fn a_take_entry_keeps_the_order_of_the_cache() {
         .multi_take
         .set(1, take_slice(&[0]), false, true, false)
         .unwrap();
-    let conn = states.hub.join(viewer());
+    let mut viewer = states.join();
     states
         .multi_take
         .set(1, take_slice(&[1]), false, true, false)
         .unwrap();
-    let mut events = take_events(&states.drain(&conn, MULTI_TAKE));
+    let mut events = take_events(&states.drain(&mut viewer, MULTI_TAKE));
     states
         .multi_take
         .set(1, take_slice(&[2]), false, true, false)
@@ -952,7 +1094,7 @@ fn a_take_entry_keeps_the_order_of_the_cache() {
         .set(2, take_slice(&[3]), false, false, false)
         .unwrap();
     states.multi_take.remove_index(1).unwrap();
-    events.extend(take_events(&states.drain(&conn, MULTI_TAKE)));
+    events.extend(take_events(&states.drain(&mut viewer, MULTI_TAKE)));
     assert_eq!(
         events,
         [
@@ -973,7 +1115,7 @@ fn a_take_entry_keeps_the_order_of_the_cache() {
         .set(3, take_slice(&[5]), false, true, false)
         .unwrap();
     assert_eq!(
-        take_events(&states.drain(&conn, MULTI_TAKE)),
+        take_events(&states.drain(&mut viewer, MULTI_TAKE)),
         ["reset", "take 3 [5]"]
     );
 
@@ -982,23 +1124,22 @@ fn a_take_entry_keeps_the_order_of_the_cache() {
         .data_take
         .set(take_slice(&[0]), false, true, false)
         .unwrap();
-    let conn = states.hub.join(viewer());
+    let mut viewer = states.join();
     states
         .data_take
         .set(take_slice(&[1]), false, true, false)
         .unwrap();
-    let mut events = take_events(&states.drain(&conn, DATA_TAKE));
+    let mut events = take_events(&states.drain(&mut viewer, DATA_TAKE));
     states
         .data_take
         .set(take_slice(&[2]), false, false, false)
         .unwrap();
-    events.extend(take_events(&states.drain(&conn, DATA_TAKE)));
+    events.extend(take_events(&states.drain(&mut viewer, DATA_TAKE)));
     assert_eq!(events, ["take 0 [1]", "take 0 [2]"]);
 }
 
-/// Section 4, test 28: a removal and a reset in the encoding gap flag the
-/// entry, so a passive client that took cached key 1 meanwhile ends
-/// without it.
+/// A removal and a reset in the encoding gap trigger a new cache round, so a
+/// passive client that took cached key 1 meanwhile ends without it.
 #[test]
 fn the_encoding_gap_of_take_controls_is_closed_by_the_flag() {
     for reset in [false, true] {
@@ -1014,13 +1155,25 @@ fn the_encoding_gap_of_take_controls_is_closed_by_the_flag() {
             true => removing.multi_take.reset(),
         });
         states.multi_take.gap.reached.wait();
-        let conn = states.hub.join(viewer());
-        let first = take_events(&states.drain(&conn, MULTI_TAKE));
+        let mut viewer = states.join();
+        let first = take_events(&states.drain(&mut viewer, MULTI_TAKE));
         assert_eq!(first, ["reset", "take 1 [1]"]);
         states.multi_take.gap.release.set();
         producer.join().unwrap().unwrap();
-        assert!(conn.entry(MULTI_TAKE).lock().is_full());
-        assert_eq!(take_events(&states.drain(&conn, MULTI_TAKE)), ["reset"]);
+        let Cursor::Takes(tc) = &viewer.cursors[MULTI_TAKE] else {
+            unreachable!()
+        };
+        assert!(
+            take_journal(states.slot(MULTI_TAKE))
+                .journal
+                .lock()
+                .round_seq
+                > tc.seq
+        );
+        assert_eq!(
+            take_events(&states.drain(&mut viewer, MULTI_TAKE)),
+            ["reset"]
+        );
     }
 }
 
@@ -1044,8 +1197,8 @@ fn apply_vec(list: &mut Vec<u8>, message: &[u8]) {
     }
 }
 
-/// A passive client that keeps up gets the item messages of a list and a
-/// map, not the whole collections.
+/// A passive client that keeps up gets the item messages of a list and a map,
+/// not the whole collections.
 #[test]
 fn item_changes_of_collections_are_queued() {
     use crate::protocol::collections::{MapHeader, VecHeader};
@@ -1054,8 +1207,8 @@ fn item_changes_of_collections_are_queued() {
         .list
         .set((0..4).map(|v| Bytes::from(vec![v])).collect())
         .unwrap();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     states.list.append_item(Bytes::from_static(&[9])).unwrap();
     states
         .list
@@ -1071,7 +1224,7 @@ fn item_changes_of_collections_are_queued() {
         .set_item(Bytes::from_static(&[1]), Bytes::from_static(&[2]))
         .unwrap();
     states.map.remove_item(&Bytes::from_static(&[1])).unwrap();
-    let units = states.drain(&conn, LIST);
+    let units = states.drain(&mut viewer, LIST);
     let headers = units
         .iter()
         .flatten()
@@ -1086,7 +1239,7 @@ fn item_changes_of_collections_are_queued() {
             ServerHeader::ValueVec(_, _, VecHeader::Remove(2), _),
         ]
     ));
-    let units = states.drain(&conn, MAP);
+    let units = states.drain(&mut viewer, MAP);
     let headers = units
         .iter()
         .flatten()
@@ -1106,18 +1259,25 @@ fn item_changes_of_collections_are_queued() {
 #[test]
 fn a_whole_set_or_an_overflow_of_a_list_gives_a_snapshot() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
-    for v in 0..=UPDATE_QUEUE_LIMIT as u8 {
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
+    for v in 0..=ITEM_QUEUE_LIMIT as u8 {
         states.list.append_item(Bytes::from(vec![v])).unwrap();
     }
-    assert!(conn.entry(LIST).lock().is_full());
-    states.catch_up(&conn);
+    assert!(whole_needs_snapshot(&states, &viewer, LIST));
+    states.catch_up(&mut viewer);
     states.list.append_item(Bytes::from_static(&[1])).unwrap();
-    assert!(!conn.entry(LIST).lock().is_full());
+    assert!(!whole_needs_snapshot(&states, &viewer, LIST));
     states.list.set(vec![Bytes::from_static(&[2])]).unwrap();
-    assert!(conn.entry(LIST).lock().is_full());
-    assert_eq!(conn.entry(LIST).lock().queued(), 0);
+    assert!(whole_needs_snapshot(&states, &viewer, LIST));
+    assert_eq!(
+        whole_journal(states.slot(LIST))
+            .journal
+            .lock()
+            .updates
+            .len(),
+        0
+    );
 }
 
 /// Inserts and removals reach a passive client in the list's order, while
@@ -1125,8 +1285,8 @@ fn a_whole_set_or_an_overflow_of_a_list_gives_a_snapshot() {
 #[test]
 fn inserts_and_removals_keep_the_lists_order() {
     let states = Arc::new(States::new());
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     let mut list = Vec::new();
     let producers = (0..2u8)
         .map(|thread| {
@@ -1147,7 +1307,7 @@ fn inserts_and_removals_keep_the_lists_order() {
     let mut done = false;
     while !done {
         done = producers.iter().all(std::thread::JoinHandle::is_finished);
-        for unit in states.drain(&conn, LIST) {
+        for unit in states.drain(&mut viewer, LIST) {
             for (message, _) in &unit {
                 apply_vec(&mut list, message);
             }
@@ -1156,7 +1316,7 @@ fn inserts_and_removals_keep_the_lists_order() {
     for producer in producers {
         producer.join().unwrap();
     }
-    for unit in states.drain(&conn, LIST) {
+    for unit in states.drain(&mut viewer, LIST) {
         for (message, _) in &unit {
             apply_vec(&mut list, message);
         }

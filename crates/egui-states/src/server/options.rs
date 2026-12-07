@@ -86,9 +86,10 @@ pub struct ServerOptions {
     /// that asks for the passive role as `CloseReason::Full`.
     ///
     /// A passive client watches: it receives every state as the server
-    /// holds it, while its writes change nothing. Each one has a thread of
-    /// its own, so a slow viewer slows nobody else; it gets every change
-    /// when its link is fast enough and the newest state otherwise.
+    /// holds it, while its writes change nothing. Passive connections run on
+    /// a dedicated runtime separate from the active client's, so a slow
+    /// viewer slows nobody else; it gets every change when its link is fast
+    /// enough and converges to the newest state otherwise.
     pub max_passive_clients: usize,
     /// How long a connect-request callback may take to decide on a client,
     /// counted from the client's handshake. Default 5 s.

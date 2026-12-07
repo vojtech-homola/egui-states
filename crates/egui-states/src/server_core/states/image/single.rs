@@ -12,8 +12,8 @@ use crate::protocol::{FastVec, TRANSFER_CHUNK_SIZE};
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
 use crate::server_core::passive::{
-    EntryCell, Kind, Mirror, PassiveSync, Turn, Update, active_messages, share, share_parts,
-    take_whole,
+    Cursor, Kind, Mirror, PassiveSync, StateSlot, Turn, Update, active_messages, share,
+    share_parts, take_whole,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
@@ -351,10 +351,11 @@ impl PassiveSync for Image {
         Kind::Whole
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
-            entry,
-            |wait| self.image.try_read_for(wait),
+            slot,
+            cursor,
+            || self.image.try_read(),
             |w| self.sync_messages(w.as_ref()),
             out,
         )

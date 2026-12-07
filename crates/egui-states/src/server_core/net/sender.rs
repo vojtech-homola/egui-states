@@ -4,27 +4,40 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use bytes::Bytes;
 
-use crate::protocol::FastVec;
+use crate::protocol::{FastVec, StackVec};
 use crate::server_core::transfer::Messages;
 
 /// One queued message.
 ///
-/// A message is either built for this queue alone, or frozen into [`Bytes`]
-/// that other holders keep too, so one encoding can be sent to several
-/// connections without a copy.
+/// Flattened directly across inline stack storage, owned heap storage, and
+/// shared [`Bytes`] so the active client's channel stays compact (40 bytes,
+/// one discriminant check) with no nested enum overhead.
 pub(crate) enum SenderData {
-    /// A message only this queue holds.
-    Owned(FastVec<32>),
-    /// A message whose bytes are shared with other holders.
+    /// A small owned message kept inline on the stack.
+    Stack(StackVec<32>),
+    /// An owned heap-allocated message.
+    Heap(Vec<u8>),
+    /// A message whose bytes are shared with passive viewers.
     Shared(Bytes),
 }
 
 impl SenderData {
+    /// The bytes of this message as a slice.
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(data) => data.as_slice(),
+            Self::Heap(data) => data.as_slice(),
+            Self::Shared(data) => data.as_ref(),
+        }
+    }
+
     /// The length of the message in bytes.
     #[inline]
     pub(crate) fn len(&self) -> usize {
         match self {
-            Self::Owned(data) => data.len(),
+            Self::Stack(data) => data.len(),
+            Self::Heap(data) => data.len(),
             Self::Shared(data) => data.len(),
         }
     }
@@ -33,7 +46,8 @@ impl SenderData {
     #[inline]
     pub(crate) fn into_bytes(self) -> Bytes {
         match self {
-            Self::Owned(data) => data.into_bytes(),
+            Self::Stack(data) => Bytes::from_owner(data),
+            Self::Heap(data) => Bytes::from_owner(data),
             Self::Shared(data) => data,
         }
     }
@@ -41,38 +55,34 @@ impl SenderData {
     /// A copy of the message's bytes.
     #[cfg(test)]
     pub(crate) fn to_vec(&self) -> Vec<u8> {
-        match self {
-            Self::Owned(FastVec::Heap(data)) => data.clone(),
-            Self::Owned(FastVec::Stack(data)) => data.as_ref().to_vec(),
-            Self::Shared(data) => data.to_vec(),
-        }
+        self.as_slice().to_vec()
     }
 
     /// Appends `other` to this message, for merging small messages into one
     /// frame.
     ///
     /// A shared message is never written to: it is first copied into a new
-    /// owned buffer that also holds `other`.
+    /// owned heap buffer that also holds `other`.
     pub(crate) fn extend_from(&mut self, other: &SenderData) {
+        let other = other.as_slice();
         match self {
-            Self::Owned(data) => match other {
-                Self::Owned(other) => data.extend_from_data(other),
-                Self::Shared(other) => data.extend_from_slice(other),
-            },
+            Self::Heap(vec) => vec.extend_from_slice(other),
+            Self::Stack(stack) => {
+                let mut owned = FastVec::Stack(std::mem::replace(
+                    stack,
+                    match FastVec::<32>::new() {
+                        FastVec::Stack(empty) => empty,
+                        FastVec::Heap(_) => unreachable!(),
+                    },
+                ));
+                owned.extend_from_slice(other);
+                *self = Self::from(owned);
+            }
             Self::Shared(shared) => {
                 let mut data = Vec::with_capacity(shared.len() + other.len());
                 data.extend_from_slice(shared);
-                match other {
-                    Self::Owned(other) => {
-                        let mut owned = FastVec::Heap(data);
-                        owned.extend_from_data(other);
-                        *self = Self::Owned(owned);
-                    }
-                    Self::Shared(other) => {
-                        data.extend_from_slice(other);
-                        *self = Self::Owned(FastVec::Heap(data));
-                    }
-                }
+                data.extend_from_slice(other);
+                *self = Self::Heap(data);
             }
         }
     }
@@ -90,7 +100,10 @@ pub(crate) fn plain(messages: &Messages) -> Vec<(Vec<u8>, bool)> {
 impl From<FastVec<32>> for SenderData {
     #[inline]
     fn from(data: FastVec<32>) -> Self {
-        Self::Owned(data)
+        match data {
+            FastVec::Stack(stack) => Self::Stack(stack),
+            FastVec::Heap(vec) => Self::Heap(vec),
+        }
     }
 }
 
@@ -223,11 +236,11 @@ mod tests {
         fn message(&mut self, bytes: &[u8]) -> SenderData {
             match self.next(3) {
                 0 if bytes.len() <= 32 => {
-                    let mut data = FastVec::new();
+                    let mut data = FastVec::<32>::new();
                     data.try_extend(bytes).unwrap();
-                    SenderData::Owned(data)
+                    SenderData::from(data)
                 }
-                1 => SenderData::Owned(FastVec::Heap(bytes.to_vec())),
+                1 => SenderData::Heap(bytes.to_vec()),
                 _ => SenderData::Shared(Bytes::copy_from_slice(bytes)),
             }
         }
@@ -244,7 +257,7 @@ mod tests {
             let mut data = random.message(&first);
             let first_shared = match &data {
                 SenderData::Shared(bytes) => Some(bytes.clone()),
-                SenderData::Owned(_) => None,
+                SenderData::Stack(_) | SenderData::Heap(_) => None,
             };
             let mut model = first.clone();
             let mut others = Vec::new();

@@ -8,7 +8,7 @@ use crate::event::Event;
 use crate::protocol::{ServerHeader, check_value_size};
 use crate::server_core::net::sender::{MessageSender, SenderData};
 use crate::server_core::passive::{
-    EntryCell, Kind, Mirror, PassiveSync, Turn, share, take_takes, take_whole_captured,
+    Cursor, Kind, Mirror, PassiveSync, StateSlot, Turn, share, take_takes, take_whole_captured,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::signals::SignalsManager;
@@ -182,15 +182,14 @@ impl ValueCore {
 
 impl PassiveSync for ValueCore {
     fn kind(&self) -> Kind {
-        Kind::Whole
+        Kind::Snapshot
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
-        // The value is cloned under its lock and encoded after it, so a
-        // set waits for no encoding of a passive client.
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         take_whole_captured(
-            entry,
-            |wait| self.value.try_read_for(wait),
+            slot,
+            cursor,
+            || self.value.try_read(),
             |w| w.value.clone(),
             |value| self.sync_messages(&value),
             out,
@@ -322,10 +321,11 @@ impl PassiveSync for ValueTakeCore {
         Kind::Takes
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         take_takes(
-            entry,
-            |_| Some(()),
+            slot,
+            cursor,
+            || Some(()),
             |_| Ok((Vec::new(), Vec::new())),
             |_, _| Ok(Vec::new()),
             true,
@@ -411,8 +411,8 @@ impl ValueStaticCore {
             let mut w = self.value.write();
 
             *w = value;
-            self.mirror.full();
             self.sender.send(message);
+            self.mirror.full();
         } else {
             let mut w = self.value.write();
             *w = value;
@@ -438,14 +438,14 @@ impl ValueStaticCore {
 
 impl PassiveSync for ValueStaticCore {
     fn kind(&self) -> Kind {
-        Kind::Whole
+        Kind::Snapshot
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
-        // Cloned under the lock and encoded after it, as for a value.
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         take_whole_captured(
-            entry,
-            |wait| self.value.try_read_for(wait),
+            slot,
+            cursor,
+            || self.value.try_read(),
             |w| Bytes::clone(w),
             |value| self.sync_messages(&value),
             out,

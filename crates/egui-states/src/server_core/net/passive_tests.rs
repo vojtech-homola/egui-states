@@ -157,7 +157,8 @@ struct PassiveServer {
     signals: SignalsManager,
     recorded: Recorded,
     stop_recording: Arc<AtomicBool>,
-    handle: JoinHandle<(MessageReceiver, Vec<std::thread::JoinHandle<()>>)>,
+    handle: JoinHandle<MessageReceiver>,
+    passive_rt: tokio::runtime::Runtime,
     /// The mirrored states; the hub refers to them weakly.
     _states: Vec<Mirrored>,
 }
@@ -187,6 +188,12 @@ impl PassiveServer {
         let stop_recording = Arc::new(AtomicBool::new(false));
         let recorded = Recorded::start(&signals, stop_recording.clone());
         let stop_event = Event::new();
+        let passive_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let passive_handle = passive_rt.handle().clone();
         let handle = tokio::spawn(run(
             listener,
             rx,
@@ -211,6 +218,7 @@ impl PassiveServer {
                 low_priority: false,
                 passives: Some(hub.clone()),
                 max_passive,
+                passive_runtime: Some(passive_handle),
                 faults: faults.clone(),
             },
         ));
@@ -223,6 +231,7 @@ impl PassiveServer {
             recorded,
             stop_recording,
             handle,
+            passive_rt,
             _states: states,
         };
         (server, connector)
@@ -247,16 +256,17 @@ impl PassiveServer {
         start.elapsed()
     }
 
-    /// Waits for the run loop and joins the passive threads, as the server
-    /// thread does.
+    /// Waits for the run loop and its passive tasks to stop.
     async fn finish_stop(self) {
-        let (_, threads) = tokio::time::timeout(Duration::from_secs(10), self.handle)
+        let _rx = tokio::time::timeout(Duration::from_secs(10), self.handle)
             .await
             .expect("the server did not stop")
             .unwrap();
-        for thread in threads {
-            report_join(thread, &self.signals);
-        }
+        let passive_rt = self.passive_rt;
+        let _ = tokio::task::spawn_blocking(move || {
+            passive_rt.shutdown_timeout(Duration::from_secs(1));
+        })
+        .await;
         // The callbacks queued before the stop returned reach the recorder.
         tokio::time::sleep(Duration::from_millis(100)).await;
         self.stop_recording.store(true, Ordering::Release);

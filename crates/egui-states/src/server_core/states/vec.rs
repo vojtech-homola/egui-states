@@ -8,7 +8,7 @@ use crate::protocol::collections::{VecHeader, serialize_replacement};
 use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
 use crate::server_core::net::sender::MessageSender;
 use crate::server_core::passive::{
-    EntryCell, Item, Kind, Mirror, PassiveSync, Turn, copy_item, take_whole_captured,
+    Cursor, Item, Kind, Mirror, PassiveSync, StateSlot, Turn, copy_item, take_whole_captured,
 };
 use crate::server_core::server::SyncTrait;
 
@@ -313,12 +313,13 @@ impl PassiveSync for ValueList {
         Kind::Whole
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         // The items are cloned under the lock, which only counts up their
         // references, and encoded after it.
         take_whole_captured(
-            entry,
-            |wait| self.list.try_read_for(wait),
+            slot,
+            cursor,
+            || self.list.try_read(),
             |r| Vec::<Bytes>::clone(r),
             |list| {
                 let messages = self.serialize_all(&list).map_err(|_| ())?;

@@ -601,7 +601,6 @@ impl Server {
                 let low_priority = self.low_priority;
                 let passives = self.hub.clone();
                 let max_passive = self.config.admission.max_passive;
-                let thread_signals = self.signals.clone();
                 #[cfg(feature = "tls")]
                 let tls = self.config.tls.as_ref().map(|tls| tls.acceptor.clone());
 
@@ -616,10 +615,26 @@ impl Server {
                     origins: self.config.origins.clone(),
                 };
 
+                let passive_rt = if max_passive > 0 {
+                    Some(
+                        Builder::new_multi_thread()
+                            .thread_name("StatesPassive")
+                            .enable_time()
+                            .worker_threads(1)
+                            .build()
+                            .map_err(|_| {
+                                StartError::Io("Failed to create passive runtime".to_string())
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                let passive_handle = passive_rt.as_ref().map(|rt| rt.handle().clone());
+
                 let server_thread = thread::Builder::new().name("StatesServer".to_string());
                 stop_event.clear();
                 let thread_handle_res = server_thread.spawn(move || {
-                    let outcome = runtime.block_on(async move {
+                    let rx = runtime.block_on(async move {
                         let session = session::Session {
                             sender,
                             connected,
@@ -634,6 +649,7 @@ impl Server {
                             low_priority,
                             passives,
                             max_passive,
+                            passive_runtime: passive_handle,
                             #[cfg(test)]
                             faults: Default::default(),
                         };
@@ -643,12 +659,11 @@ impl Server {
                         session::run(listener, rx, stop_event, handshake, web, session).await
                     });
                     // The sockets of passive clients stay registered with this
-                    // runtime; shutting it down makes the I/O of one that did
-                    // not end in time fail, so its thread ends too.
-                    let (rx, threads) = outcome;
+                    // runtime; shutting it down makes any stuck passive I/O
+                    // fail before the passive runtime shuts down.
                     runtime.shutdown_timeout(Duration::from_secs(1));
-                    for thread in threads {
-                        session::report_join(thread, &thread_signals);
+                    if let Some(passive_rt) = passive_rt {
+                        passive_rt.shutdown_timeout(Duration::from_secs(1));
                     }
                     rx
                 });

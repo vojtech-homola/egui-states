@@ -1,7 +1,8 @@
-//! Marking and taking of passive entries, without sockets: a test hub
-//! registers connections and takes their entries as their threads would.
+//! Marking and taking of passive slots, without sockets: a test hub registers
+//! connections and advances their per-connection cursors as their tasks would.
 
 use std::collections::HashMap;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use super::*;
 use crate::protocol::ServerHeader;
 use crate::protocol::data::{DataType, MultiDataHeader};
 use crate::protocol::image::{ImageMultiHeader, ImageType};
-use crate::server_core::net::sender::MessageSender;
+use crate::server_core::net::sender::{MessageSender, SenderData};
 use crate::server_core::signals::SignalsManager;
 use crate::server_core::states::data::{Data, DataMulti, u16_slice};
 use crate::server_core::states::data_take::{DataMultiTake, DataTake};
@@ -32,6 +33,18 @@ fn viewer() -> ClientInfo {
         crate::protocol::Role::Passive,
         String::new(),
     )
+}
+
+/// A passive connection paired with its private per-state cursors.
+struct TestViewer {
+    conn: Arc<PassiveConn>,
+    cursors: Vec<Cursor>,
+}
+
+impl TestViewer {
+    fn is_dirty(&self, states: &States, index: usize) -> bool {
+        self.cursors[index].is_dirty(states.slot(index))
+    }
 }
 
 /// A change of the state at the index, made with a byte.
@@ -167,22 +180,51 @@ impl States {
         }
     }
 
+    fn join(&self) -> TestViewer {
+        let conn = self.hub.join(viewer());
+        let cursors = self
+            .hub
+            .states()
+            .iter()
+            .map(|s| Cursor::new(s.kind))
+            .collect();
+        TestViewer { conn, cursors }
+    }
+
+    fn leave(&self, viewer: &TestViewer) {
+        self.hub.leave(&viewer.conn);
+    }
+
     fn state(&self, index: usize) -> Arc<dyn PassiveSync> {
         self.hub.states()[index].state().unwrap()
     }
 
-    /// One unit of `index` for `conn`, and whether more is owed.
-    fn take(&self, conn: &PassiveConn, index: usize) -> (Frames, bool) {
+    fn slot(&self, index: usize) -> &StateSlot {
+        &self.hub.states()[index].slot
+    }
+
+    /// One unit of `index` for `viewer`, returning the full `Turn` and whether
+    /// more units remain.
+    fn take_turn(&self, viewer: &mut TestViewer, index: usize) -> (Turn, bool) {
         let mut out = Turn::default();
-        let more = self.state(index).take(conn.entry(index), &mut out).unwrap();
+        let more = self
+            .state(index)
+            .take(self.slot(index), &mut viewer.cursors[index], &mut out)
+            .unwrap();
+        (out, more)
+    }
+
+    /// One unit of `index` for `viewer`, and whether more is owed.
+    fn take(&self, viewer: &mut TestViewer, index: usize) -> (Frames, bool) {
+        let (out, more) = self.take_turn(viewer, index);
         (out.messages, more)
     }
 
-    /// Every unit `conn` is owed of `index`, one per call.
-    fn drain(&self, conn: &PassiveConn, index: usize) -> Vec<Frames> {
+    /// Every unit `viewer` is owed of `index`, one per call.
+    fn drain(&self, viewer: &mut TestViewer, index: usize) -> Vec<Frames> {
         let mut units = Vec::new();
         loop {
-            let (out, more) = self.take(conn, index);
+            let (out, more) = self.take(viewer, index);
             if !out.is_empty() {
                 units.push(out);
             }
@@ -192,14 +234,11 @@ impl States {
         }
     }
 
-    /// Takes everything `conn` is owed and clears its dirty bits, as its
-    /// thread does once it has caught up.
-    fn catch_up(&self, conn: &PassiveConn) {
-        for index in 0..conn.len() {
-            conn.clear_dirty(index);
-            self.drain(conn, index);
+    /// Takes everything `viewer` is owed, as its task does once it has caught up.
+    fn catch_up(&self, viewer: &mut TestViewer) {
+        for index in 0..viewer.cursors.len() {
+            self.drain(viewer, index);
         }
-        while conn.woken().now_or_never().is_some() {}
     }
 }
 
@@ -224,15 +263,14 @@ fn header(message: &[u8]) -> ServerHeader {
         .0
 }
 
-/// A change gives the entry work and sets the dirty bit and wakes the
-/// thread once; a second change before the thread took the entry does not
-/// wake it again. Taking the entry clears it and ends on the newest
-/// content, as a newly joined connection gets it; a later change gives it
-/// work again. The same for every state kind.
+/// A change makes the cursor dirty and wakes a waiting task once; a second
+/// change before another task sleeps does not wake again. Draining catches the
+/// cursor up to the newest content (matching a fresh viewer), and a later
+/// change makes it dirty again. The same for every state kind.
 #[test]
-fn a_change_flags_the_entry_and_wakes_once() {
+fn a_change_flags_the_slot_and_wakes_once() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
+    let mut viewer = states.join();
     let changes: [Change<'_>; 10] = [
         (
             VALUE,
@@ -297,26 +335,32 @@ fn a_change_flags_the_entry_and_wakes_once() {
         ),
     ];
     // A new connection is owed everything.
-    for index in 0..conn.len() {
-        assert!(conn.is_dirty(index));
-        assert!(conn.entry(index).lock().has_work());
+    for index in 0..viewer.cursors.len() {
+        assert!(viewer.is_dirty(&states, index));
     }
-    states.catch_up(&conn);
+    states.catch_up(&mut viewer);
 
     for (index, change) in &changes {
         let index = *index;
-        change(1);
-        assert!(conn.is_dirty(index), "state {index}");
-        assert!(conn.entry(index).lock().has_work(), "state {index}");
-        assert!(conn.woken().now_or_never().is_some(), "state {index}");
-        change(2);
-        assert!(conn.woken().now_or_never().is_none(), "state {index}");
+        let mut notified = pin!(states.hub.wake.notified());
+        notified.as_mut().enable();
+        states.hub.waiters.fetch_add(1, Ordering::SeqCst);
 
-        assert!(conn.clear_dirty(index));
-        let mut units = states.drain(&conn, index);
-        assert!(!conn.entry(index).lock().has_work(), "state {index}");
-        let fresh = states.hub.join(viewer());
-        let mut expected = states.drain(&fresh, index);
+        change(1);
+        assert!(viewer.is_dirty(&states, index), "state {index}");
+        assert!(notified.as_mut().now_or_never().is_some(), "state {index}");
+        assert_eq!(states.hub.waiters.load(Ordering::Acquire), 0);
+
+        // Second change without a registered waiter does not fire wake again.
+        let mut second = pin!(states.hub.wake.notified());
+        second.as_mut().enable();
+        change(2);
+        assert!(second.as_mut().now_or_never().is_none(), "state {index}");
+
+        let mut units = states.drain(&mut viewer, index);
+        assert!(!viewer.is_dirty(&states, index), "state {index}");
+        let mut fresh = states.join();
+        let mut expected = states.drain(&mut fresh, index);
         if index == IMAGES || index == MULTI || index == MULTI_TAKE {
             // Only the changed key is owed, not the reset before it.
             expected.remove(0);
@@ -332,39 +376,42 @@ fn a_change_flags_the_entry_and_wakes_once() {
         } else {
             assert_eq!(bytes(&units), bytes(&expected), "state {index}");
         }
-        states.hub.leave(&fresh);
+        states.leave(&fresh);
 
+        let mut third = pin!(states.hub.wake.notified());
+        third.as_mut().enable();
+        states.hub.waiters.fetch_add(1, Ordering::SeqCst);
         change(3);
-        assert!(conn.is_dirty(index), "state {index}");
-        assert!(conn.woken().now_or_never().is_some(), "state {index}");
-        states.catch_up(&conn);
+        assert!(viewer.is_dirty(&states, index), "state {index}");
+        assert!(third.as_mut().now_or_never().is_some(), "state {index}");
+        states.catch_up(&mut viewer);
     }
 }
 
-/// A value take keeps nothing: a new round is empty and clears the entry;
+/// A value take keeps nothing: a new round is empty and catches the cursor up;
 /// later takes are queued and all sent in one turn.
 #[test]
 fn a_value_take_round_is_empty_and_its_takes_are_queued() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    let (out, more) = states.take(&conn, TAKE);
+    let mut viewer = states.join();
+    let (out, more) = states.take(&mut viewer, TAKE);
     assert!(out.is_empty() && !more);
-    assert!(!conn.entry(TAKE).lock().has_work());
+    assert!(!viewer.is_dirty(&states, TAKE));
     states.take.set(Bytes::from_static(&[1]), false).unwrap();
     states.take.set(Bytes::from_static(&[2]), true).unwrap();
-    assert!(!conn.entry(TAKE).lock().is_full());
-    let (out, more) = states.take(&conn, TAKE);
+    let (out, more) = states.take(&mut viewer, TAKE);
     assert_eq!(out.len(), 2);
     assert!(!more);
+    assert!(!viewer.is_dirty(&states, TAKE));
 }
 
-/// Uncached and cached takes and removals reach a passive client through
-/// the queue, without a new round.
+/// Uncached and cached takes and removals reach a passive client through the
+/// shared journal, without starting a new cache round.
 #[test]
 fn takes_and_removals_are_queued_without_a_new_round() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     let slice = [7];
     let data = || crate::server_core::states::data::DataSlice {
         bytes: &slice,
@@ -379,14 +426,20 @@ fn takes_and_removals_are_queued_without_a_new_round() {
     states.data_take.set(data(), false, true, false).unwrap();
     states.multi_take.remove_index(1).unwrap();
     for index in [DATA_TAKE, MULTI_TAKE] {
-        let entry = conn.entry(index).lock();
-        assert!(!entry.is_full(), "state {index}");
-        assert_eq!(entry.queued(), 2, "state {index}");
+        let slot::SlotInner::Takes(t) = &states.slot(index).inner else {
+            unreachable!()
+        };
+        let Cursor::Takes(tc) = &viewer.cursors[index] else {
+            unreachable!()
+        };
+        let j = t.journal.lock();
+        assert!(tc.seq >= j.round_seq, "state {index} triggered a new round");
+        assert_eq!(j.queue.len(), 2, "state {index}");
     }
 }
 
-/// A client write that "the server wins" drops is not stored, so it does
-/// not flag; one that is stored does.
+/// A client write that "the server wins" drops is not stored, so it does not
+/// advance the slot; one that is stored does.
 #[test]
 fn a_dropped_client_write_does_not_flag() {
     use crate::server_core::server::Acknowledge;
@@ -405,27 +458,26 @@ fn a_dropped_client_write_does_not_flag() {
         Mirror::new(0, Some(hub.clone())),
     );
     hub.install(&[(value.clone(), Class::Small)]);
-    let conn = hub.join(viewer());
-    value.take(conn.entry(0), &mut Turn::default()).unwrap();
+    let _conn = hub.join(viewer());
+    let slot = &hub.states()[0].slot;
+    let mut cursor = Cursor::new(Kind::Snapshot);
+    value.take(slot, &mut cursor, &mut Turn::default()).unwrap();
     // The server's set waits for the client's acknowledgement.
     crate::server_core::server::SyncTrait::sync(&*value).unwrap();
     value.acknowledge();
     value.set(Bytes::from_static(&[1]), false).unwrap();
-    value.take(conn.entry(0), &mut Turn::default()).unwrap();
-    assert!(!conn.entry(0).lock().has_work());
+    value.take(slot, &mut cursor, &mut Turn::default()).unwrap();
+    assert!(!cursor.is_dirty(slot));
 
     value
         .update_value(1, false, Bytes::from_static(&[2]))
         .unwrap();
-    assert!(!conn.entry(0).lock().has_work(), "a dropped write flagged");
+    assert!(!cursor.is_dirty(slot), "a dropped write flagged");
     value.acknowledge();
     value
         .update_value(1, false, Bytes::from_static(&[3]))
         .unwrap();
-    assert!(
-        conn.entry(0).lock().has_work(),
-        "a stored write did not flag"
-    );
+    assert!(cursor.is_dirty(slot), "a stored write did not flag");
 }
 
 /// A captured snapshot is encoded after the storage lock is released: the
@@ -433,11 +485,13 @@ fn a_dropped_client_write_does_not_flag() {
 #[test]
 fn a_captured_snapshot_is_encoded_after_the_storage_lock() {
     let storage = parking_lot::RwLock::new(Bytes::from_static(&[1]));
-    let cell = EntryCell::new(Kind::Whole);
+    let slot = StateSlot::new(Kind::Whole);
+    let mut cursor = Cursor::new(Kind::Whole);
     let mut out = Turn::default();
     take_whole_captured(
-        &cell,
-        |wait| storage.try_read_for(wait),
+        &slot,
+        &mut cursor,
+        || storage.try_read(),
         |value| Bytes::clone(value),
         |value| {
             assert!(storage.try_write().is_some(), "the storage is still locked");
@@ -447,50 +501,77 @@ fn a_captured_snapshot_is_encoded_after_the_storage_lock() {
     )
     .unwrap();
     assert_eq!(out.snapshots, 1);
-    assert!(!cell.lock().is_full());
+    assert!(!cursor.is_dirty(&slot));
 }
 
-/// A change that would leave an entry waiting for a snapshot as it is does
-/// not take the entry's lock: a producer never waits for a passive thread
-/// that holds it.
+/// Producers never lock `Hub::conns`, snapshot-only producers (`Value`,
+/// `ValueStatic`) never lock the snapshot cache, and item-burst producers
+/// (`VecState`, `MapState`) never lock the journal once in burst mode.
 #[test]
-fn a_mark_on_an_entry_waiting_for_a_snapshot_needs_no_lock() {
+fn producers_never_wait_for_hub_conns_or_snapshot_cache() {
     let states = Arc::new(States::new());
-    states.data.set(u16_slice(&[]), false).unwrap();
-    states.multi.set(1, u16_slice(&[]), false).unwrap();
-    let conn = states.hub.join(viewer());
-    // A new connection waits for a snapshot of every state.
-    let held = [DATA, MULTI, LIST, MAP].map(|index| conn.entry(index).lock());
+    let _viewer = states.join();
+    // Put LIST and MAP into item-burst mode.
+    for v in 0..=ITEM_QUEUE_LIMIT as u8 {
+        states.list.append_item(Bytes::from(vec![v])).unwrap();
+        states
+            .map
+            .set_item(Bytes::from(vec![v]), Bytes::from(vec![v]))
+            .unwrap();
+    }
+
+    // Hold Hub::conns write lock, snapshot caches for VALUE/STATIC, and
+    // whole journals for LIST/MAP simultaneously.
+    let conns_guard = states.hub.conns.write();
+    let slot::SlotInner::Snapshot(val_slot) = &states.slot(VALUE).inner else {
+        unreachable!()
+    };
+    let slot::SlotInner::Snapshot(static_slot) = &states.slot(STATIC).inner else {
+        unreachable!()
+    };
+    let slot::SlotInner::Whole(list_slot) = &states.slot(LIST).inner else {
+        unreachable!()
+    };
+    let slot::SlotInner::Whole(map_slot) = &states.slot(MAP).inner else {
+        unreachable!()
+    };
+    let _g1 = val_slot.cache.lock();
+    let _g2 = static_slot.cache.lock();
+    let _g3 = list_slot.journal.lock();
+    let _g4 = map_slot.journal.lock();
+
     let producer = {
         let states = states.clone();
         std::thread::spawn(move || {
-            states.data.add(u16_slice(&[1]), false).unwrap();
-            states.multi.add(1, u16_slice(&[1]), false).unwrap();
-            states.list.append_item(Bytes::from_static(&[1])).unwrap();
+            states.value.set(Bytes::from_static(&[1]), false).unwrap();
+            states.statics.set(Bytes::from_static(&[2])).unwrap();
+            states.data.set(u16_slice(&[1]), false).unwrap();
+            states.multi.set(1, u16_slice(&[1]), false).unwrap();
+            states.list.append_item(Bytes::from_static(&[9])).unwrap();
             states
                 .map
-                .set_item(Bytes::from_static(&[1]), Bytes::from_static(&[1]))
+                .set_item(Bytes::from_static(&[9]), Bytes::from_static(&[9]))
                 .unwrap();
         })
     };
     let deadline = Instant::now() + Duration::from_secs(2);
     while !producer.is_finished() {
-        assert!(Instant::now() < deadline, "a producer waited for an entry");
+        assert!(
+            Instant::now() < deadline,
+            "a producer waited for Hub::conns or a held cache/burst mutex"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     producer.join().unwrap();
-    drop(held);
-    for index in [DATA, MULTI, LIST, MAP] {
-        assert!(conn.entry(index).lock().is_full(), "state {index}");
-    }
+    drop(conns_guard);
 }
 
-/// A change of one key flags only that key; a removed key is sent as its
+/// A change of one key delivers only that key; a removed key is sent as its
 /// removal.
 #[test]
 fn keyed_states_flag_only_the_changed_key() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
+    let mut viewer = states.join();
     for key in 0..4 {
         states
             .multi
@@ -501,15 +582,13 @@ fn keyed_states_flag_only_the_changed_key() {
             .set_image(key, image(key as u8), None, false)
             .unwrap();
     }
-    states.catch_up(&conn);
+    states.catch_up(&mut viewer);
 
     states.multi.add(2, u16_slice(&[9]), false).unwrap();
     states.multi.remove_index(3).unwrap();
     states.images.remove_index(1).unwrap();
-    assert_eq!(conn.entry(MULTI).lock().flagged_keys(), [2, 3]);
-    assert_eq!(conn.entry(IMAGES).lock().flagged_keys(), [1]);
 
-    let units = states.drain(&conn, MULTI);
+    let units = states.drain(&mut viewer, MULTI);
     assert_eq!(units.len(), 2);
     assert!(matches!(
         header(&units[0][0].0),
@@ -519,7 +598,8 @@ fn keyed_states_flag_only_the_changed_key() {
         header(&units[1][0].0),
         ServerHeader::MultiData(18, MultiDataHeader::Remove(3))
     ));
-    let units = states.drain(&conn, IMAGES);
+    let units = states.drain(&mut viewer, IMAGES);
+    assert_eq!(units.len(), 1);
     assert!(matches!(
         header(&units[0][0].0),
         ServerHeader::ImageMulti(16, ImageMultiHeader::Remove(1))
@@ -541,10 +621,10 @@ fn key_of(message: &[u8]) -> Option<u32> {
     }
 }
 
-/// A keyed entry that asks for everything yields the reset alone, then one
-/// key per call, in the order of the active synchronization. A key removed
-/// before its turn is sent as its removal, a key added after the reset once,
-/// and a reset in between starts over with a reset.
+/// A keyed snapshot yields the reset alone, then one key per call, in the order
+/// of the active synchronization. A key removed before its turn is sent as its
+/// removal, a key added after the reset once, and a reset in between starts
+/// over with a reset.
 #[test]
 fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
     let states = States::new();
@@ -554,8 +634,8 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
             .set_image(key, image(key as u8), None, false)
             .unwrap();
     }
-    let conn = states.hub.join(viewer());
-    let (reset, more) = states.take(&conn, IMAGES);
+    let mut viewer = states.join();
+    let (reset, more) = states.take(&mut viewer, IMAGES);
     assert!(more);
     assert_eq!(reset.len(), 1);
     assert!(matches!(
@@ -563,12 +643,16 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
         ServerHeader::ImageMulti(16, ImageMultiHeader::Reset)
     ));
     // The image collection's synchronization sends its keys ascending.
-    assert_eq!(conn.entry(IMAGES).lock().flagged_keys(), [1, 3, 5]);
+    let Cursor::Keyed(kc) = &viewer.cursors[IMAGES] else {
+        unreachable!()
+    };
+    let queued: Vec<u32> = kc.pending.iter().map(|&(k, _, _)| k).collect();
+    assert_eq!(queued, [1, 3, 5]);
 
     states.images.remove_index(3).unwrap();
     states.images.set_image(9, image(9), None, false).unwrap();
     let keys = states
-        .drain(&conn, IMAGES)
+        .drain(&mut viewer, IMAGES)
         .iter()
         .map(|unit| {
             let (message, _) = &unit[0];
@@ -585,14 +669,14 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
     states.images.reset_images().unwrap();
     states.images.set_image(2, image(2), None, false).unwrap();
     states.images.set_image(4, image(4), None, false).unwrap();
-    let (first, _) = states.take(&conn, IMAGES);
+    let (first, _) = states.take(&mut viewer, IMAGES);
     assert!(matches!(
         header(&first[0].0),
         ServerHeader::ImageMulti(16, ImageMultiHeader::Reset)
     ));
     states.images.reset_images().unwrap();
     states.images.set_image(7, image(7), None, false).unwrap();
-    let units = states.drain(&conn, IMAGES);
+    let units = states.drain(&mut viewer, IMAGES);
     assert!(matches!(
         header(&units[0][0].0),
         ServerHeader::ImageMulti(16, ImageMultiHeader::Reset)
@@ -610,9 +694,9 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
     for key in [8, 2, 6] {
         states.multi.set(key, u16_slice(&[1]), false).unwrap();
     }
-    let fresh = states.hub.join(viewer());
+    let mut fresh = states.join();
     let order = states
-        .drain(&fresh, MULTI)
+        .drain(&mut fresh, MULTI)
         .iter()
         .skip(1)
         .map(|unit| key_of(&unit[0].0).unwrap())
@@ -641,15 +725,14 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
     assert_eq!(order, sync_order);
 }
 
-/// A sliding window of keys does not leave a slow passive a key to resend
-/// for every key ever set: the entry stays within twice the keys of the
-/// state plus the slack, and catches up with one reset and the present
-/// keys.
+/// A sliding window of keys does not leave the shared journal or a slow passive
+/// tracking every key ever set: the journal stays within twice the keys of the
+/// state plus the slack, and catches up with one reset and the present keys.
 #[test]
 fn key_churn_is_bounded_and_ends_equal_to_the_server() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    states.catch_up(&conn);
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
     // The state holds 11 keys between a set and the removal after it.
     let bound = 2 * 11 + KEY_SLACK;
     for k in 0..100_000u32 {
@@ -660,25 +743,28 @@ fn key_churn_is_bounded_and_ends_equal_to_the_server() {
             states.images.remove_index(k - 10).unwrap();
         }
         for index in [MULTI, IMAGES] {
-            assert!(conn.entry(index).lock().flagged_keys().len() <= bound);
+            let slot::SlotInner::Keyed(slot) = &states.slot(index).inner else {
+                unreachable!()
+            };
+            assert!(slot.journal.lock().keys.len() <= bound);
         }
     }
     for index in [MULTI, IMAGES] {
-        let units = states.drain(&conn, index);
+        let units = states.drain(&mut viewer, index);
         assert!(units.len() <= 1 + bound, "{} units", units.len());
-        let fresh = states.hub.join(viewer());
+        let mut fresh = states.join();
         let mut applied = HashMap::new();
         let mut expected = HashMap::new();
         apply_keyed(&mut applied, &units);
-        apply_keyed(&mut expected, &states.drain(&fresh, index));
-        states.hub.leave(&fresh);
+        apply_keyed(&mut expected, &states.drain(&mut fresh, index));
+        states.leave(&fresh);
         assert_eq!(applied, expected);
         assert_eq!(expected.len(), 10);
     }
 }
 
-/// Applies the messages of a keyed state as a client does: a reset drops
-/// every key, a removal one key, and a set replaces the key's content.
+/// Applies the messages of a keyed state as a client does: a reset drops every
+/// key, a removal one key, and a set replaces the key's content.
 fn apply_keyed(model: &mut HashMap<u32, Vec<u8>>, units: &[Frames]) {
     for (message, _) in units.iter().flatten() {
         match header(message) {
@@ -700,17 +786,22 @@ fn apply_keyed(model: &mut HashMap<u32, Vec<u8>>, units: &[Frames]) {
     }
 }
 
-/// Debug builds catch a storage lock taken while an entry mutex is held.
+/// Debug builds catch a storage lock taken while a slot mutex is held.
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "entry mutex is held")]
-fn a_storage_lock_under_an_entry_lock_is_caught() {
+#[should_panic(expected = "passive slot mutex is held")]
+fn a_storage_lock_under_a_slot_lock_is_caught() {
     let states = States::new();
-    let conn = states.hub.join(viewer());
-    let _held = conn.entry(VALUE).lock();
-    let _ = states
-        .state(DATA)
-        .take(conn.entry(DATA), &mut Turn::default());
+    let mut viewer = states.join();
+    let slot::SlotInner::Snapshot(val_slot) = &states.slot(VALUE).inner else {
+        unreachable!()
+    };
+    let _held = slot::lock_slot(&val_slot.cache);
+    let _ = states.state(DATA).take(
+        states.slot(DATA),
+        &mut viewer.cursors[DATA],
+        &mut Turn::default(),
+    );
 }
 
 /// A deterministic xorshift generator.
@@ -788,10 +879,10 @@ fn apply(applied: &mut Applied, index: usize, unit: &Frames) {
     }
 }
 
-/// Producers change Data, Image, ImageMulti and Value from eight threads
-/// while passive connections join, take what they are owed and leave in a
-/// loop. Nothing deadlocks, and every connection that stays ends with what
-/// the server holds.
+/// Producers change Data, Image, ImageMulti and Value from eight threads while
+/// passive connections join, take what they are owed and leave in a loop.
+/// Nothing deadlocks, and every connection that stays ends with what the server
+/// holds.
 #[test]
 fn producers_and_passives_never_deadlock_and_passives_converge() {
     let (done, finished) = std::sync::mpsc::channel();
@@ -860,27 +951,24 @@ fn stress() {
             let mut random = Random(0x1234_5678 ^ (thread + 1));
             let mut kept = None;
             while running.load(Ordering::Acquire) {
-                let conn = states.hub.join(viewer());
+                let mut viewer = states.join();
                 let mut applied: [Applied; 4] = Default::default();
                 let turns = random.next(50) + 1;
                 for _ in 0..turns {
-                    for (slot, &index) in indices.iter().enumerate() {
-                        if conn.clear_dirty(index) {
-                            let (out, more) = states.take(&conn, index);
+                    for (slot_idx, &index) in indices.iter().enumerate() {
+                        if viewer.is_dirty(&states, index) {
+                            let (out, _) = states.take(&mut viewer, index);
                             if !out.is_empty() {
-                                apply(&mut applied[slot], index, &out);
-                            }
-                            if more {
-                                conn.set_dirty(index);
+                                apply(&mut applied[slot_idx], index, &out);
                             }
                         }
                     }
                 }
                 if random.next(3) == 0 || !running.load(Ordering::Acquire) {
-                    kept = Some((conn, applied));
+                    kept = Some((viewer, applied));
                     break;
                 }
-                states.hub.leave(&conn);
+                states.leave(&viewer);
             }
             kept
         }));
@@ -893,51 +981,50 @@ fn stress() {
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     for passive in passives {
-        let Some((conn, mut applied)) = passive.join().unwrap() else {
+        let Some((mut viewer, mut applied)) = passive.join().unwrap() else {
             continue;
         };
-        // The connection takes what it is still owed, as its thread would.
-        for (slot, &index) in indices.iter().enumerate() {
-            while conn.clear_dirty(index) {
+        // The connection takes what it is still owed, as its task would.
+        for (slot_idx, &index) in indices.iter().enumerate() {
+            while viewer.is_dirty(&states, index) {
                 assert!(Instant::now() < deadline, "the passive did not catch up");
-                let (out, more) = states.take(&conn, index);
+                let (out, _) = states.take(&mut viewer, index);
                 if !out.is_empty() {
-                    apply(&mut applied[slot], index, &out);
-                }
-                if more {
-                    conn.set_dirty(index);
+                    apply(&mut applied[slot_idx], index, &out);
                 }
             }
         }
-        let fresh = states.hub.join(viewer());
-        for (slot, &index) in indices.iter().enumerate() {
+        let mut fresh = states.join();
+        for (slot_idx, &index) in indices.iter().enumerate() {
             let mut expected = Applied::Nothing;
-            for unit in states.drain(&fresh, index) {
+            for unit in states.drain(&mut fresh, index) {
                 apply(&mut expected, index, &unit);
             }
-            assert_eq!(applied[slot], expected, "state {index}");
+            assert_eq!(applied[slot_idx], expected, "state {index}");
         }
-        states.hub.leave(&fresh);
-        states.hub.leave(&conn);
+        states.leave(&fresh);
+        states.leave(&viewer);
     }
 }
 
-/// Every snapshot is built with the entry released, the new round of a
-/// take state too: the entry mutex is a leaf every producer touches.
+/// Every snapshot is built with the slot mutex released, including a new round
+/// of a take state.
 #[cfg(debug_assertions)]
 #[test]
-fn snapshots_are_built_without_the_entry_lock() {
-    let cell = EntryCell::new(Kind::Takes);
+fn snapshots_are_built_without_the_slot_lock() {
+    let slot = StateSlot::new(Kind::Takes);
+    let mut cursor = Cursor::new(Kind::Takes);
     let mut out = Turn::default();
     let more = take_takes(
-        &cell,
-        |_| Some(()),
+        &slot,
+        &mut cursor,
+        || Some(()),
         |_| {
-            assert_no_entry_lock();
+            slot::assert_no_slot_lock();
             Ok((Vec::new(), vec![1]))
         },
         |_, _| {
-            assert_no_entry_lock();
+            slot::assert_no_slot_lock();
             Ok(Vec::new())
         },
         false,
@@ -946,11 +1033,12 @@ fn snapshots_are_built_without_the_entry_lock() {
     .unwrap();
     assert!(more, "the cached key is owed after the round");
     take_takes(
-        &cell,
-        |_| Some(()),
+        &slot,
+        &mut cursor,
+        || Some(()),
         |_| unreachable!("a second round"),
         |_, _| {
-            assert_no_entry_lock();
+            slot::assert_no_slot_lock();
             Ok(Vec::new())
         },
         false,
@@ -958,18 +1046,210 @@ fn snapshots_are_built_without_the_entry_lock() {
     )
     .unwrap();
 
-    let cell = EntryCell::new(Kind::Whole);
+    let slot = StateSlot::new(Kind::Whole);
+    let mut cursor = Cursor::new(Kind::Whole);
     take_whole(
-        &cell,
-        |_| Some(()),
+        &slot,
+        &mut cursor,
+        || Some(()),
         |_| {
-            assert_no_entry_lock();
+            slot::assert_no_slot_lock();
             Ok(Vec::new())
         },
         &mut out,
     )
     .unwrap();
     assert_eq!(out.snapshots, 3);
+}
+
+/// Many passive viewers joining or falling behind share a single encoded
+/// snapshot per state without touching storage again.
+#[test]
+fn shared_snapshot_cache_serves_many_viewers_with_one_snapshot() {
+    let states = States::new();
+    states.value.set(Bytes::from_static(&[42]), false).unwrap();
+    states.data.set(u16_slice(&[1, 2, 3, 4]), false).unwrap();
+    states.image.set_image(image(7), None, false).unwrap();
+    states
+        .list
+        .set(vec![Bytes::from_static(&[10]), Bytes::from_static(&[20])])
+        .unwrap();
+    states.images.set_image(1, image(9), None, false).unwrap();
+
+    let mut viewers: Vec<TestViewer> = (0..10).map(|_| states.join()).collect();
+    for index in [VALUE, DATA, IMAGE, LIST] {
+        let mut total_snapshots = 0;
+        let mut first_ptr = None;
+        for viewer in &mut viewers {
+            let (turn, more) = states.take_turn(viewer, index);
+            assert!(!more);
+            assert!(!turn.messages.is_empty());
+            total_snapshots += turn.snapshots;
+            let ptr = turn.messages[0].0.as_ptr();
+            if let Some(expected) = first_ptr {
+                assert_eq!(
+                    ptr, expected,
+                    "viewer did not reuse cached Bytes for state {index}"
+                );
+            } else {
+                first_ptr = Some(ptr);
+            }
+        }
+        assert_eq!(
+            total_snapshots, 1,
+            "state {index} built more than one snapshot"
+        );
+    }
+
+    // Keyed state: each viewer gets its own Reset, then all 10 share key 1's cached snapshot.
+    let mut key_snapshots = 0;
+    let mut first_key_ptr = None;
+    for viewer in &mut viewers {
+        let (reset, more) = states.take_turn(viewer, IMAGES);
+        assert!(more);
+        assert_eq!(reset.snapshots, 1);
+        let (key_turn, more) = states.take_turn(viewer, IMAGES);
+        assert!(!more);
+        key_snapshots += key_turn.snapshots;
+        let ptr = key_turn.messages[0].0.as_ptr();
+        if let Some(expected) = first_key_ptr {
+            assert_eq!(ptr, expected, "keyed viewer did not reuse cached key Bytes");
+        } else {
+            first_key_ptr = Some(ptr);
+        }
+    }
+    assert_eq!(
+        key_snapshots, 1,
+        "keyed state built more than one key snapshot"
+    );
+}
+
+/// Leaving with the last passive connection clears cached snapshots and bases.
+#[test]
+fn disconnecting_last_passive_clears_slot_caches() {
+    let states = States::new();
+    let mut v1 = states.join();
+    let v2 = states.join();
+    states.value.set(Bytes::from_static(&[1]), false).unwrap();
+    states.data.set(u16_slice(&[1, 2, 3]), false).unwrap();
+    states.take(&mut v1, VALUE);
+
+    // Leaving v1 while v2 remains keeps caches intact.
+    states.leave(&v1);
+    let slot::SlotInner::Snapshot(val_slot) = &states.slot(VALUE).inner else {
+        unreachable!()
+    };
+    let slot::SlotInner::Whole(data_slot) = &states.slot(DATA).inner else {
+        unreachable!()
+    };
+    assert!(val_slot.cache.lock().is_some());
+    assert!(data_slot.journal.lock().base.is_some());
+
+    // Leaving v2 (count -> 0) clears caches.
+    states.leave(&v2);
+    assert!(val_slot.cache.lock().is_none());
+    assert!(data_slot.journal.lock().base.is_none());
+}
+
+/// A contended storage lock returns immediately with `blocked == true` and
+/// leaves the cursor untouched so a later retry succeeds.
+#[test]
+fn contended_storage_lock_sets_blocked_without_sleeping() {
+    let storage = parking_lot::RwLock::new(Bytes::from_static(&[5]));
+    let slot = StateSlot::new(Kind::Snapshot);
+    let mut cursor = Cursor::new(Kind::Snapshot);
+
+    let _write = storage.write();
+    let start = Instant::now();
+    let mut out = Turn::default();
+    let more = take_whole_captured(
+        &slot,
+        &mut cursor,
+        || storage.try_read(),
+        |v| Bytes::clone(v),
+        |v| Ok(vec![(SenderData::Shared(v), false)]),
+        &mut out,
+    )
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_millis(50));
+    assert!(more);
+    assert!(out.blocked);
+    assert!(out.messages.is_empty());
+    assert!(cursor.is_dirty(&slot));
+
+    drop(_write);
+    let mut out = Turn::default();
+    let more = take_whole_captured(
+        &slot,
+        &mut cursor,
+        || storage.try_read(),
+        |v| Bytes::clone(v),
+        |v| Ok(vec![(SenderData::Shared(v), false)]),
+        &mut out,
+    )
+    .unwrap();
+    assert!(!more);
+    assert!(!out.blocked);
+    assert_eq!(out.messages.len(), 1);
+    assert!(!cursor.is_dirty(&slot));
+}
+
+/// Interleaved updates across different keys of a keyed state stay on the
+/// delta fast path without triggering unnecessary snapshots.
+#[test]
+fn interleaved_keyed_updates_stay_on_delta_fast_path() {
+    let states = States::new();
+    for key in [1u32, 2u32] {
+        states.multi.set(key, u16_slice(&[10]), false).unwrap();
+    }
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
+
+    for step in 0..5u16 {
+        states.multi.add(1, u16_slice(&[step]), false).unwrap();
+        states
+            .multi
+            .add(2, u16_slice(&[100 + step]), false)
+            .unwrap();
+    }
+
+    let mut total_snapshots = 0;
+    let mut total_units = 0;
+    loop {
+        let (turn, more) = states.take_turn(&mut viewer, MULTI);
+        total_snapshots += turn.snapshots;
+        if !turn.messages.is_empty() {
+            total_units += 1;
+        }
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(total_units, 2, "one unit per changed key");
+    assert_eq!(
+        total_snapshots, 0,
+        "interleaved keyed updates should not require snapshots"
+    );
+}
+
+/// Single-client queue payloads stay compact on 64-bit platforms.
+#[test]
+fn sender_data_stays_compact() {
+    assert!(
+        std::mem::size_of::<SenderData>() <= 40,
+        "SenderData grew to {} bytes",
+        std::mem::size_of::<SenderData>()
+    );
+    assert!(
+        std::mem::size_of::<FastVec<32>>() <= 40,
+        "FastVec<32> grew to {} bytes",
+        std::mem::size_of::<FastVec<32>>()
+    );
+    assert_eq!(
+        std::mem::size_of::<Mirror>(),
+        std::mem::size_of::<usize>(),
+        "Mirror should stay pointer-sized"
+    );
 }
 
 #[path = "queue_tests.rs"]

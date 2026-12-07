@@ -11,7 +11,7 @@ use crate::server_core::net::sender::MessageSender;
 #[cfg(test)]
 use crate::server_core::passive::GapHook;
 use crate::server_core::passive::{
-    EntryCell, KeyedSize, Kind, Mirror, PassiveSync, Turn, active_messages, share, sized,
+    Cursor, KeyedSize, Kind, Mirror, PassiveSync, StateSlot, Turn, active_messages, share, sized,
     take_keyed, take_whole,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
@@ -497,10 +497,11 @@ impl PassiveSync for Data {
         Kind::Whole
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         take_whole(
-            entry,
-            |wait| self.storage.try_read_for(wait),
+            slot,
+            cursor,
+            || self.storage.try_read(),
             |w| self.sync_messages(w.value.as_ref()),
             out,
         )
@@ -1087,10 +1088,11 @@ impl PassiveSync for DataMulti {
         Kind::Keyed
     }
 
-    fn take(&self, entry: &EntryCell, out: &mut Turn) -> Result<bool, ()> {
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
         take_keyed(
-            entry,
-            |wait| self.storage.try_read_for(wait),
+            slot,
+            cursor,
+            || self.storage.try_read(),
             |w| w.values.keys().copied().collect(),
             || self.reset_messages(),
             |w, index| self.key_messages(w, index),
@@ -2164,6 +2166,7 @@ mod transfer_tests {
                 low_priority: false,
                 passives: None,
                 max_passive: 0,
+                passive_runtime: None,
                 faults: Default::default(),
             },
         ));

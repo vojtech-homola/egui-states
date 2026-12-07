@@ -1,33 +1,21 @@
-//! How a passive connection's thread takes one unit of an entry.
+//! How a passive connection's task takes one unit of a mirrored state from its
+//! shared [`StateSlot`] using its private [`Cursor`].
 //!
-//! A base, a queue, queued takes and controls are moved out under the entry
-//! lock alone. Only a flagged unit (a snapshot, a reset of a keyed state, a
-//! flagged key, a pending cached key) needs the storage: the entry is then
-//! released, the storage locked for reading, the entry locked again and
-//! re-read (a base may have arrived meanwhile and is taken instead), its
-//! flag cleared, and the entry released again before the snapshot is built
-//! under the storage lock. The entry mutex, which every producer of every
-//! state touches, is never held during a copy.
-//!
-//! A storage lock is tried for a short time only. When it is not free the
-//! unit stays owed, the turn goes on with the other states, and the thread
-//! tries again after a short asynchronous wait, during which its runtime
-//! reads the socket and sends the pings: a reader of the storage, such as a
-//! read callback, may hold it for long while a producer waits behind it,
-//! and this thread behind the producer, and meanwhile the client may leave
-//! or the server stop, which joins this thread.
+//! All storage lock acquisitions are **non-blocking** (`try_read` / `try_lock`)
+//! so a contended state never blocks the shared passive runtime worker thread
+//! or stalls other states/viewers. When a lock is busy, [`Turn::blocked`] is
+//! set and the caller schedules a per-state retry.
 
-use std::time::Duration;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
-use crate::server_core::passive::entry::{Entry, Whole};
-use crate::server_core::passive::{EntryCell, Update, assert_no_entry_lock};
+use crate::server_core::passive::slot::{
+    Cursor, KEPT_KEYS, SlotInner, StateSlot, TakeRecord, WholeJournal, assert_no_slot_lock,
+    lock_slot,
+};
+use crate::server_core::passive::{TakeControl, Update, share, update_len};
 use crate::server_core::transfer::Messages;
-
-/// How long a passive thread tries a storage lock before it leaves the
-/// unit owed for a later turn.
-const LOCK_STEP: Duration = Duration::from_millis(1);
 
 /// The messages of one turn of a passive connection.
 #[derive(Default)]
@@ -36,7 +24,8 @@ pub(crate) struct Turn {
     pub(crate) messages: Vec<(Bytes, bool)>,
     /// The units built from a state's storage.
     pub(crate) snapshots: usize,
-    /// A storage lock was not free: a unit stays owed for a later turn.
+    /// Set when the last `take` call could not acquire a storage lock without
+    /// waiting.
     pub(crate) blocked: bool,
 }
 
@@ -56,210 +45,443 @@ impl Turn {
         self.messages.extend(update.iter().cloned());
     }
 
-    /// Locks a state's storage with `lock`, which tries for at most the
-    /// time it is given; `None`, and the turn is blocked, when the lock was
-    /// not free meanwhile.
-    fn storage<G>(&mut self, lock: impl FnOnce(Duration) -> Option<G>) -> Option<G> {
-        let guard = lock(LOCK_STEP);
-        self.blocked |= guard.is_none();
+    /// Tries to lock a state's storage without blocking. Sets `self.blocked`
+    /// when the lock is busy.
+    fn storage<G>(&mut self, lock: impl FnOnce() -> Option<G>) -> Option<G> {
+        assert_no_slot_lock();
+        let guard = lock();
+        if guard.is_none() {
+            self.blocked = true;
+        }
         guard
     }
 }
 
-/// [`PassiveSync::take`](super::PassiveSync::take) of a state sent as a
-/// whole: its base and queue, or when it is flagged the snapshot `build`
-/// makes of the storage `lock` locks. Returns that the entry is still owed
-/// when the storage was not free.
+/// [`PassiveSync::take`](super::PassiveSync::take) of a state sent as a whole.
 pub(crate) fn take_whole<G>(
-    entry: &EntryCell,
-    lock: impl FnOnce(Duration) -> Option<G>,
+    slot: &StateSlot,
+    cursor: &mut Cursor,
+    lock: impl FnOnce() -> Option<G>,
     build: impl FnOnce(&G) -> Result<Messages, ()>,
     out: &mut Turn,
 ) -> Result<bool, ()> {
-    take_whole_captured(entry, lock, build, |messages| messages, out)
+    take_whole_captured(slot, cursor, lock, build, |messages| messages, out)
 }
 
-/// Like [`take_whole`], for a state whose content `capture` takes out of
-/// the storage cheaply, such as a value's `Bytes`: only the capture runs
-/// under the storage lock, and `build` makes the snapshot of it after the
-/// lock is released, so the producers of the state wait for the clone, not
-/// for the encoding.
+/// Like [`take_whole`], capturing content cheaply under the storage lock and
+/// encoding after releasing it. Caches the encoded snapshot in `slot` so
+/// sibling passive viewers reuse the same `Arc` without touching storage.
 pub(crate) fn take_whole_captured<G, C>(
-    entry: &EntryCell,
-    lock: impl FnOnce(Duration) -> Option<G>,
+    slot: &StateSlot,
+    cursor: &mut Cursor,
+    lock: impl FnOnce() -> Option<G>,
     capture: impl FnOnce(&G) -> C,
     build: impl FnOnce(C) -> Result<Messages, ()>,
     out: &mut Turn,
 ) -> Result<bool, ()> {
-    {
-        let mut guard = entry.lock();
-        let Entry::Whole(whole) = &mut *guard else {
-            return Err(());
-        };
-        if !whole.full {
-            let queued = whole.take_queued().collect::<Vec<_>>();
-            drop(guard);
-            queued.iter().for_each(|update| out.update(update));
-            return Ok(false);
-        }
-    }
-    assert_no_entry_lock();
-    let Some(storage) = out.storage(lock) else {
-        return Ok(true);
-    };
-    {
-        let mut guard = entry.lock();
-        let Entry::Whole(whole) = &mut *guard else {
-            return Err(());
-        };
-        if !std::mem::take(&mut whole.full) {
-            let queued = whole.take_queued().collect::<Vec<_>>();
-            drop(guard);
-            drop(storage);
-            queued.iter().for_each(|update| out.update(update));
-            return Ok(false);
-        }
-    }
-    // The entry is released before the copy: producers of every state lock
-    // entries, while this storage lock only keeps out this state's.
-    let captured = capture(&storage);
-    drop(storage);
-    out.snapshot(build(captured)?);
-    Ok(false)
-}
-
-/// [`PassiveSync::take`](super::PassiveSync::take) of a keyed state. When
-/// the entry asks for the whole state, the unit is the `reset` alone, and
-/// every key present then, in the order `keys` gives, is owed afterwards;
-/// otherwise it is the next owed key: its base and queue, or when it is
-/// flagged the messages `key` builds, its content or its removal.
-pub(crate) fn take_keyed<G>(
-    entry: &EntryCell,
-    lock: impl FnOnce(Duration) -> Option<G>,
-    keys: impl FnOnce(&G) -> Vec<u32>,
-    reset: impl FnOnce() -> Result<Messages, ()>,
-    key: impl FnOnce(&G, u32) -> Result<Messages, ()>,
-    out: &mut Turn,
-) -> Result<bool, ()> {
-    {
-        let mut guard = entry.lock();
-        let Entry::Keyed(keyed) = &mut *guard else {
-            return Err(());
-        };
-        if !keyed.all {
-            let Some((index, mut whole)) = keyed.pop() else {
-                return Ok(false);
-            };
-            if whole.full {
-                // Built under the storage lock below.
-                keyed.push_front(index, whole);
-            } else {
-                let more = guard.has_work();
-                drop(guard);
-                whole.take_queued().for_each(|update| out.update(&update));
-                return Ok(more);
-            }
-        }
-    }
-    assert_no_entry_lock();
-    let Some(storage) = out.storage(lock) else {
-        return Ok(true);
-    };
-    let mut guard = entry.lock();
-    let Entry::Keyed(keyed) = &mut *guard else {
+    let Cursor::Whole(pos) = cursor else {
         return Err(());
     };
-    if keyed.all {
-        keyed.all = false;
-        for index in keys(&storage) {
-            keyed.keys.insert(index, Whole::flagged());
-            keyed.order.push_back(index);
-        }
-        let more = guard.has_work();
-        drop(guard);
-        out.snapshot(reset()?);
-        return Ok(more);
+    let head = slot.seq();
+    if *pos == head {
+        return Ok(false);
     }
-    let Some((index, mut whole)) = keyed.pop() else {
+
+    match &slot.inner {
+        SlotInner::Snapshot(snap_slot) => {
+            // Fast path: reuse cached encoded snapshot if it is at least as new as `head`.
+            if let Some((cached_seq, ref cached)) = *lock_slot(&snap_slot.cache)
+                && cached_seq >= head
+            {
+                out.update(cached);
+                *pos = cached_seq;
+                return Ok(false);
+            }
+            let Some(storage) = out.storage(lock) else {
+                return Ok(true);
+            };
+            let snap_seq = slot.seq();
+            if let Some((cached_seq, ref cached)) = *lock_slot(&snap_slot.cache)
+                && cached_seq == snap_seq
+            {
+                drop(storage);
+                out.update(cached);
+                *pos = cached_seq;
+                return Ok(false);
+            }
+            let captured = capture(&storage);
+            drop(storage);
+            let update = share(build(captured)?);
+            {
+                let mut cache = lock_slot(&snap_slot.cache);
+                if cache.as_ref().is_none_or(|(s, _)| snap_seq > *s) {
+                    *cache = Some((snap_seq, update.clone()));
+                }
+            }
+            out.snapshots += 1;
+            out.update(&update);
+            *pos = snap_seq;
+            Ok(false)
+        }
+        SlotInner::Whole(whole_slot) => {
+            // Fast path: read from shared journal without touching storage.
+            {
+                let j = lock_slot(&whole_slot.journal);
+                if !whole_slot.item_burst.load(Ordering::Acquire) {
+                    if let Some((updates, new_seq)) = j.try_read(*pos) {
+                        drop(j);
+                        whole_slot
+                            .last_read_seq
+                            .fetch_max(new_seq, Ordering::Release);
+                        for u in &updates {
+                            out.update(u);
+                        }
+                        *pos = new_seq;
+                        return Ok(false);
+                    }
+                } else if let Some(base) = &j.base
+                    && j.base_seq == head
+                {
+                    let base = base.clone();
+                    drop(j);
+                    whole_slot.last_read_seq.fetch_max(head, Ordering::Release);
+                    out.update(&base);
+                    *pos = head;
+                    return Ok(false);
+                }
+            }
+
+            // Snapshot path: acquire storage read lock without blocking.
+            let Some(storage) = out.storage(lock) else {
+                return Ok(true);
+            };
+            let snap_seq = slot.seq();
+            {
+                let j = lock_slot(&whole_slot.journal);
+                if !whole_slot.item_burst.load(Ordering::Acquire) {
+                    if let Some((updates, new_seq)) = j.try_read(*pos) {
+                        drop(j);
+                        drop(storage);
+                        whole_slot
+                            .last_read_seq
+                            .fetch_max(new_seq, Ordering::Release);
+                        for u in &updates {
+                            out.update(u);
+                        }
+                        *pos = new_seq;
+                        return Ok(false);
+                    }
+                } else if let Some(base) = &j.base
+                    && j.base_seq == snap_seq
+                {
+                    let base = base.clone();
+                    drop(j);
+                    drop(storage);
+                    whole_slot
+                        .last_read_seq
+                        .fetch_max(snap_seq, Ordering::Release);
+                    out.update(&base);
+                    *pos = snap_seq;
+                    return Ok(false);
+                }
+            }
+            let captured = capture(&storage);
+            drop(storage);
+            let snap = share(build(captured)?);
+            {
+                let mut j = lock_slot(&whole_slot.journal);
+                if j.seq < snap_seq {
+                    j.seq = snap_seq;
+                }
+                if whole_slot.item_burst.load(Ordering::Acquire) {
+                    if snap_seq >= j.base_seq {
+                        j.base = Some(snap.clone());
+                        j.base_seq = snap_seq;
+                        j.base_bytes = update_len(&snap);
+                        j.base_contiguous = true;
+                        j.updates.clear();
+                        j.updates_bytes = 0;
+                        j.updates_prev_seq = snap_seq;
+                    }
+                    if slot.seq() == snap_seq {
+                        whole_slot.item_burst.store(false, Ordering::Release);
+                    }
+                } else {
+                    j.cache_snapshot(snap_seq, &snap);
+                }
+                whole_slot
+                    .last_read_seq
+                    .fetch_max(snap_seq, Ordering::Release);
+            }
+            out.snapshots += 1;
+            out.update(&snap);
+            *pos = snap_seq;
+            Ok(false)
+        }
+        _ => Err(()),
+    }
+}
+
+/// [`PassiveSync::take`](super::PassiveSync::take) of a keyed state.
+pub(crate) fn take_keyed<G>(
+    slot: &StateSlot,
+    cursor: &mut Cursor,
+    lock: impl FnOnce() -> Option<G>,
+    keys: impl FnOnce(&G) -> Vec<u32>,
+    reset: impl FnOnce() -> Result<Messages, ()>,
+    key_fn: impl FnOnce(&G, u32) -> Result<Messages, ()>,
+    out: &mut Turn,
+) -> Result<bool, ()> {
+    let Cursor::Keyed(kc) = cursor else {
+        return Err(());
+    };
+    let SlotInner::Keyed(keyed_slot) = &slot.inner else {
+        return Err(());
+    };
+
+    // If a full reset (or collapse) occurred after our last collected sequence,
+    // discard any remaining pending keys and start over with a reset.
+    let reset_needed = {
+        let j = lock_slot(&keyed_slot.journal);
+        kc.seq == 0 || kc.seq < j.reset_seq || (kc.pending.is_empty() && kc.seq < j.min_log_seq)
+    };
+    if reset_needed {
+        let Some(storage) = out.storage(lock) else {
+            return Ok(true);
+        };
+        let snap_seq = slot.seq();
+        let present = keys(&storage);
+        drop(storage);
+        kc.pending.clear();
+        kc.pending_set.clear();
+        kc.sent_at.clear();
+        kc.seq = snap_seq;
+        for k in present {
+            kc.pending.push_back((k, 0, true));
+            kc.pending_set.insert(k);
+        }
+        out.snapshot(reset()?);
+        return Ok(!kc.pending.is_empty());
+    }
+
+    if kc.pending.is_empty() {
+        let head = slot.seq();
+        if kc.seq == head {
+            kc.maybe_release();
+            return Ok(false);
+        }
+        let j = lock_slot(&keyed_slot.journal);
+        if kc.seq < j.reset_seq || kc.seq < j.min_log_seq {
+            drop(j);
+            let Some(storage) = out.storage(lock) else {
+                return Ok(true);
+            };
+            let snap_seq = slot.seq();
+            let present = keys(&storage);
+            drop(storage);
+            kc.pending.clear();
+            kc.pending_set.clear();
+            kc.sent_at.clear();
+            kc.seq = snap_seq;
+            for k in present {
+                kc.pending.push_back((k, 0, true));
+                kc.pending_set.insert(k);
+            }
+            out.snapshot(reset()?);
+            return Ok(!kc.pending.is_empty());
+        }
+        let from = kc.seq;
+        for &(s, k) in &j.log {
+            if s <= from {
+                continue;
+            }
+            if kc.sent_at.get(&k).is_some_and(|&already| s <= already) {
+                continue;
+            }
+            if kc.pending_set.insert(k) {
+                let key_from = kc.sent_at.get(&k).copied().unwrap_or(from);
+                kc.pending.push_back((k, key_from, false));
+            }
+        }
+        kc.seq = j.seq;
+        kc.sent_at.retain(|_, &mut s| s > kc.seq);
+    }
+
+    let Some((index, from_seq, force_snap)) = kc.pending.pop_front() else {
+        kc.maybe_release();
         return Ok(false);
     };
-    let more = guard.has_work();
-    drop(guard);
-    if whole.full {
-        out.snapshot(key(&storage, index)?);
-    } else {
-        drop(storage);
-        whole.take_queued().for_each(|update| out.update(&update));
+    kc.pending_set.remove(&index);
+
+    // Fast path from this key's shared journal.
+    let lookup_from = if force_snap { 0 } else { from_seq };
+    let fast = {
+        let j = lock_slot(&keyed_slot.journal);
+        j.keys.get(&index).and_then(|kj| kj.try_read(lookup_from))
+    };
+    if let Some((updates, new_seq)) = fast {
+        for u in &updates {
+            out.update(u);
+        }
+        if new_seq > kc.seq {
+            kc.sent_at.insert(index, new_seq);
+        }
+        let more = !kc.pending.is_empty() || kc.seq != slot.seq();
+        if kc.pending.is_empty() {
+            kc.maybe_release();
+        }
+        return Ok(more);
+    }
+
+    // Snapshot key under storage read lock without blocking.
+    let Some(storage) = out.storage(lock) else {
+        kc.pending.push_front((index, from_seq, force_snap));
+        kc.pending_set.insert(index);
+        return Ok(true);
+    };
+    let snap_seq = slot.seq();
+    let messages = key_fn(&storage, index)?;
+    drop(storage);
+    let snap = share(messages);
+    {
+        let mut j = lock_slot(&keyed_slot.journal);
+        if let Some(kj) = j.keys.get_mut(&index) {
+            let before = kj.base_bytes;
+            kj.cache_snapshot(snap_seq, &snap);
+            let after = kj.base_bytes;
+            j.based_bytes = j.based_bytes - before + after;
+        } else if j.seq <= snap_seq && j.keys.len() < KEPT_KEYS {
+            let mut kj = WholeJournal::at(snap_seq);
+            kj.cache_snapshot(snap_seq, &snap);
+            j.based_bytes += kj.base_bytes;
+            j.keys.insert(index, kj);
+        }
+    }
+    if snap_seq > kc.seq {
+        kc.sent_at.insert(index, snap_seq);
+    }
+    out.snapshots += 1;
+    out.update(&snap);
+    let more = !kc.pending.is_empty() || kc.seq != slot.seq();
+    if kc.pending.is_empty() {
+        kc.maybe_release();
     }
     Ok(more)
 }
 
-/// [`PassiveSync::take`](super::PassiveSync::take) of a take state: the
-/// snapshot of a new round, otherwise one pending cached key, otherwise all
-/// leading controls of the queue and the take that follows them (every
-/// queued item with `all`, for a small state). `round` builds the messages
-/// of a new round from the cache `lock` locks and gives the cached keys owed
-/// after them; `key` builds a cached key, nothing when it is no longer
-/// cached.
+/// [`PassiveSync::take`](super::PassiveSync::take) of a take state.
 pub(crate) fn take_takes<S>(
-    entry: &EntryCell,
-    lock: impl FnOnce(Duration) -> Option<S>,
+    slot: &StateSlot,
+    cursor: &mut Cursor,
+    lock: impl FnOnce() -> Option<S>,
     round: impl FnOnce(&S) -> Result<(Messages, Vec<u32>), ()>,
-    key: impl FnOnce(&S, u32) -> Result<Messages, ()>,
+    key_fn: impl FnOnce(&S, u32) -> Result<Messages, ()>,
     all: bool,
     out: &mut Turn,
 ) -> Result<bool, ()> {
-    {
-        let mut guard = entry.lock();
-        let Entry::Takes(takes) = &mut *guard else {
-            return Err(());
-        };
-        if !takes.full && takes.owed.is_empty() {
-            let items = takes.drain(all);
-            let more = guard.has_work();
-            drop(guard);
-            items.iter().for_each(|update| out.update(update));
-            return Ok(more);
-        }
-    }
-    assert_no_entry_lock();
-    let Some(cache) = out.storage(lock) else {
-        return Ok(true);
-    };
-    let full = match &*entry.lock() {
-        Entry::Takes(takes) => takes.full,
-        _ => return Err(()),
-    };
-    if full {
-        // Built with the entry released. The producers of a cached take
-        // state flag and queue under the cache lock held here, so the entry
-        // asks for this round until it is started below; a value take keeps
-        // no cache, and a take it queues meanwhile comes before the round's
-        // start, which drops it as it drops every earlier uncached take.
-        let (messages, keys) = round(&cache)?;
-        let mut guard = entry.lock();
-        let Entry::Takes(takes) = &mut *guard else {
-            return Err(());
-        };
-        takes.start_round(keys);
-        let more = guard.has_work();
-        drop(guard);
-        out.snapshot(messages);
-        return Ok(more);
-    }
-    let mut guard = entry.lock();
-    let Entry::Takes(takes) = &mut *guard else {
+    let Cursor::Takes(tc) = cursor else {
         return Err(());
     };
-    if takes.full {
-        // Flagged since it was read: the next turn starts the round.
-        return Ok(true);
+    let SlotInner::Takes(take_slot) = &slot.inner else {
+        return Err(());
+    };
+
+    let need_round = {
+        let j = lock_slot(&take_slot.journal);
+        tc.seq == 0 || tc.seq < j.round_seq
+    };
+
+    if need_round {
+        let Some(cache) = out.storage(lock) else {
+            return Ok(true);
+        };
+        let snap_seq = slot.seq();
+        let (messages, keys) = round(&cache)?;
+        drop(cache);
+        tc.seq = snap_seq;
+        tc.cached_seq = snap_seq;
+        tc.cached.clear();
+        for k in keys {
+            tc.cached.push_back(k);
+        }
+        out.snapshot(messages);
+        return Ok(!tc.cached.is_empty());
     }
-    let next = takes.next_cached();
-    let more = guard.has_work();
-    drop(guard);
-    if let Some(index) = next {
-        out.snapshot(key(&cache, index)?);
+
+    if !tc.cached.is_empty() {
+        let Some(cache) = out.storage(lock) else {
+            return Ok(true);
+        };
+        let next_key = {
+            let j = lock_slot(&take_slot.journal);
+            loop {
+                let Some(k) = tc.cached.pop_front() else {
+                    break None;
+                };
+                let superseded = j.queue.iter().any(|(s, r)| {
+                    *s > tc.cached_seq
+                        && match r {
+                            TakeRecord::Take { key, .. } => *key == k,
+                            TakeRecord::Control {
+                                control: TakeControl::Remove(key),
+                                ..
+                            } => *key == k,
+                            TakeRecord::Control {
+                                control: TakeControl::Reset,
+                                ..
+                            } => true,
+                        }
+                });
+                if !superseded {
+                    break Some(k);
+                }
+            }
+        };
+        if let Some(k) = next_key {
+            let messages = key_fn(&cache, k)?;
+            drop(cache);
+            out.snapshot(messages);
+            return Ok(!tc.cached.is_empty() || tc.seq != slot.seq());
+        }
+        drop(cache);
+    }
+
+    let head = slot.seq();
+    if tc.seq == head {
+        return Ok(false);
+    }
+
+    let mut items = Vec::new();
+    let more = {
+        let j = lock_slot(&take_slot.journal);
+        let mut last_seq = tc.seq;
+        let mut remaining = false;
+        let mut took_one = false;
+        for (s, r) in &j.queue {
+            if *s <= tc.seq {
+                continue;
+            }
+            if took_one && !all {
+                remaining = true;
+                break;
+            }
+            match r {
+                TakeRecord::Control { update, .. } => {
+                    items.push(update.clone());
+                    last_seq = *s;
+                }
+                TakeRecord::Take { update, .. } => {
+                    items.push(update.clone());
+                    last_seq = *s;
+                    took_one = true;
+                }
+            }
+        }
+        tc.seq = if remaining { last_seq } else { j.seq };
+        remaining
+    };
+    for u in &items {
+        out.update(u);
     }
     Ok(more)
 }
