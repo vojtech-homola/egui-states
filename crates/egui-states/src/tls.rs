@@ -19,6 +19,10 @@ pub(crate) const VERSIONS: &[&SupportedProtocolVersion] = &[&TLS13];
 pub(crate) const ALPN: &[u8] = b"http/1.1";
 
 /// The `ring` crypto provider.
+#[allow(
+    deprecated,
+    reason = "Keep the explicit ring backend with rustls 0.23.48 and later"
+)]
 pub(crate) fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER
