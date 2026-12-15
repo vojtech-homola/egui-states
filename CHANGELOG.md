@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.19.0] - 2026-12-15
+
+### 🚀 Features
+
+- Serve multiple static sites on mounted paths [#98](https://github.com/vojtech-homola/egui-states/pull/98)
+
 ## [0.18.0] - 2026-12-03
 
 ### 🚀 Features
