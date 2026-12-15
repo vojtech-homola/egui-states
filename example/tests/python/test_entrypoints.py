@@ -73,14 +73,19 @@ def test_entrypoint_shutdown(request, example, language):
 def test_showcase_interactive_mode(tmp_path):
     """Expose a live server to IPython without replacing its signal handlers."""
     entrypoint = ROOT / "example" / "showcase" / "python" / "run.py"
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "index.html").write_text("documentation")
     script = textwrap.dedent(f"""\
         import signal
         import socket
 
         original_handlers = {{sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}}
-        get_ipython().run_line_magic("run", {f'"{entrypoint}" --interactive --port 0'!r})
+        get_ipython().run_line_magic("run", {f'"{entrypoint}" --interactive --port 0 --docs "{docs}"'!r})
         try:
             assert server.is_running()
+            assert server.is_web_running(mount="/docs/")
+            assert not server.is_web_running()
             assert states is server.states
             assert states.values.count.get() == 7
             states.values.count.set(42)

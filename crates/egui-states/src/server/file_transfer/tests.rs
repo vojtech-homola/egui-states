@@ -1071,6 +1071,16 @@ fn browser_downloads_stream_over_http() {
     let downloads = browser(&peers);
     let next = || downloads.recv_timeout(Duration::from_secs(10)).unwrap();
 
+    // A site mounted above the reserved prefix must not intercept tickets.
+    let site = temp_dir("web");
+    std::fs::write(site.join("index.html"), "page").unwrap();
+    peers
+        .server
+        .start_web_at("/egui-states/", Some(&site))
+        .unwrap();
+    std::fs::remove_dir_all(site).unwrap();
+    assert_eq!(http(peers.port, "GET", "/egui-states/").2, b"page");
+
     // One file.
     let payload = data(1_500_000);
     let sent = peers

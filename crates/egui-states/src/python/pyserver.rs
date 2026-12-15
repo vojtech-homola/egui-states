@@ -38,7 +38,7 @@ use crate::server_core::admission::{
     AdmissionSettings, ClientPolicy, DEFAULT_CONNECT_REQUEST_TIMEOUT, Request,
 };
 use crate::server_core::file_transfer::{TransferEndpoint, finished_transfer};
-use crate::server_core::http::web::{LoadError, WebSite};
+use crate::server_core::http::web::LoadError;
 use crate::server_core::net::heartbeat::{self, Heartbeat};
 use crate::server_core::server::{Server, ServerConfig, StateRef, TlsSettings};
 use crate::server_core::signals::{self, Claim, SignalsManager};
@@ -349,6 +349,7 @@ pub(crate) fn decode_header<'py>(
 fn load_error(error: LoadError) -> PyErr {
     match error {
         LoadError::Io(e) => PyErr::from(e),
+        LoadError::MissingPath(_) => PyRuntimeError::new_err(error.to_string()),
         LoadError::Invalid(message) => PyValueError::new_err(message),
     }
 }
@@ -589,27 +590,37 @@ impl StateServerCore {
         self.server.read().disconnect_client();
     }
 
-    fn start_web(&self, py: Python) -> PyResult<()> {
-        // Read the files without holding the server lock or the GIL.
-        let path =
-            self.server.read().web_path().ok_or_else(|| {
-                PyRuntimeError::new_err("The server was created without web_path.")
-            })?;
-        let site = py.detach(|| WebSite::load(&path)).map_err(load_error)?;
-        self.server.read().set_web(Some(site));
-        Ok(())
+    #[pyo3(signature = (path=None, *, mount="/", max_size=None))]
+    fn start_web(
+        &self,
+        py: Python,
+        path: Option<PathBuf>,
+        mount: &str,
+        max_size: Option<u64>,
+    ) -> PyResult<()> {
+        let web = self.server.read().web();
+        py.detach(|| web.start(mount, path.as_deref(), max_size))
+            .map_err(load_error)
     }
 
-    fn stop_web(&self) {
-        self.server.read().set_web(None);
+    #[pyo3(signature = (*, mount="/"))]
+    fn stop_web(&self, py: Python, mount: &str) -> PyResult<()> {
+        let web = self.server.read().web();
+        py.detach(|| web.stop(mount)).map_err(load_error)
     }
 
-    fn is_web_running(&self) -> bool {
-        self.server.read().is_web_running()
+    #[pyo3(signature = (*, mount="/"))]
+    fn is_web_running(&self, mount: &str) -> PyResult<bool> {
+        self.server
+            .read()
+            .web()
+            .is_running(mount)
+            .map_err(load_error)
     }
 
-    fn web_path(&self) -> Option<PathBuf> {
-        self.server.read().web_path()
+    #[pyo3(signature = (*, mount="/"))]
+    fn web_path(&self, mount: &str) -> PyResult<Option<PathBuf>> {
+        self.server.read().web().path(mount).map_err(load_error)
     }
 
     fn tls_fingerprint(&self) -> Option<String> {

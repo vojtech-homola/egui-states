@@ -172,8 +172,8 @@ class StateServerBase[T: StatesBase]:
                 static web page, such as a built WASM client, that
                 :meth:`start_web` serves on the server port. A relative path
                 is resolved against the current directory now; the directory
-                is read only by :meth:`start_web`. ``None`` means no page can
-                be served.
+                is read only by :meth:`start_web`. ``None`` leaves the root
+                directory unset. Other mounts can start independently.
             allowed_origins (Sequence[str], optional): Origins of other web
                 pages that may connect, as ``scheme://host[:port]`` patterns.
                 Browsers let any page open a WebSocket to the server but state
@@ -377,70 +377,94 @@ class StateServerBase[T: StatesBase]:
         """
         return self._server.tls_fingerprint()
 
-    def start_web(self) -> None:
-        """Start serving the static web page on the state server port.
+    def start_web(
+        self,
+        path: str | PathLike[str] | None = None,
+        *,
+        mount: str = "/",
+        max_size: int | None = None,
+    ) -> None:
+        """Start or reload one static website on the state server port.
 
-        The page is read from the ``web_path`` the server was created with.
-        This lets a browser load a WASM client from the same port it then
-        connects to. WebSocket upgrade requests reach the state server as
-        before; other HTTP ``GET`` and ``HEAD`` requests are answered from the
-        page, with ``/`` and paths ending in ``/`` mapped to ``index.html``.
+        The most specific active mount handles each HTTP GET or HEAD request.
+        For example, ``/docs`` redirects to ``/docs/``, and ``/docs/gui/`` serves
+        ``gui/index.html`` from that mount. A missing file returns 404.
+        WebSocket upgrades and ``/egui-states/transfer/`` take precedence.
+        Static files are public to anyone who can reach the server port.
 
-        Every file below the directory is read into memory during this call,
-        so later changes on disk are not served until it is called again;
-        calling it while the page is served reloads it. Serving may be started
-        before :meth:`start`, applies to connections accepted afterwards, and
-        stays on across :meth:`stop` and restarts until :meth:`stop_web`. A
-        page load that overlaps a reload may combine files of both versions;
-        reloading the page in the browser resolves it.
+        Each call reads the directory into memory, skipping names starting
+        with a dot and following symlinks except cycles. Changes on disk take
+        effect on the next successful start. A failed call leaves the previous
+        site, directory and limit intact. New connections see the new version,
+        so a browser fetching multiple files during a reload may see both.
 
-        Files and directories whose names start with ``.`` (such as ``.git``
-        or ``.env``) are skipped. Symlinks are followed, except a link back to
-        a directory that contains it.
+        May be called before :meth:`start`. Active mounts survive server
+        restarts until stopped with :meth:`stop_web`.
+
+        Args:
+            path (str | PathLike[str] | None, optional): Directory to serve,
+                resolved against the current directory now. Omit to reuse the
+                configured path, initially ``web_path`` for the root mount.
+            mount (str, optional): Absolute URL path, such as ``/docs/``.
+                The trailing slash is optional. Empty segments, ``.``, ``..``,
+                backslashes, whitespace, control characters, percent escapes,
+                queries and fragments are invalid. Defaults to ``/``.
+            max_size (int | None, optional): Maximum total file contents in
+                bytes. Omit to reuse this mount's limit, initially 128 MiB.
 
         Raises:
-            RuntimeError: If the server was created without ``web_path``.
-            OSError: If the path or a file below it cannot be read, such as
-                ``FileNotFoundError`` for a missing path. A page already being
-                served is kept.
-            ValueError: If the path is not a directory, the directory does not
-                contain ``index.html``, or its files exceed 128 MiB. A page
-                already being served is kept.
+            RuntimeError: If no directory was supplied or configured.
+            OSError: If a directory or file cannot be read.
+            ValueError: If the mount is invalid or reserved, the path is not a
+                directory, the directory lacks a top-level ``index.html``, or the
+                depth or size limit is exceeded.
+            OverflowError: If the limit is outside the unsigned 64-bit range.
         """
-        self._server.start_web()
+        self._server.start_web(path, mount=mount, max_size=max_size)
 
-    def stop_web(self) -> None:
-        """Stop serving the static web page.
+    def stop_web(self, *, mount: str = "/") -> None:
+        """Stop serving one website, remembering its directory and limit.
 
-        The port then accepts only WebSocket connections, as if
-        :meth:`start_web` had never been called. Requests already being
-        answered complete; the connected client is not affected. Calling it
-        while no page is served has no effect.
+        Waits for a start or reload in progress on the same mount. Active
+        requests may finish. An inactive mount is a no-op. Other
+        mounts and the connected client are unaffected.
+
+        Args:
+            mount (str, optional): URL path of the mount. Defaults to ``/``.
+
+        Raises:
+            ValueError: If the mount is invalid or reserved.
         """
-        self._server.stop_web()
+        self._server.stop_web(mount=mount)
 
-    def is_web_running(self) -> bool:
-        """Return whether the static web page is being served.
+    def is_web_running(self, *, mount: str = "/") -> bool:
+        """Return whether this exact mount is active.
 
-        This is true from a successful :meth:`start_web` until
-        :meth:`stop_web`, also while the server itself is stopped; browsers
-        reach the page only while :meth:`is_running`.
+        Args:
+            mount (str, optional): URL path of the mount. Defaults to ``/``.
 
         Returns:
-            bool: True while web serving is on.
+            bool: True after a successful start until the mount is stopped,
+            even while the server itself is stopped. False for unknown mounts.
+
+        Raises:
+            ValueError: If the mount is invalid or reserved.
         """
-        return self._server.is_web_running()
+        return self._server.is_web_running(mount=mount)
 
-    def web_path(self) -> Path | None:
-        """Return the absolute directory of the configured web page.
+    def web_path(self, *, mount: str = "/") -> Path | None:
+        """Return the configured directory of one website, even while stopped.
 
-        The path is returned whether or not the page is being served.
+        Args:
+            mount (str, optional): URL path of the mount. Defaults to ``/``.
 
         Returns:
-            Path | None: Page directory, or ``None`` when the server was
-            created without ``web_path``.
+            Path | None: Absolute directory, or ``None`` for an unknown mount.
+
+        Raises:
+            ValueError: If the mount is invalid or reserved.
         """
-        path = self._server.web_path()
+        path = self._server.web_path(mount=mount)
         return None if path is None else Path(path)
 
     def set_error_handler(self, error_handler: Callable[[CallbackError], None] | None) -> None:

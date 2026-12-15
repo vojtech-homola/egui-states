@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::panic::{AssertUnwindSafe, Location, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::{deserialize_value, serialize};
 use crate::server_core::admission::{AdmissionSettings, Request};
-use crate::server_core::http::web::WebSite;
 use crate::server_core::net::heartbeat::Heartbeat;
 use crate::server_core::server::{Server as CoreServer, ServerConfig, TlsSettings};
 use crate::server_core::signals::{
@@ -275,66 +274,103 @@ impl StateServer {
         self.inner.server.read().tls_fingerprint()
     }
 
-    /// Starts serving the static web page from [`ServerOptions::web_path`] on
-    /// the server port.
+    /// Starts or reloads the root website on the state server port.
     ///
-    /// This lets a browser load a WASM client from the same port it then
-    /// connects to. WebSocket upgrade requests reach the state server as before;
-    /// other HTTP `GET` and `HEAD` requests are answered from the page, with
-    /// `/` and paths ending in `/` mapped to `index.html`.
+    /// Uses the directory from [`ServerOptions::web_path`] or the last
+    /// successful start at `/`. See [`Self::start_web_at`] for routing and errors.
+    pub fn start_web(&self) -> Result<()> {
+        self.start_web_at("/", None)
+    }
+
+    /// Starts or reloads one static website on the state server port.
     ///
-    /// Every file below the directory is read into memory during this call, so
-    /// later changes on disk are not served until it is called again; calling
-    /// it while the page is served reloads it. Serving may be started before
-    /// [`Self::start`], applies to connections accepted afterwards, and stays
-    /// on across [`Self::stop`] and restarts until [`Self::stop_web`]. A page
-    /// load that overlaps a reload may combine files of both versions;
-    /// reloading the page in the browser resolves it.
+    /// `mount` is an absolute URL path such as `/` or `/docs/`. A trailing
+    /// slash is optional. Mounts cannot contain empty, `.` or `..` segments,
+    /// backslashes, whitespace, control characters, percent escapes, queries
+    /// or fragments. The most specific active mount owns the whole
+    /// subtree, including missing files (404). GET and HEAD requests for
+    /// `/docs` redirect to `/docs/`, and paths ending in `/` serve `index.html`.
+    /// WebSocket upgrades and `/egui-states/transfer/` take precedence.
     ///
-    /// Files and directories whose names start with `.` (such as `.git` or
-    /// `.env`) are skipped. Symlinks are followed, except a link back to a
-    /// directory that contains it.
+    /// A relative directory is resolved now. `None` reuses this mount's
+    /// configured path. Each call reads the directory into memory, skipping
+    /// dotfiles and hidden directories and following symlinks except cycles.
+    /// Each mount defaults to 128 MiB of file contents. To change its limit,
+    /// use [`Self::start_web_at_with_limit`].
+    ///
+    /// May be called before [`Self::start`]. A successful change applies to
+    /// new connections and survives server restarts. A browser fetching
+    /// several files during a reload may see both versions. Static files are
+    /// public to anyone who can reach the port, even with a WebSocket token.
     ///
     /// # Errors
     ///
-    /// Returns an error if the server was created without a web page path,
-    /// the path or a file below it cannot be read, the path is not a
-    /// directory, the directory does not contain `index.html`, or its files
-    /// exceed 128 MiB. A page already being served is kept in that case.
-    pub fn start_web(&self) -> Result<()> {
-        // Read the files without holding the server lock.
-        let path = self.inner.server.read().web_path().ok_or_else(|| {
-            ServerError::new("no web page path configured; set ServerOptions::web_path")
-        })?;
-        let site = WebSite::load(&path).map_err(|e| ServerError::new(e.to_string()))?;
-        self.inner.server.read().set_web(Some(site));
-        Ok(())
+    /// Fails for a malformed or reserved mount, a missing configuration,
+    /// an unreadable directory or file, missing top-level `index.html`, excessive
+    /// depth or size. A failure leaves the previous site and settings intact.
+    pub fn start_web_at(&self, mount: &str, path: Option<&Path>) -> Result<()> {
+        let web = self.inner.server.read().web();
+        web.start(mount, path, None)
+            .map_err(|e| ServerError::new(e.to_string()))
     }
 
-    /// Stops serving the static web page.
-    ///
-    /// The port then accepts only WebSocket connections, as if
-    /// [`Self::start_web`] had never been called. Requests already being
-    /// answered complete; the connected client is not affected. Calling it
-    /// while no page is served has no effect.
+    /// Like [`Self::start_web_at`], setting the total file size limit in bytes.
+    /// A successful start remembers the limit for future reloads and restarts.
+    pub fn start_web_at_with_limit(
+        &self,
+        mount: &str,
+        path: Option<&Path>,
+        max_size: u64,
+    ) -> Result<()> {
+        let web = self.inner.server.read().web();
+        web.start(mount, path, Some(max_size))
+            .map_err(|e| ServerError::new(e.to_string()))
+    }
+
+    /// Stops only the root website. See [`Self::stop_web_at`].
     pub fn stop_web(&self) {
-        self.inner.server.read().set_web(None);
+        self.stop_web_at("/").expect("valid root mount");
     }
 
-    /// Returns whether the static web page is being served.
-    ///
-    /// This is `true` from a successful [`Self::start_web`] until
-    /// [`Self::stop_web`], also while the server itself is stopped; browsers
-    /// reach the page only while [`Self::is_running`].
+    /// Removes the mount from routing, retaining its path and size limit.
+    /// Waits for any start or reload in progress on the same mount.
+    /// Existing requests can finish. Other sites and the connected client
+    /// are unaffected. An inactive mount is a no-op. Invalid mounts fail.
+    pub fn stop_web_at(&self, mount: &str) -> Result<()> {
+        let web = self.inner.server.read().web();
+        web.stop(mount).map_err(|e| ServerError::new(e.to_string()))
+    }
+
+    /// Returns whether the root website is active, even while the server is stopped.
     pub fn is_web_running(&self) -> bool {
-        self.inner.server.read().is_web_running()
+        self.is_web_running_at("/").expect("valid root mount")
     }
 
-    /// Returns the absolute directory of the web page, if one was configured.
-    ///
-    /// The path is returned whether or not the page is being served.
+    /// Returns whether this exact mount is active, even while the server is
+    /// stopped. Unknown mounts return `false`. Invalid mounts fail.
+    pub fn is_web_running_at(&self, mount: &str) -> Result<bool> {
+        self.inner
+            .server
+            .read()
+            .web()
+            .is_running(mount)
+            .map_err(|e| ServerError::new(e.to_string()))
+    }
+
+    /// Returns the absolute root site directory, even while stopped.
     pub fn web_path(&self) -> Option<PathBuf> {
-        self.inner.server.read().web_path()
+        self.web_path_at("/").expect("valid root mount")
+    }
+
+    /// Returns the configured absolute directory, even while stopped.
+    /// Unknown mounts return `None`. Invalid mounts fail.
+    pub fn web_path_at(&self, mount: &str) -> Result<Option<PathBuf>> {
+        self.inner
+            .server
+            .read()
+            .web()
+            .path(mount)
+            .map_err(|e| ServerError::new(e.to_string()))
     }
 
     /// Requests a client repaint.
@@ -4080,6 +4116,128 @@ mod connection_tests {
         // None of the above disturbed the connected client.
         value.set(5).unwrap();
         peer.wait_for_value(5);
+        assert!(server.is_connected());
+        server.stop();
+    }
+
+    #[test]
+    fn web_reload_only_blocks_changes_to_the_same_mount() {
+        if crate::test_support::isolated() {
+            return;
+        }
+        let root = WebDir::new("gui");
+        let docs = WebDir::new("old");
+        let (server, value, port) = server(web_options(&root), None);
+        let mut peer = Peer::connect(port, None);
+        peer.wait_for_value(731);
+        server.start_web_at("/docs", Some(&docs.0)).unwrap();
+        std::fs::write(docs.0.join("index.html"), "new").unwrap();
+
+        let web = server.inner.server.read().web();
+        let (entered, loading) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        *web.before_load.lock() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        thread::scope(|scope| {
+            let reload = scope.spawn(|| server.start_web_at("/docs/", None));
+            loading.recv_timeout(Duration::from_secs(5)).unwrap();
+            let stop = scope.spawn(|| server.stop_web_at("/docs"));
+            wait("stop waiting for reload", || {
+                web.pending_changes("/docs") == 2
+            });
+
+            assert!(
+                server
+                    .inner
+                    .server
+                    .try_write_for(Duration::from_secs(1))
+                    .is_some()
+            );
+            assert!(server.is_web_running_at("/docs").unwrap());
+            assert!(get(port, "/docs/").ends_with("old"));
+            server.start_web().unwrap();
+            assert!(get(port, "/").ends_with("gui"));
+            value.set(42).unwrap();
+            peer.wait_for_value(42);
+
+            resume.send(()).unwrap();
+            reload.join().unwrap().unwrap();
+            stop.join().unwrap().unwrap();
+        });
+        assert_eq!(web.pending_changes("/docs"), 0);
+        assert!(!server.is_web_running_at("/docs/").unwrap());
+        assert!(server.is_web_running());
+        server.stop();
+    }
+
+    #[test]
+    fn web_mount_changes_during_a_response_preserve_the_client_and_other_sites() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        if crate::test_support::isolated() {
+            return;
+        }
+        let root = WebDir::new("gui");
+        let docs = WebDir::new("docs");
+        let payload = vec![b'x'; 8 * 1024 * 1024];
+        std::fs::write(docs.0.join("asset"), &payload).unwrap();
+        let (server, value, port) = server(web_options(&root), Some("secret"));
+        let mut peer = Peer::connect(port, Some("secret"));
+        peer.wait_for_value(731);
+
+        server.start_web_at("/docs/", Some(&docs.0)).unwrap();
+        assert!(!server.is_web_running());
+        let missing = get(port, "/");
+        assert!(missing.starts_with("HTTP/1.1 404"));
+        assert!(missing.contains("\r\nCache-Control: no-store\r\n"));
+        let redirect = get(port, "/docs?v=1");
+        assert!(redirect.starts_with("HTTP/1.1 307"));
+        assert!(redirect.contains("\r\nLocation: /docs/?v=1\r\n"));
+        assert!(redirect.contains("\r\nCache-Control: no-store\r\n"));
+        let response = get(port, "/docs/");
+        assert!(response.ends_with("docs"));
+        assert!(response.contains("\r\nCache-Control: no-cache\r\n"));
+        let etag = response
+            .lines()
+            .find(|line| line.starts_with("ETag: "))
+            .unwrap();
+        let conditional = format!(
+            "GET /docs/ HTTP/1.1\r\nIf-None-Match: {}\r\n\r\n",
+            &etag[6..]
+        );
+        assert!(http(port, &[conditional.as_bytes()]).starts_with("HTTP/1.1 304"));
+
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"GET /docs/asset HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        for line in reader.by_ref().lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        // Leave the large body unread while other requests and updates complete.
+        server.start_web().unwrap();
+        std::fs::write(docs.0.join("asset"), "updated").unwrap();
+        server.start_web_at("/docs", None).unwrap();
+        assert!(get(port, "/docs/asset").ends_with("updated"));
+        server.stop_web_at("/docs/").unwrap();
+        assert!(get(port, "/docs/").starts_with("HTTP/1.1 404"));
+        assert!(get(port, "/").ends_with("gui"));
+        value.set(17).unwrap();
+        peer.wait_for_value(17);
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body).unwrap();
+        assert_eq!(body.len(), payload.len());
+        assert!(body == payload);
+        server.start_web_at("/docs", None).unwrap();
+        server.stop_web();
+        assert!(get(port, "/docs/").ends_with("docs"));
         assert!(server.is_connected());
         server.stop();
     }

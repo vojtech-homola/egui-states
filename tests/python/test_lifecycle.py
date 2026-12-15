@@ -427,3 +427,93 @@ def test_server_serves_web_page_on_its_port(tmp_path):
         assert read("/") == b"third"
     finally:
         server.stop()
+
+
+def test_web_mounts_have_independent_directories_and_limits(tmp_path, server_bundle):
+    """Use the generated Python server to replace, reload and stop individual sites."""
+    import urllib.request
+
+    server, _, _ = server_bundle
+    address = server.address()
+    assert address is not None
+
+    def read(path):
+        with urllib.request.urlopen(f"http://127.0.0.1:{address[1]}{path}", timeout=5) as response:
+            return response.read()
+
+    gui, docs, other = (tmp_path / name for name in ("gui", "docs", "other"))
+    for site in (gui, docs, other):
+        site.mkdir()
+        (site / "index.html").write_text(site.name)
+
+    server.stop_web(mount="/docs")
+    assert server.web_path(mount="/docs/") is None
+    with pytest.raises(RuntimeError, match="/docs/.*path"):
+        server.start_web(mount="/docs/")
+    with pytest.raises(ValueError, match="limit"):
+        server.start_web(docs, mount="/docs/", max_size=3)
+    assert server.web_path(mount="/docs/") is None
+
+    server.start_web(path=docs, mount="/docs", max_size=4)
+    assert server.web_path(mount="/docs/") == docs
+    assert server.is_web_running(mount="/docs/")
+    assert not server.is_web_running()
+    assert server.web_path() is None
+    assert read("/docs") == b"docs"
+    server.start_web(docs, mount="/příručka/")
+    assert read("/p%C5%99%C3%ADru%C4%8Dka/") == b"docs"
+    server.stop_web(mount="/příručka")
+
+    server.start_web(gui)
+    assert read("/") == b"gui"
+    with pytest.raises(ValueError, match="limit"):
+        server.start_web(other, mount="/docs/", max_size=1)
+    with pytest.raises(FileNotFoundError):
+        server.start_web(tmp_path / "missing", mount="/docs/", max_size=10)
+    assert server.web_path(mount="/docs/") == docs
+    assert read("/docs/") == b"docs"
+    server.start_web(mount="/docs/")
+    server.stop_web(mount="/docs")
+    assert not server.is_web_running(mount="/docs/")
+    assert server.web_path(mount="/docs/") == docs
+    assert read("/") == b"gui"
+
+    (docs / "index.html").write_text("longer")
+    with pytest.raises(ValueError, match="limit"):
+        server.start_web(mount="/docs/")
+    server.start_web(mount="/docs/", max_size=512 * 1024**2)
+    assert read("/docs/") == b"longer"
+    server.stop_web()
+    server.start_web(str(other), mount="/docs")
+    assert server.web_path(mount="/docs") == other
+    assert read("/docs/") == b"other"
+    server.start_web()
+    assert read("/") == b"gui"
+
+
+def test_web_mount_errors(tmp_path, local_bundle):
+    """Reject ambiguous mounts, reserved URLs and out-of-range byte limits."""
+    server, _, _ = local_bundle
+    (tmp_path / "index.html").write_text("site")
+    for mount in (
+        "",
+        "docs",
+        "//",
+        "/./",
+        "/a/..",
+        "/a//b",
+        "/a%2fb",
+        "/x?",
+        "/x#",
+        "/a\\b",
+        "/a b",
+        "/a\x00b",
+        "/egui-states/transfer/",
+    ):
+        for method in (server.start_web, server.stop_web, server.is_web_running, server.web_path):
+            with pytest.raises(ValueError, match="mount"):
+                method(mount=mount)
+    for limit in (-1, 2**64):
+        with pytest.raises(OverflowError):
+            server.start_web(tmp_path, max_size=limit)
+    assert not server.is_web_running()
