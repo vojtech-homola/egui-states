@@ -9,8 +9,8 @@ counter_gui = { path = "../../counter/gui" }
 egui_states = { workspace = true }
 showcase_gui_core = { path = "../../showcase/gui-core" }
 showcase_server = { path = "../../showcase/rust" }
-counter_server = { path = "../../counter/rust" }
 egui = { workspace = true }
 
 [dev-dependencies]
+counter_server = { path = "../../counter/rust" }
 egui_states_test_process = { path = "../../../tests/rust-process-helpers" }
