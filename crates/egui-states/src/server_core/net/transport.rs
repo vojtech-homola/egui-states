@@ -22,8 +22,9 @@ use crate::file_transfer::engine::Engine;
 use crate::protocol::WEBSOCKET_MAX_SIZE;
 use crate::protocol::close::Close;
 use crate::server_core::http::download;
+use crate::server_core::http::mounts::Routes;
 use crate::server_core::http::origin::OriginPolicy;
-use crate::server_core::http::web::{self, Dispatch, WebSite};
+use crate::server_core::http::web::{self, Dispatch};
 #[cfg(feature = "tls")]
 use crate::server_core::net::stream::Secured;
 use crate::server_core::net::stream::Stream;
@@ -94,13 +95,13 @@ pub(crate) trait Listener: Send + 'static {
     /// after which the run loop pauses briefly.
     fn accept(&mut self) -> impl Future<Output = Result<Self::Connection, String>> + Send;
 
-    /// While `site` is served or browser downloads can arrive, answers plain
+    /// While any website is served or browser downloads can arrive, answers plain
     /// HTTP requests on `connection`; the request head must arrive by
     /// `deadline`. Returns the connection when it asks to be opened, or the
     /// stream of the browser download it claimed.
     fn serve_web(
         connection: Self::Connection,
-        site: Option<Arc<WebSite>>,
+        routes: Arc<Routes>,
         transfers: &Engine,
         deadline: Instant,
         signals: &SignalsManager,
@@ -185,7 +186,7 @@ impl Listener for SocketListener {
 
     async fn serve_web(
         connection: SocketConnection,
-        site: Option<Arc<WebSite>>,
+        routes: Arc<Routes>,
         transfers: &Engine,
         deadline: Instant,
         signals: &SignalsManager,
@@ -202,7 +203,7 @@ impl Listener for SocketListener {
         let stream = connection.stream;
         // Without a page or downloads, every connection is a WebSocket.
         let downloads = transfers.has_downloads();
-        if site.is_none() && !downloads {
+        if routes.is_empty() && !downloads {
             return Served::Connection(SocketConnection::new(stream));
         }
         // Browsers abort downloads on navigation, so failures here are not
@@ -228,8 +229,8 @@ impl Listener for SocketListener {
                         Ok(None) => Ok(()),
                         Err(error) => Err(error),
                     }
-                } else if let Some(site) = site {
-                    web::serve(stream, request, &site).await
+                } else if !routes.is_empty() {
+                    web::serve(stream, request, routes).await
                 } else {
                     download::not_found(stream, request).await
                 };
@@ -488,7 +489,7 @@ pub(crate) mod memory {
 
         async fn serve_web(
             connection: MemoryConnection,
-            _site: Option<Arc<WebSite>>,
+            _routes: Arc<Routes>,
             _transfers: &Engine,
             _deadline: Instant,
             _signals: &SignalsManager,

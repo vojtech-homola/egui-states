@@ -238,7 +238,7 @@ pub(crate) mod tests {
     fn invalid(result: Result<Option<TlsIdentity>, LoadError>) -> String {
         match result {
             Err(LoadError::Invalid(message)) => message,
-            Err(LoadError::Io(error)) => panic!("expected invalid settings, got {error}"),
+            Err(error) => panic!("expected invalid settings, got {error}"),
             Ok(_) => panic!("expected invalid settings"),
         }
     }
