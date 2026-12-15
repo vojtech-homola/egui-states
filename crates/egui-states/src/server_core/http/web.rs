@@ -1,6 +1,6 @@
-//! Optional static web page served on the same port as the WebSocket.
+//! Optional static websites served on the same port as the WebSocket.
 //!
-//! While the page is served, every new connection's HTTP request head is read
+//! While any site is served, every new connection's HTTP request head is read
 //! ahead into its [`Stream`] until it is complete. The bytes stay queued in the
 //! stream, so a WebSocket upgrade is handed on with its request still unread.
 //! Other requests are answered from an in-memory snapshot of the page
@@ -8,19 +8,17 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use parking_lot::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::mounts::{self, Routes};
 use crate::server_core::net::stream::Stream;
-
-/// Shared slot holding the currently served page, read once per connection.
-pub(crate) type WebSlot = Arc<RwLock<Option<Arc<WebSite>>>>;
 
 // Large enough for browser requests carrying cookies of other localhost apps.
 pub(super) const MAX_REQUEST_HEAD: usize = 16 * 1024;
@@ -28,7 +26,7 @@ const MAX_HEADERS: usize = 64;
 const MAX_DIRECTORY_DEPTH: usize = 32;
 // A built WASM client takes a few MB, so this only stops a mistaken path such
 // as a repository root from being read into memory.
-const MAX_PAGE_SIZE: u64 = 128 * 1024 * 1024;
+pub(super) const DEFAULT_MAX_SIZE: u64 = 128 * 1024 * 1024;
 pub(super) const LINGER_TIMEOUT: Duration = Duration::from_secs(1);
 // A slow link still makes progress; a peer that accepts nothing for this long
 // has stalled and would otherwise hold its socket and page snapshot forever.
@@ -49,6 +47,8 @@ pub(crate) enum LoadError {
     /// Reading the file system failed. The error keeps the original kind and
     /// its message names the path.
     Io(io::Error),
+    /// A start without an explicit or remembered directory.
+    MissingPath(String),
     /// The directory was read but cannot be served as a page.
     Invalid(String),
 }
@@ -69,6 +69,12 @@ impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(e) => e.fmt(f),
+            Self::MissingPath(mount) if mount == "/" => {
+                f.write_str("no root directory configured. Set web_path or supply a path when starting the site")
+            }
+            Self::MissingPath(mount) => {
+                write!(f, "no directory configured for mount {mount:?}. Supply a path when starting the site")
+            }
             Self::Invalid(message) => f.write_str(message),
         }
     }
@@ -81,7 +87,7 @@ pub(crate) struct WebSite {
 
 impl WebSite {
     /// Loads every file below `root`, which must contain `index.html`.
-    pub(crate) fn load(root: &Path) -> Result<Self, LoadError> {
+    pub(super) fn load(root: &Path, max_size: u64) -> Result<Self, LoadError> {
         if !std::fs::metadata(root)
             .map_err(LoadError::reading(root))?
             .is_dir()
@@ -92,7 +98,7 @@ impl WebSite {
             )));
         }
 
-        let files = load_files(root, MAX_PAGE_SIZE)?;
+        let files = load_files(root, max_size)?;
         if !files.contains_key("index.html") {
             return Err(LoadError::Invalid(format!(
                 "web page directory {} does not contain index.html",
@@ -183,14 +189,17 @@ impl Loader {
                 // without loading all of it.
                 self.check_size(body.len() as u64)?;
                 self.size += body.len() as u64;
-                // Like common web servers, tag files by modification time and
-                // size, which avoids hashing large WASM binaries.
+                // Different mounts can serve the same URL with identical
+                // timestamps and sizes. Include the source path without
+                // hashing large WASM binaries or sending the path itself.
+                let mut source = DefaultHasher::new();
+                path.hash(&mut source);
                 let modified = metadata
                     .modified()
                     .ok()
                     .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |time| time.as_nanos());
-                let etag = format!("\"{modified:x}-{:x}\"", body.len());
+                let etag = format!("\"{:x}-{modified:x}-{:x}\"", source.finish(), body.len());
                 self.files.insert(
                     key,
                     WebFile {
@@ -210,17 +219,26 @@ impl Loader {
     fn read_file(&self, path: &Path, expected: u64) -> io::Result<Vec<u8>> {
         let limit = self.max_size.saturating_sub(self.size).saturating_add(1);
         let file = std::fs::File::open(path)?;
-        let mut body = Vec::with_capacity(expected.min(limit) as usize);
+        let mut body = Vec::new();
+        // An explicitly raised limit can exceed the platform's address space.
+        let capacity = usize::try_from(expected.min(limit))
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        body.try_reserve_exact(capacity)
+            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
         io::Read::read_to_end(&mut io::Read::take(file, limit), &mut body)?;
         Ok(body)
     }
 
     /// Fails if adding `size` bytes would exceed the page size limit.
     fn check_size(&self, size: u64) -> Result<(), LoadError> {
-        if self.size.saturating_add(size) > self.max_size {
+        if size > self.max_size.saturating_sub(self.size) {
+            let limit = if self.max_size.is_multiple_of(1024 * 1024) {
+                format!("{} MiB", self.max_size >> 20)
+            } else {
+                format!("{} bytes", self.max_size)
+            };
             return Err(LoadError::Invalid(format!(
-                "web page files exceed the {} MiB limit",
-                self.max_size >> 20
+                "web page files exceed the {limit} limit"
             )));
         }
         Ok(())
@@ -383,15 +401,19 @@ fn parse_head(buffer: &[u8]) -> Parsed {
     }
 }
 
-/// Answers one HTTP request from `site` and closes the connection.
-pub(crate) async fn serve(stream: Stream, request: HttpRequest, site: &WebSite) -> io::Result<()> {
-    serve_with_idle_timeout(stream, request, site, WRITE_IDLE_TIMEOUT).await
+/// Answers one HTTP request from the selected mount and closes the connection.
+pub(crate) async fn serve(
+    stream: Stream,
+    request: HttpRequest,
+    routes: Arc<Routes>,
+) -> io::Result<()> {
+    serve_with_idle_timeout(stream, request, routes, WRITE_IDLE_TIMEOUT).await
 }
 
 async fn serve_with_idle_timeout(
     mut stream: Stream,
     request: HttpRequest,
-    site: &WebSite,
+    routes: Arc<Routes>,
     idle_timeout: Duration,
 ) -> io::Result<()> {
     let mut buffer = vec![0; MAX_REQUEST_HEAD];
@@ -399,7 +421,7 @@ async fn serve_with_idle_timeout(
         Ok(head) => {
             // Consume the head read ahead; it is already queued, so this does not wait.
             stream.read_exact(&mut buffer[..head.length]).await?;
-            respond(&head, site)
+            respond(&head, &routes)
         }
         Err(status) => Response::error(status),
     };
@@ -419,14 +441,21 @@ async fn serve_with_idle_timeout(
             file.content_type, file.etag
         );
     } else {
-        header.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        // A mount change can immediately invalidate a redirect or a miss.
+        header.push_str("Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n");
+    }
+    if let Some(location) = response.location {
+        let _ = write!(header, "Location: {location}\r\n");
     }
     if response.status == 405 {
         header.push_str("Allow: GET, HEAD\r\n");
     }
     header.push_str("\r\n");
 
-    send_and_close(stream, &header, response.body, idle_timeout).await
+    // Keep only the selected file's shared bytes during a slow write.
+    let body = response.body;
+    drop(routes);
+    send_and_close(stream, &header, body.as_deref(), idle_timeout).await
 }
 
 /// Sends a response and closes the connection once the peer has read it.
@@ -561,7 +590,8 @@ struct Response<'a> {
     status: u16,
     content_length: Option<usize>,
     file: Option<&'a WebFile>,
-    body: Option<&'a [u8]>,
+    body: Option<Bytes>,
+    location: Option<String>,
 }
 
 impl Response<'static> {
@@ -571,24 +601,37 @@ impl Response<'static> {
             status,
             content_length: Some(body.len()),
             file: None,
-            body: Some(body),
+            body: Some(Bytes::from_static(body)),
+            location: None,
         }
     }
 }
 
-fn respond<'a>(head: &RequestHead, site: &'a WebSite) -> Response<'a> {
+fn respond<'a>(head: &RequestHead, routes: &'a Routes) -> Response<'a> {
     let is_head = match head.method.as_str() {
         "GET" => false,
         "HEAD" => true,
         _ => return Response::error(405),
     };
-    let Some(file) = resolve_path(&head.path).and_then(|path| site.get(&path)) else {
-        let mut response = Response::error(404);
-        if is_head {
-            // HEAD responses carry no body; the length still describes a GET.
-            response.body = None;
+    let file = match resolve_path(&head.path, routes) {
+        Some(Target::File(file)) => file,
+        Some(Target::Redirect(location)) => {
+            return Response {
+                status: 307,
+                content_length: Some(0),
+                file: None,
+                body: None,
+                location: Some(location),
+            };
         }
-        return response;
+        None => {
+            let mut response = Response::error(404);
+            if is_head {
+                // HEAD responses carry no body; the length still describes a GET.
+                response.body = None;
+            }
+            return response;
+        }
     };
 
     if head
@@ -601,6 +644,7 @@ fn respond<'a>(head: &RequestHead, site: &'a WebSite) -> Response<'a> {
             content_length: None,
             file: Some(file),
             body: None,
+            location: None,
         };
     }
 
@@ -608,22 +652,48 @@ fn respond<'a>(head: &RequestHead, site: &'a WebSite) -> Response<'a> {
         status: 200,
         content_length: Some(file.body.len()),
         file: Some(file),
-        body: (!is_head).then_some(&file.body[..]),
+        body: (!is_head).then(|| file.body.clone()),
+        location: None,
     }
 }
 
-/// Maps a request target to a key of the in-memory file table.
-///
-/// Only loaded files can be returned, so `..` segments cannot escape the page
-/// directory; they simply match nothing.
-fn resolve_path(target: &str) -> Option<String> {
-    let path = target.split(['?', '#']).next()?;
-    let path = path.strip_prefix('/')?;
-    let mut decoded = percent_decode(path)?;
-    if decoded.is_empty() || decoded.ends_with('/') {
-        decoded.push_str("index.html");
+enum Target<'a> {
+    File(&'a WebFile),
+    Redirect(String),
+}
+
+/// Decode once, before selecting a mount. Only the longest matching prefix
+/// owns this URL, even if its file table has no entry for the requested key.
+fn resolve_path<'a>(target: &str, routes: &'a Routes) -> Option<Target<'a>> {
+    let target = target.split('#').next()?;
+    let raw = target.split('?').next()?;
+    if !raw.starts_with('/') {
+        return None;
     }
-    Some(decoded)
+    let mut path = percent_decode(raw)?;
+    if mounts::reserved(&path)
+        || path.contains(['\\', '\0'])
+        || path.contains("//")
+        || path.split('/').any(|s| matches!(s, "." | ".."))
+    {
+        return None;
+    }
+    for (prefix, site) in routes {
+        let Some(rest) = path.strip_prefix(prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            // Use the original escaped URL so decoded bytes never reach a header.
+            return Some(Target::Redirect(format!("{raw}/{}", &target[raw.len()..])));
+        }
+        if rest.starts_with('/') {
+            if path.ends_with('/') {
+                path.push_str("index.html");
+            }
+            return site.get(&path[prefix.len() + 1..]).map(Target::File);
+        }
+    }
+    None
 }
 
 fn percent_decode(input: &str) -> Option<String> {
@@ -633,7 +703,12 @@ fn percent_decode(input: &str) -> Option<String> {
     while index < bytes.len() {
         if bytes[index] == b'%' {
             let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-            output.push(u8::from_str_radix(hex, 16).ok()?);
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            // Only literal slashes delimit segments in the browser's URL.
+            if byte == b'/' {
+                return None;
+            }
+            output.push(byte);
             index += 3;
         } else {
             output.push(bytes[index]);
@@ -661,15 +736,20 @@ fn status_line(status: u16) -> &'static str {
 mod tests {
     use super::*;
 
-    fn site(files: &[(&str, &str)]) -> (tempdir::TempDir, WebSite) {
+    fn directory(files: &[(&str, &str)]) -> tempdir::TempDir {
         let dir = tempdir::TempDir::new();
         for (name, content) in files {
             let path = dir.path().join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
         }
-        let site = WebSite::load(dir.path()).unwrap();
-        (dir, site)
+        dir
+    }
+
+    fn site(files: &[(&str, &str)]) -> (tempdir::TempDir, Routes) {
+        let dir = directory(files);
+        let site = WebSite::load(dir.path(), DEFAULT_MAX_SIZE).unwrap();
+        (dir, vec![(String::new(), Arc::new(site))])
     }
 
     // Minimal self-cleaning temporary directory; the crate has no dev-dependencies.
@@ -718,14 +798,14 @@ mod tests {
     fn load_requires_index_and_collects_nested_files() {
         let dir = tempdir::TempDir::new();
         std::fs::write(dir.path().join("app.js"), "js").unwrap();
-        let error = WebSite::load(dir.path()).err().unwrap();
+        let error = WebSite::load(dir.path(), DEFAULT_MAX_SIZE).err().unwrap();
         assert!(
             matches!(&error, LoadError::Invalid(m) if m.contains("index.html")),
             "{error}"
         );
 
         let file = dir.path().join("app.js");
-        let error = WebSite::load(&file).err().unwrap();
+        let error = WebSite::load(&file, DEFAULT_MAX_SIZE).err().unwrap();
         assert!(
             matches!(&error, LoadError::Invalid(m) if m.contains("not a directory")),
             "{error}"
@@ -733,14 +813,15 @@ mod tests {
 
         // File system failures keep their kind and name the path.
         let missing = dir.path().join("missing");
-        let error = WebSite::load(&missing).err().unwrap();
+        let error = WebSite::load(&missing, DEFAULT_MAX_SIZE).err().unwrap();
         let LoadError::Io(io_error) = &error else {
             panic!("expected an I/O error, got {error}");
         };
         assert_eq!(io_error.kind(), io::ErrorKind::NotFound);
         assert!(error.to_string().contains("missing"), "{error}");
 
-        let (_dir, site) = site(&[("index.html", "page"), ("assets/app.wasm", "wasm")]);
+        let dir = directory(&[("index.html", "page"), ("assets/app.wasm", "wasm")]);
+        let site = WebSite::load(dir.path(), DEFAULT_MAX_SIZE).unwrap();
         assert_eq!(&site.get("index.html").unwrap().body[..], b"page");
         let wasm = site.get("assets/app.wasm").unwrap();
         assert_eq!(wasm.content_type, "application/wasm");
@@ -756,9 +837,9 @@ mod tests {
             ("assets/.hidden", "x"),
             ("assets/app.js", "js"),
         ]);
-        assert!(site.get("assets/app.js").is_some());
+        assert!(site[0].1.get("assets/app.js").is_some());
         for hidden in [".env", ".git/config", "assets/.hidden"] {
-            assert!(site.get(hidden).is_none(), "{hidden}");
+            assert!(site[0].1.get(hidden).is_none(), "{hidden}");
             let response = respond(&head("GET", &format!("/{hidden}")), &site);
             assert_eq!(response.status, 404, "{hidden}");
         }
@@ -795,7 +876,7 @@ mod tests {
     fn symlink_loops_are_skipped_and_other_links_followed() {
         use std::os::unix::fs::symlink;
 
-        let (dir, _) = site(&[("index.html", "page"), ("sub/app.js", "js")]);
+        let dir = directory(&[("index.html", "page"), ("sub/app.js", "js")]);
         let shared = tempdir::TempDir::new();
         std::fs::write(shared.path().join("lib.js"), "lib").unwrap();
         // Two links to the root would recurse 2^depth times without the check.
@@ -805,7 +886,7 @@ mod tests {
         symlink(shared.path(), dir.path().join("shared")).unwrap();
         symlink(dir.path().join("sub/app.js"), dir.path().join("linked.js")).unwrap();
 
-        let site = WebSite::load(dir.path()).unwrap();
+        let site = WebSite::load(dir.path(), DEFAULT_MAX_SIZE).unwrap();
         let mut keys: Vec<_> = site.files.keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(
@@ -841,6 +922,162 @@ mod tests {
                 None => assert_eq!(response.status, 404, "{target}"),
             }
         }
+    }
+
+    #[test]
+    fn most_specific_active_mount_owns_its_whole_subtree() {
+        let root = directory(&[
+            ("index.html", "gui"),
+            ("docs/index.html", "fallback"),
+            ("docs/hidden.js", "root only"),
+            ("docs-other/index.html", "other"),
+            ("egui-states/transfer/ticket", "private"),
+        ]);
+        let docs = directory(&[
+            ("index.html", "docs"),
+            ("gui/index.html", "guide"),
+            ("api/index.html", "parent"),
+            ("api/other", "docs only"),
+        ]);
+        let api = directory(&[("index.html", "api")]);
+        let web = mounts::WebMounts::new(Some(root.path())).unwrap();
+        web.start("/docs/api/", Some(api.path()), None).unwrap();
+        web.start("/", None, None).unwrap();
+        web.start("/docs", Some(docs.path()), None).unwrap();
+        let routes = web.routes();
+        for (target, expected) in [
+            ("/", "gui"),
+            ("/docs/", "docs"),
+            ("/docs/gui/?v=2", "guide"),
+            ("/docs/api/", "api"),
+            ("/docs/api/?next=%2Fguide", "api"),
+            ("/%64ocs/index.html", "docs"),
+            ("/docs-other/", "other"),
+        ] {
+            let response = respond(&head("GET", target), &routes);
+            assert_eq!(response.body.unwrap(), expected, "{target}");
+        }
+        for target in [
+            "/docs/hidden.js",
+            "/docs/api/other",
+            "/docs/../index.html",
+            "/docs/%2e%2e/index.html",
+            "/docs%2Fapi/",
+            "/docs%2fapi",
+            "/docs%2Fhidden.js",
+            "/docs/%2Findex.html",
+            "/docs%5Cindex.html",
+            "/docs%252Findex.html",
+            "/docs/%zz",
+            "/egui-states/transfer/ticket",
+            "/egui-states%2Ftransfer/ticket",
+            "/%65gui-states/transfer/ticket",
+        ] {
+            assert_eq!(
+                respond(&head("GET", target), &routes).status,
+                404,
+                "{target}"
+            );
+        }
+        for mount in ["/egui-states/transfer", "/egui-states/transfer/files/"] {
+            assert!(web.start(mount, Some(api.path()), None).is_err());
+        }
+        let redirect = respond(&head("HEAD", "/docs/api?x=a%20b"), &routes);
+        assert_eq!(redirect.status, 307);
+        assert_eq!(redirect.location.as_deref(), Some("/docs/api/?x=a%20b"));
+        assert!(redirect.body.is_none());
+
+        web.stop("/docs/api").unwrap();
+        web.stop("/docs/").unwrap();
+        let request = head("GET", "/docs/");
+        assert_eq!(respond(&request, &web.routes()).body.unwrap(), "fallback");
+        // A connection accepted before the changes still sees its original table.
+        assert_eq!(respond(&request, &routes).body.unwrap(), "docs");
+    }
+
+    #[test]
+    fn revalidation_distinguishes_files_at_the_same_url_across_mounts() {
+        let root = directory(&[("index.html", "gui"), ("docs/index.html", "root")]);
+        let docs = directory(&[("index.html", "docs")]);
+        let modified = std::time::SystemTime::now();
+        for path in [
+            root.path().join("docs/index.html"),
+            docs.path().join("index.html"),
+        ] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        let web = mounts::WebMounts::new(Some(root.path())).unwrap();
+        web.start("/", None, None).unwrap();
+        let mut request = head("GET", "/docs/");
+        request.if_none_match = Some(respond(&request, &web.routes()).file.unwrap().etag.clone());
+        web.start("/docs", Some(docs.path()), None).unwrap();
+        assert_eq!(respond(&request, &web.routes()).body.unwrap(), "docs");
+        web.stop("/docs").unwrap();
+        web.start("/", None, None).unwrap();
+        assert_eq!(respond(&request, &web.routes()).status, 304);
+    }
+
+    #[test]
+    fn concurrent_starts_publish_whole_sites_without_losing_other_mounts() {
+        let first = directory(&[("index.html", "first")]);
+        let second = directory(&[("index.html", "second")]);
+        let web = mounts::WebMounts::default();
+        let ready = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let web = &web;
+            let ready = &ready;
+            for (mount, dir) in [
+                ("/", &first),
+                ("/docs", &first),
+                ("/docs/", &second),
+                ("/docs/api", &second),
+            ] {
+                scope.spawn(move || {
+                    ready.wait();
+                    web.start(mount, Some(dir.path()), None).unwrap();
+                });
+            }
+        });
+        let routes = web.routes();
+        assert_eq!(routes.len(), 3);
+        assert_eq!(web.pending_changes("/docs"), 0);
+        assert_eq!(respond(&head("GET", "/"), &routes).body.unwrap(), "first");
+        assert_eq!(
+            respond(&head("GET", "/docs/api/"), &routes).body.unwrap(),
+            "second"
+        );
+        let path = web.path("/docs").unwrap().unwrap();
+        let current = std::fs::read(path.join("index.html")).unwrap();
+        assert_eq!(
+            respond(&head("GET", "/docs/"), &routes).body.unwrap(),
+            current
+        );
+    }
+
+    #[test]
+    fn stopped_sites_release_data_after_the_last_snapshot() {
+        let dir = directory(&[("index.html", "old")]);
+        let web = mounts::WebMounts::default();
+        web.start("/docs", Some(dir.path()), None).unwrap();
+        let routes = web.routes();
+        let old = Arc::downgrade(&routes[0].1);
+        let body = respond(&head("GET", "/docs/"), &routes).body.unwrap();
+        std::fs::write(dir.path().join("index.html"), "new").unwrap();
+        web.start("/docs/", None, None).unwrap();
+        assert_eq!(web.routes().len(), 1);
+        assert!(old.upgrade().is_some());
+        drop(routes);
+        assert!(old.upgrade().is_none());
+        assert_eq!(body, "old");
+        let current = Arc::downgrade(&web.routes()[0].1);
+        web.stop("/docs").unwrap();
+        assert!(current.upgrade().is_none());
+        assert_eq!(web.path("/docs").unwrap().as_deref(), Some(dir.path()));
     }
 
     #[tokio::test]
@@ -885,7 +1122,7 @@ mod tests {
         };
         let served = tokio::time::timeout(
             Duration::from_secs(5),
-            serve_with_idle_timeout(stream, request, &site, Duration::from_millis(200)),
+            serve_with_idle_timeout(stream, request, Arc::new(site), Duration::from_millis(200)),
         )
         .await
         .expect("a stalled download must not block the server");
@@ -946,7 +1183,7 @@ mod tests {
         assert!(response.body.is_none());
         assert!(respond(&head("GET", "/missing"), &site).body.is_some());
 
-        let etag = site.get("index.html").unwrap().etag.clone();
+        let etag = site[0].1.get("index.html").unwrap().etag.clone();
         let mut conditional = head("GET", "/");
         conditional.if_none_match = Some(format!("\"other\", {etag}"));
         let response = respond(&conditional, &site);

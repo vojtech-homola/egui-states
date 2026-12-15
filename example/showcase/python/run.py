@@ -336,6 +336,7 @@ def main() -> StatesServer:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--web", action="store_true", help="serve the built browser GUI on the server port")
+    parser.add_argument("--docs", type=Path, help="serve a separate documentation directory at /docs/")
     parser.add_argument("--interactive", action="store_true", help="leave the server running and return to the console")
     parser.add_argument(
         "--tls", action="store_true", help="encrypt connections with a certificate generated for this run"
@@ -355,6 +356,8 @@ def main() -> StatesServer:
                 previous_handlers[signum] = signal.signal(signum, lambda *_: stopped.set())
         if args.web:
             server.start_web()
+        if args.docs is not None:
+            server.start_web(args.docs, mount="/docs/")
         server.start(args.port, (127, 0, 0, 1))
         print(f"Showcase server listening on {args.port}", flush=True)
         if args.interactive:

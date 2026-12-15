@@ -23,8 +23,8 @@ use crate::protocol::close::{self, Close};
 use crate::protocol::request::RequestFailure;
 use crate::protocol::{FRAME_FLUSH_SIZE, FastVec, MAX_MSG_COUNT, ServerHeader, serialize};
 use crate::server_core::admission::{ClientPolicy, Request};
+use crate::server_core::http::mounts::{Routes, WebMounts};
 use crate::server_core::http::origin::OriginPolicy;
-use crate::server_core::http::web::{WebSite, WebSlot};
 use crate::server_core::net::heartbeat::{Activity, Heartbeat};
 use crate::server_core::net::sender::{LaneReceiver, MessageReceiver, MessageSender, SenderData};
 use crate::server_core::net::socket_reader::{ClientMessage, SocketReader, Watched};
@@ -141,7 +141,7 @@ pub(crate) async fn run<L: Listener>(
     rx: MessageReceiver,
     stop_event: Event,
     handshake: Handshake,
-    web: WebSlot,
+    web: Arc<WebMounts>,
     session: Session,
 ) -> MessageReceiver {
     let Session {
@@ -205,10 +205,10 @@ pub(crate) async fn run<L: Listener>(
             s = listener.accept(), if pending.len() < MAX_PENDING_CONNECTIONS => {
                 match s {
                     Ok(connection) => {
-                        let site = web.read().clone();
+                        let routes = web.routes();
                         pending.spawn(accept_client::<L>(
                             connection,
-                            site,
+                            routes,
                             handshake.clone(),
                             admission.clone(),
                             signals.clone(),
@@ -427,14 +427,14 @@ fn close_unread<L: Listener>(pending: &mut JoinSet<Accepted<L>>, mut sink: L::Si
 /// yield `None`. Failures never touch the current client's connection.
 async fn accept_client<L: Listener>(
     connection: L::Connection,
-    site: Option<Arc<WebSite>>,
+    routes: Arc<Routes>,
     handshake: Handshake,
     admission: Admission,
     signals: SignalsManager,
     transfers: Engine,
 ) -> Accepted<L> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let connection = match L::serve_web(connection, site, &transfers, deadline, &signals).await {
+    let connection = match L::serve_web(connection, routes, &transfers, deadline, &signals).await {
         Served::Connection(connection) => connection,
         Served::Download(streaming) => return Accepted::Download(streaming),
         Served::Done => return Accepted::Nothing,
@@ -1423,7 +1423,6 @@ mod run_tests {
 
     use bytes::Bytes;
     use futures_util::SinkExt;
-    use parking_lot::RwLock;
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
@@ -1591,7 +1590,7 @@ mod run_tests {
                     token: None,
                     origins: Default::default(),
                 },
-                Arc::new(RwLock::new(None)),
+                Arc::default(),
                 Session {
                     sender: sender.clone(),
                     connected: connected.clone(),
