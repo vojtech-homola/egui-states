@@ -6,7 +6,7 @@ description = "Throughput, latency and hot-path benchmarks for egui_states"
 license = "MIT"
 publish = false
 
-[dependencies]
+[dev-dependencies]
 egui = { workspace = true }
 egui_states = { workspace = true, features = ["bench"] }
 bytes = "1.11"

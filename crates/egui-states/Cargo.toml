@@ -70,15 +70,14 @@ httparse = { version = "1.10", optional = true }
 # Tickets and zip checksums of browser downloads.
 getrandom = { version = "0.4", optional = true }
 crc32fast = { version = "1.5", optional = true }
-# TLS. The `ring` backend is passed explicitly wherever rustls needs one, so
+# TLS. The AWS-LC provider is passed explicitly wherever rustls needs one, so
 # the process-wide default provider is never installed or used.
 tokio-rustls = { version = "0.26", default-features = false, features = [
-    "ring",
+    "aws_lc_rs",
 ], optional = true }
 # The server's certificate when none is supplied, created in memory.
 rcgen = { version = "0.14", default-features = false, features = [
-    "crypto",
-    "ring",
+    "aws_lc_rs",
 ], optional = true }
 # The native client's `Tls::System` mode: the operating system's trust store.
 rustls-platform-verifier = { version = "0.7", optional = true }
