@@ -329,7 +329,7 @@ impl Hub {
 
     #[cold]
     fn notify_slow(&self) {
-        if self.waiters.swap(0, Ordering::AcqRel) > 0 {
+        if self.waiters.swap(0, Ordering::SeqCst) > 0 {
             self.wake.notify_waiters();
         }
     }

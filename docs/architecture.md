@@ -559,19 +559,22 @@ recovering from storage cannot invalidate another viewer's position.
   versions of a region gets the current block or band. Adjacent spans
   merge, and a header change can travel with the patch or on its own.
 - Keyed images and buffers compare the live keys and their versions with
-  the viewer's known keys. Removal needs no tombstone. Recreating a key
-  invalidates its old baseline. A viewer finishes its sweep before
-  starting another, so a hot key cannot monopolize the connection.
+  the viewer's known keys. Each keyed state caches up to 64 MiB of
+  encoded payloads across all viewers. Removing a key needs no tombstone.
+  Recreating a key invalidates its old baseline. A viewer finishes its
+  sweep before starting another, so a hot key cannot monopolize the
+  connection.
 - Complete data and image sets can share encoded bytes with the active
   writer. The hub releases its cached encodings on last disconnect.
   Per-viewer storage includes cursors, known keys and the current batch.
   The shared metadata scales with the live state and its modified regions.
 
-A viewer tries each storage lock without waiting. Contention schedules that
-state for retry after 5 ms. Producers acquire storage before the slot cache
-or event journal. Viewers never acquire storage while holding a slot lock
-and never hold either lock during socket I/O. Encoding a large buffer or
-image from storage can delay a writer of that state for the copy.
+A viewer tries each storage lock without waiting. After one prompt retry,
+continued contention schedules that state for retry after 5 ms. Producers
+acquire storage before the slot cache or event journal. Viewers never
+acquire storage while holding a slot lock and never hold either lock during
+socket I/O. Encoding a large buffer or image from storage can delay a
+writer of that state for the copy.
 
 ### Delivery and recovery
 

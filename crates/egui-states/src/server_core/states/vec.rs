@@ -81,7 +81,7 @@ impl List {
     /// every earlier baseline, including edits made before this same append.
     fn track(&mut self, seq: u64, reset: bool) {
         let large = self.values.len() > 256 || self.bytes > 8192;
-        if reset || large == self.versions.is_empty() {
+        if reset || self.front > isize::MAX as usize || large == self.versions.is_empty() {
             self.base = seq;
             self.front = 0;
             self.versions.clear();
@@ -110,7 +110,8 @@ impl List {
         }
         let remove = front - pos.front;
         let kept = pos.end - front;
-        let mut cost = (remove + end - pos.end) * 16;
+        let mut cost = (remove + (end - pos.end)) * 16;
+        cost += self.values[kept..].iter().map(Bytes::len).sum::<usize>();
         let mut edits = Vec::new();
         for (i, &version) in self.versions.iter().take(kept).enumerate() {
             if version > pos.seq {

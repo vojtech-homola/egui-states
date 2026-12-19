@@ -738,7 +738,7 @@ fn key_churn_is_bounded_and_ends_equal_to_the_server() {
             let slot::SlotInner::Keyed(slot) = &states.slot(index).inner else {
                 unreachable!()
             };
-            assert!(slot.cache.lock().len() <= bound);
+            assert!(slot.cache.lock().entries.len() <= bound);
         }
     }
     for index in [MULTI, IMAGES] {

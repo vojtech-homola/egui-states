@@ -414,6 +414,17 @@ impl StoredImage {
                 }
             }
         }
+        if rects.len() > 1 {
+            let pixels = rects
+                .iter()
+                .map(|[y, x, bottom, right]| (bottom - y) * (right - x))
+                .sum::<usize>();
+            if self.data.len() - pixels * self.image_type.bytes_per_pixel()
+                <= (rects.len() - 1) * 16
+            {
+                return snapshot().map(Capture::snapshot);
+            }
+        }
         let mut content = Vec::new();
         if rects.is_empty() && rev.header > pos.seq {
             content.push((header().map_err(|_| ())?.into(), false));

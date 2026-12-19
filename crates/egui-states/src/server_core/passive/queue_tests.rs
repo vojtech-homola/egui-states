@@ -1226,3 +1226,44 @@ fn the_last_disconnect_during_a_bulk_set_releases_the_encoding() {
     let mut next = states.join();
     assert_eq!(applied_data(&states.drain(&mut next, DATA)), raw(&[42]));
 }
+
+#[test]
+fn recovery_never_evicts_the_encoding_shared_by_current_viewers() {
+    let states = States::new();
+    states.data.set(u16_slice(&[0; 512]), false).unwrap();
+    let mut first = states.join();
+    let mut second = states.join();
+    states.catch_up(&mut first);
+    states.catch_up(&mut second);
+    states.data.add(u16_slice(&[9]), false).unwrap();
+    let delta = states.drain(&mut first, DATA);
+    let mut joining = states.join();
+    let snapshot = states.drain(&mut joining, DATA);
+    assert_eq!(applied_data(&snapshot).len(), 1026);
+    let reused = states.drain(&mut second, DATA);
+    assert_eq!(delta[0][0].0.as_ptr(), reused[0][0].0.as_ptr());
+}
+
+#[test]
+fn a_reset_during_encoding_cannot_repopulate_the_cache() {
+    let slot = StateSlot::new(Kind::Snapshot);
+    let mut cursor = Cursor::new(Kind::Snapshot);
+    let mut out = Turn::default();
+    take_whole_captured(
+        &slot,
+        &mut cursor,
+        || Some(()),
+        |_, _| Ok(Capture::snapshot(())),
+        |()| {
+            slot.replace(None, None, 0, &std::sync::atomic::AtomicUsize::new(1));
+            Ok(vec![(SenderData::Shared(Bytes::from_static(&[42])), false)])
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert!(cursor.is_dirty(&slot));
+    let slot::SlotInner::Snapshot(state) = &slot.inner else {
+        unreachable!()
+    };
+    assert!(state.cache.lock().is_none());
+}

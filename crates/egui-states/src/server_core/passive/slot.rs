@@ -42,6 +42,14 @@ pub(crate) struct Patch {
 }
 
 impl Patch {
+    /// For the same target prefer a producer's full replacement, then
+    /// the most recent source. A lagging viewer cannot displace a patch
+    /// that viewers keeping up with the stream can reuse.
+    pub fn preferred_to(&self, old: &Self) -> bool {
+        let rank = |p: &Patch| (p.to.seq, p.from.map_or(u64::MAX, |pos| pos.seq));
+        rank(self) > rank(old)
+    }
+
     pub fn applies(&self, pos: Position, head: u64) -> bool {
         self.to.seq == head && self.from.is_none_or(|from| from == pos)
     }
@@ -54,8 +62,46 @@ pub(crate) struct SnapshotSlot {
 
 #[derive(Default)]
 pub(crate) struct KeyedSlot {
-    pub cache: Mutex<NoHashMap<u32, Patch>>,
+    pub cache: Mutex<KeyedCache>,
     pub reset: AtomicU64,
+}
+
+/// A collection can be much larger than the transfer window. Bound
+/// retained encodings independently of the size of authoritative storage.
+const KEYED_CACHE_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+pub(crate) struct KeyedCache {
+    pub(super) entries: NoHashMap<u32, Patch>,
+    bytes: usize,
+}
+
+impl KeyedCache {
+    pub(super) fn insert(&mut self, key: u32, patch: Patch) {
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|old| !patch.preferred_to(old))
+        {
+            return;
+        }
+        self.remove(&key);
+        let len = update_len(&patch.bytes);
+        // Bypass a full cache without flushing unrelated hot keys.
+        if len <= KEYED_CACHE_BYTES - self.bytes {
+            self.bytes += len;
+            self.entries.insert(key, patch);
+        }
+    }
+
+    fn remove(&mut self, key: &u32) {
+        if let Some(old) = self.entries.remove(key) {
+            self.bytes -= update_len(&old.bytes);
+            if self.entries.is_empty() && self.entries.capacity() > 256 {
+                self.entries = Default::default();
+            }
+        }
+    }
 }
 
 /// A removal or reset of a take state, queued in order with its takes.
@@ -178,7 +224,7 @@ impl StateSlot {
     pub(crate) fn clear_cache(&self) {
         match &self.inner {
             SlotInner::Snapshot(s) => *lock_slot(&s.cache) = None,
-            SlotInner::Keyed(k) => *lock_slot(&k.cache) = NoHashMap::default(),
+            SlotInner::Keyed(k) => *lock_slot(&k.cache) = KeyedCache::default(),
             SlotInner::Takes(t) => {
                 let mut j = lock_slot(&t.journal);
                 j.clear_queue();
@@ -227,6 +273,10 @@ impl StateSlot {
                     bytes: bytes.clone(),
                 })
         };
+        // Publish the version before clearing a cached encoding, so a
+        // concurrent older capture cannot restore it after a reset.
+        self.dirty.store(false, Ordering::Relaxed);
+        self.seq.store(seq, Ordering::SeqCst);
         match (&self.inner, key) {
             (SlotInner::Snapshot(slot), None) => {
                 let mut cache = lock_slot(&slot.cache);
@@ -241,13 +291,11 @@ impl StateSlot {
                 }
             }
             (SlotInner::Keyed(slot), None) => {
-                *lock_slot(&slot.cache) = NoHashMap::default();
+                *lock_slot(&slot.cache) = KeyedCache::default();
                 slot.reset.store(seq, Ordering::Release);
             }
             _ => unreachable!(),
         }
-        self.dirty.store(false, Ordering::Relaxed);
-        self.seq.store(seq, Ordering::SeqCst);
         seq
     }
 
@@ -464,4 +512,35 @@ impl Cursor {
             Self::Takes(t) => !t.cached.is_empty() || t.seq != head,
         }
     }
+}
+
+#[test]
+fn keyed_encodings_are_bounded_and_prefer_the_latest_source() {
+    use bytes::Bytes;
+    // The patches reference the same allocation. Account for each as if
+    // it belonged to a different live key.
+    let bytes: Update = vec![(Bytes::from(vec![0; 1 << 20]), false)].into();
+    let patch = |from: u64| Patch {
+        from: Some(Position {
+            seq: from,
+            ..Default::default()
+        }),
+        to: Position {
+            seq: 10,
+            ..Default::default()
+        },
+        bytes: bytes.clone(),
+    };
+    let mut cache = KeyedCache::default();
+    for key in 0..100 {
+        cache.insert(key, patch(8));
+    }
+    assert_eq!(cache.bytes, KEYED_CACHE_BYTES);
+    assert_eq!(cache.entries.len(), KEYED_CACHE_BYTES >> 20);
+    cache.insert(0, patch(1));
+    assert_eq!(cache.entries[&0].from.unwrap().seq, 8);
+    cache.remove(&0);
+    cache.insert(99, patch(2));
+    assert_eq!(cache.bytes, KEYED_CACHE_BYTES);
+    assert!(cache.entries.contains_key(&99));
 }

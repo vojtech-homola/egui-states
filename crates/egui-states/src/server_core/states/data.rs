@@ -187,6 +187,15 @@ impl Stored {
                 }
             }
         }
+        // Each separate range also needs a transport header. Prefer
+        // one replacement when fragmentation costs more than a snapshot.
+        if ranges.len() > 1 {
+            let replaced = ranges.iter().map(|r| r.len()).sum::<usize>();
+            let kept = pos.end - front;
+            if (kept - replaced) * unit <= 16 * (ranges.len() - 1) {
+                return full();
+            }
+        }
         for range in ranges {
             let offset = range.start - front;
             let n = range.len() as u64;
@@ -300,6 +309,12 @@ impl Revision {
     fn remove(&mut self, index: usize, size: usize) {
         if index == 0 {
             self.front += size;
+            if self.front > isize::MAX as usize {
+                self.front = 0;
+                self.base = self.seq;
+                self.blocks.clear();
+                return;
+            }
             while self
                 .blocks
                 .first_key_value()
@@ -643,7 +658,9 @@ impl Data {
             let lock = self.scheduler.lock(KEY);
             let mut w = self.storage.write();
             let previous = w.value.take();
-            self.mirror.replace(None, None, 0);
+            if previous.is_some() {
+                self.mirror.replace(None, None, 0);
+            }
             let generation = self.scheduler.sendable();
             drop(w);
             if let Some(generation) = generation

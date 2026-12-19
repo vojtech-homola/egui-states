@@ -375,7 +375,8 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
     let ending = loop {
         // Wait before taking storage or advancing any cursor. While stalled,
         // heartbeat and shutdown still run, and updates coalesce in storage.
-        if (!pacing || !pending.is_empty()) && !window.ready(pending.front().map_or(1, Bytes::len))
+        if (!pacing || !pending.is_empty())
+            && !window.ready(pending.front().map_or(BULK_BATCH_BYTES, Bytes::len))
         {
             tokio::select! {
                 biased;
@@ -466,6 +467,9 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
                         .in_flight(frames.iter().map(Bytes::len).sum::<usize>());
                     pacing = !frames.is_empty() && !more_units;
                     pending = frames;
+                    if pending.is_empty() {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 Err(()) => {
                     signals.error(format_args!(
@@ -557,7 +561,7 @@ impl Turns {
                 break;
             };
             let start = turn.messages.len();
-            let more = take_one(states, cursors, retry_at, index, now, &mut turn)?;
+            take_one(states, cursors, retry_at, index, now, &mut turn)?;
             bulk_bytes += turn.messages[start..]
                 .iter()
                 .map(|(m, _)| m.len())
@@ -565,16 +569,17 @@ impl Turns {
             if bulk_bytes >= BULK_BATCH_BYTES
                 || turn.messages.len() >= crate::protocol::MAX_MSG_COUNT
             {
-                more_units |= more
-                    || states.iter().enumerate().any(|(i, s)| {
-                        i != index
-                            && s.class != Class::Small
-                            && cursors[i].is_dirty(&s.slot)
-                            && retry_at[i].is_none_or(|t| now >= t)
-                    });
                 break;
             }
         }
+        // Some units (e.g. selecting a cached key for recovery) advance
+        // a cursor without emitting a message. The iteration cap can
+        // therefore end a batch before either payload limit is reached.
+        more_units |= states.iter().enumerate().any(|(i, s)| {
+            s.class != Class::Small
+                && cursors[i].is_dirty(&s.slot)
+                && retry_at[i].is_none_or(|t| now >= t)
+        });
         if let Some(duration) = conn.take_repaint()
             && let Ok(update) = serialize::<_, 32>(&ServerHeader::Update(duration))
         {
@@ -640,7 +645,15 @@ fn take_one(
     turn.blocked = false;
     let more = state.take(&states[index].slot, &mut cursors[index], turn)?;
     if turn.blocked {
-        retry_at[index] = Some(now + RETRY);
+        // The producer may still be releasing the lock that protected
+        // its version mark. Give it one scheduling turn before arming
+        // the longer retry. Never retry twice in this batch.
+        let delay = if retry_at[index].is_none() {
+            Duration::from_nanos(1)
+        } else {
+            RETRY
+        };
+        retry_at[index] = Some(now + delay);
         turn.blocked = false;
         Ok(false)
     } else {

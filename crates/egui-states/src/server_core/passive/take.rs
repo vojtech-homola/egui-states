@@ -131,7 +131,7 @@ pub(crate) fn take_whole_captured<G, C>(
     *pos = patch.to;
     // A replacement may have been published while encoding. Never evict it.
     let mut cache = lock_slot(&state.cache);
-    if cache.as_ref().is_none_or(|old| old.to.seq <= seq) {
+    if slot.seq() == seq && cache.as_ref().is_none_or(|old| patch.preferred_to(old)) {
         *cache = Some(patch);
     }
     Ok(false)
@@ -192,6 +192,7 @@ pub(crate) fn take_keyed<G>(
             break;
         };
         if let Some(patch) = lock_slot(&state.cache)
+            .entries
             .get(&key)
             .filter(|p| p.applies(pos, seq))
         {
@@ -206,6 +207,13 @@ pub(crate) fn take_keyed<G>(
             lock_slot(&state.cache).insert(key, patch);
         }
         break;
+    }
+    if k.pending.is_empty()
+        && k.known.is_empty()
+        && (k.pending.capacity() > 256 || k.known.capacity() > 256)
+    {
+        k.pending = Default::default();
+        k.known = Default::default();
     }
     Ok(!k.pending.is_empty() || k.seq != head)
 }
