@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 
 use super::*;
-use crate::protocol::ServerHeader;
 use crate::protocol::data::{DataType, MultiDataHeader};
 use crate::protocol::image::{ImageMultiHeader, ImageType};
+use crate::protocol::{FastVec, ServerHeader};
 use crate::server_core::net::sender::{MessageSender, SenderData};
 use crate::server_core::signals::SignalsManager;
 use crate::server_core::states::data::{Data, DataMulti, u16_slice};
@@ -370,12 +370,7 @@ fn a_change_flags_the_slot_and_wakes_once() {
             assert_eq!(units.len(), 2, "state {index}");
             units.remove(0);
         }
-        if index == LIST || index == MAP {
-            // Both item changes are delivered, not the whole collection.
-            assert_eq!(units.iter().flatten().count(), 2, "state {index}");
-        } else {
-            assert_eq!(bytes(&units), bytes(&expected), "state {index}");
-        }
+        assert_eq!(bytes(&units), bytes(&expected), "state {index}");
         states.leave(&fresh);
 
         let mut third = pin!(states.hub.wake.notified());
@@ -485,14 +480,14 @@ fn a_dropped_client_write_does_not_flag() {
 #[test]
 fn a_captured_snapshot_is_encoded_after_the_storage_lock() {
     let storage = parking_lot::RwLock::new(Bytes::from_static(&[1]));
-    let slot = StateSlot::new(Kind::Whole);
-    let mut cursor = Cursor::new(Kind::Whole);
+    let slot = StateSlot::new(Kind::Snapshot);
+    let mut cursor = Cursor::new(Kind::Snapshot);
     let mut out = Turn::default();
     take_whole_captured(
         &slot,
         &mut cursor,
         || storage.try_read(),
-        |value| Bytes::clone(value),
+        |value, _| Ok(Capture::snapshot(Bytes::clone(value))),
         |value| {
             assert!(storage.try_write().is_some(), "the storage is still locked");
             Ok(vec![(SenderData::Shared(value), false)])
@@ -504,15 +499,13 @@ fn a_captured_snapshot_is_encoded_after_the_storage_lock() {
     assert!(!cursor.is_dirty(&slot));
 }
 
-/// Producers never lock `Hub::conns`, snapshot-only producers (`Value`,
-/// `ValueStatic`) never lock the snapshot cache, and item-burst producers
-/// (`VecState`, `MapState`) never lock the journal once in burst mode.
+/// Value and collection writes do not acquire a connection or cache lock.
 #[test]
 fn producers_never_wait_for_hub_conns_or_snapshot_cache() {
     let states = Arc::new(States::new());
     let _viewer = states.join();
-    // Put LIST and MAP into item-burst mode.
-    for v in 0..=ITEM_QUEUE_LIMIT as u8 {
+    // Seed small collections.
+    for v in 0..16u8 {
         states.list.append_item(Bytes::from(vec![v])).unwrap();
         states
             .map
@@ -521,7 +514,7 @@ fn producers_never_wait_for_hub_conns_or_snapshot_cache() {
     }
 
     // Hold Hub::conns write lock, snapshot caches for VALUE/STATIC, and
-    // whole journals for LIST/MAP simultaneously.
+    // the corresponding caches for LIST/MAP simultaneously.
     let conns_guard = states.hub.conns.write();
     let slot::SlotInner::Snapshot(val_slot) = &states.slot(VALUE).inner else {
         unreachable!()
@@ -529,16 +522,16 @@ fn producers_never_wait_for_hub_conns_or_snapshot_cache() {
     let slot::SlotInner::Snapshot(static_slot) = &states.slot(STATIC).inner else {
         unreachable!()
     };
-    let slot::SlotInner::Whole(list_slot) = &states.slot(LIST).inner else {
+    let slot::SlotInner::Snapshot(list_slot) = &states.slot(LIST).inner else {
         unreachable!()
     };
-    let slot::SlotInner::Whole(map_slot) = &states.slot(MAP).inner else {
+    let slot::SlotInner::Snapshot(map_slot) = &states.slot(MAP).inner else {
         unreachable!()
     };
     let _g1 = val_slot.cache.lock();
     let _g2 = static_slot.cache.lock();
-    let _g3 = list_slot.journal.lock();
-    let _g4 = map_slot.journal.lock();
+    let _g3 = list_slot.cache.lock();
+    let _g4 = map_slot.cache.lock();
 
     let producer = {
         let states = states.clone();
@@ -591,11 +584,11 @@ fn keyed_states_flag_only_the_changed_key() {
     let units = states.drain(&mut viewer, MULTI);
     assert_eq!(units.len(), 2);
     assert!(matches!(
-        header(&units[0][0].0),
+        header(&units[1][0].0),
         ServerHeader::MultiData(18, MultiDataHeader::Modify(2, _))
     ));
     assert!(matches!(
-        header(&units[1][0].0),
+        header(&units[0][0].0),
         ServerHeader::MultiData(18, MultiDataHeader::Remove(3))
     ));
     let units = states.drain(&mut viewer, IMAGES);
@@ -646,7 +639,7 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
     let Cursor::Keyed(kc) = &viewer.cursors[IMAGES] else {
         unreachable!()
     };
-    let queued: Vec<u32> = kc.pending.iter().map(|&(k, _, _)| k).collect();
+    let queued: Vec<u32> = kc.pending.iter().copied().collect();
     assert_eq!(queued, [1, 3, 5]);
 
     states.images.remove_index(3).unwrap();
@@ -663,7 +656,8 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
             (key_of(message).unwrap(), removed)
         })
         .collect::<Vec<_>>();
-    assert_eq!(keys, [(1, false), (3, true), (5, false), (9, false)]);
+    // The viewer never received key 3, so it needs no removal.
+    assert_eq!(keys, [(1, false), (5, false), (9, false)]);
 
     // A reset between two keys starts over.
     states.images.reset_images().unwrap();
@@ -725,16 +719,14 @@ fn a_keyed_snapshot_is_a_reset_then_one_key_per_call() {
     assert_eq!(order, sync_order);
 }
 
-/// A sliding window of keys does not leave the shared journal or a slow passive
-/// tracking every key ever set: the journal stays within twice the keys of the
-/// state plus the slack, and catches up with one reset and the present keys.
+/// Cache space is bounded by the number of live keys even when a viewer stalls.
 #[test]
 fn key_churn_is_bounded_and_ends_equal_to_the_server() {
     let states = States::new();
     let mut viewer = states.join();
     states.catch_up(&mut viewer);
     // The state holds 11 keys between a set and the removal after it.
-    let bound = 2 * 11 + KEY_SLACK;
+    let bound = 11;
     for k in 0..100_000u32 {
         states.multi.set(k, u16_slice(&[1]), false).unwrap();
         states.images.set_image(k, image(1), None, false).unwrap();
@@ -746,7 +738,7 @@ fn key_churn_is_bounded_and_ends_equal_to_the_server() {
             let slot::SlotInner::Keyed(slot) = &states.slot(index).inner else {
                 unreachable!()
             };
-            assert!(slot.journal.lock().keys.len() <= bound);
+            assert!(slot.cache.lock().len() <= bound);
         }
     }
     for index in [MULTI, IMAGES] {
@@ -835,6 +827,10 @@ pub(super) fn apply_data(data: &mut Vec<u8>, message: &[u8]) {
         ServerHeader::Data(_, DataHeader::All(_, transport, len, update)) => {
             (transport, len, update)
         }
+        ServerHeader::Data(_, DataHeader::Drain(start, count, _)) => {
+            data.drain(2 * start as usize..2 * (start + count) as usize);
+            return;
+        }
         // The data is not set yet.
         ServerHeader::Data(_, DataHeader::Reset) => {
             data.clear();
@@ -850,7 +846,9 @@ pub(super) fn apply_data(data: &mut Vec<u8>, message: &[u8]) {
     match transport {
         TransportType::Set(_) => *data = elements.to_vec(),
         TransportType::Add(_) => data.extend_from_slice(elements),
-        _ => panic!("unexpected data transport"),
+        TransportType::Replace(start, count) => {
+            data[2 * start as usize..2 * (start + count) as usize].copy_from_slice(elements);
+        }
     }
 }
 
@@ -1046,12 +1044,13 @@ fn snapshots_are_built_without_the_slot_lock() {
     )
     .unwrap();
 
-    let slot = StateSlot::new(Kind::Whole);
-    let mut cursor = Cursor::new(Kind::Whole);
-    take_whole(
+    let slot = StateSlot::new(Kind::Snapshot);
+    let mut cursor = Cursor::new(Kind::Snapshot);
+    take_whole_captured(
         &slot,
         &mut cursor,
         || Some(()),
+        |_, _| Ok(Capture::snapshot(())),
         |_| {
             slot::assert_no_slot_lock();
             Ok(Vec::new())
@@ -1139,16 +1138,16 @@ fn disconnecting_last_passive_clears_slot_caches() {
     let slot::SlotInner::Snapshot(val_slot) = &states.slot(VALUE).inner else {
         unreachable!()
     };
-    let slot::SlotInner::Whole(data_slot) = &states.slot(DATA).inner else {
+    let slot::SlotInner::Snapshot(data_slot) = &states.slot(DATA).inner else {
         unreachable!()
     };
     assert!(val_slot.cache.lock().is_some());
-    assert!(data_slot.journal.lock().base.is_some());
+    assert!(data_slot.cache.lock().is_some());
 
     // Leaving v2 (count -> 0) clears caches.
     states.leave(&v2);
     assert!(val_slot.cache.lock().is_none());
-    assert!(data_slot.journal.lock().base.is_none());
+    assert!(data_slot.cache.lock().is_none());
 }
 
 /// A contended storage lock returns immediately with `blocked == true` and
@@ -1166,7 +1165,7 @@ fn contended_storage_lock_sets_blocked_without_sleeping() {
         &slot,
         &mut cursor,
         || storage.try_read(),
-        |v| Bytes::clone(v),
+        |v, _| Ok(Capture::snapshot(Bytes::clone(v))),
         |v| Ok(vec![(SenderData::Shared(v), false)]),
         &mut out,
     )
@@ -1183,7 +1182,7 @@ fn contended_storage_lock_sets_blocked_without_sleeping() {
         &slot,
         &mut cursor,
         || storage.try_read(),
-        |v| Bytes::clone(v),
+        |v, _| Ok(Capture::snapshot(Bytes::clone(v))),
         |v| Ok(vec![(SenderData::Shared(v), false)]),
         &mut out,
     )

@@ -1,6 +1,5 @@
-//! Bases, queued updates and takes of passive slots: the rules each mark
-//! applies, and what a connection receives. A viewer that has not taken its
-//! cursors yet stands for a gated passive client.
+//! End-to-end cursor and event tests without sockets. A gated viewer
+//! keeps its cursor while other viewers advance.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -69,383 +68,11 @@ fn take_events(units: &[Frames]) -> Vec<String> {
     events
 }
 
-fn whole_journal(slot: &StateSlot) -> &slot::WholeSlot {
-    let slot::SlotInner::Whole(w) = &slot.inner else {
-        panic!("not a whole slot");
-    };
-    w
-}
-
-fn keyed_journal(slot: &StateSlot) -> &slot::KeyedSlot {
-    let slot::SlotInner::Keyed(k) = &slot.inner else {
-        panic!("not a keyed slot");
-    };
-    k
-}
-
 fn take_journal(slot: &StateSlot) -> &slot::TakeSlot {
     let slot::SlotInner::Takes(t) = &slot.inner else {
         panic!("not a take slot");
     };
     t
-}
-
-/// Whether `viewer` would miss the fast path of a whole state and fall back to
-/// a snapshot.
-fn whole_needs_snapshot(states: &States, viewer: &TestViewer, index: usize) -> bool {
-    let w = whole_journal(states.slot(index));
-    let Cursor::Whole(pos) = viewer.cursors[index] else {
-        panic!("not a whole cursor");
-    };
-    if w.item_burst.load(Ordering::Acquire) {
-        return true;
-    }
-    w.journal.lock().try_read(pos).is_none()
-}
-
-/// A set gives a base, which replaces any prior base and queue; updates after
-/// a base are sent after it, in order, in the same unit; and the connection
-/// ends on the server's data without taking a snapshot.
-#[test]
-fn a_set_gives_a_base_and_updates_follow_it_in_order() {
-    let states = States::new();
-    let mut viewer = states.join();
-    states.data.set(u16_slice(&[1]), false).unwrap();
-    assert!(
-        whole_journal(states.slot(DATA))
-            .journal
-            .lock()
-            .base
-            .is_some()
-    );
-    assert!(!whole_needs_snapshot(&states, &viewer, DATA));
-    states.data.add(u16_slice(&[2]), false).unwrap();
-    assert_eq!(
-        whole_journal(states.slot(DATA))
-            .journal
-            .lock()
-            .updates
-            .len(),
-        1
-    );
-    // A newer set replaces the base and the queue.
-    states.data.set(u16_slice(&[5]), false).unwrap();
-    assert_eq!(
-        whole_journal(states.slot(DATA))
-            .journal
-            .lock()
-            .updates
-            .len(),
-        0
-    );
-    states.data.add(u16_slice(&[6]), false).unwrap();
-    states.data.add(u16_slice(&[7]), false).unwrap();
-    let units = states.drain(&mut viewer, DATA);
-    assert_eq!(units.len(), 1, "the base and its updates are one unit");
-    assert_eq!(units[0].len(), 3);
-    assert_eq!(applied_data(&units), raw(&[5, 6, 7]));
-    assert_eq!(states.hub.stats.counts().snapshots, 0);
-}
-
-/// An update for a viewer that has never received a base still falls back to a
-/// snapshot that holds both the prior content and the update.
-#[test]
-fn an_update_without_a_base_still_converges_via_snapshot() {
-    let states = States::new();
-    states.data.set(u16_slice(&[1]), false).unwrap();
-    let mut viewer = states.join();
-    states.data.add(u16_slice(&[2]), false).unwrap();
-    assert!(whole_needs_snapshot(&states, &viewer, DATA));
-    let (turn, more) = states.take_turn(&mut viewer, DATA);
-    assert!(!more);
-    assert_eq!(turn.snapshots, 1);
-    assert_eq!(applied_data(&[turn.messages]), raw(&[1, 2]));
-}
-
-/// A gated passive whose queue overflows gets one snapshot instead of the
-/// updates, by count (image updates) and by the queue's bytes (a base's own
-/// bytes do not count toward `updates_bytes`), and a pending base is dropped
-/// with the overflow.
-#[test]
-fn an_overflowing_queue_falls_back_to_one_snapshot() {
-    let states = States::new();
-    states.image.set_image(image(0), None, false).unwrap();
-    let mut viewer = states.join();
-    states.catch_up(&mut viewer);
-    for v in 0..=UPDATE_QUEUE_LIMIT as u8 {
-        states
-            .image
-            .update_image(&[0, 0], image(v), None, false, None, false)
-            .unwrap();
-    }
-    assert!(whole_needs_snapshot(&states, &viewer, IMAGE));
-    assert_eq!(states.hub.stats.counts().overflow_count, 1);
-    let units = states.drain(&mut viewer, IMAGE);
-    assert_eq!(units.len(), 1);
-    assert!(matches!(
-        header(&units[0][0].0),
-        ServerHeader::Image(_, crate::protocol::image::ImageHeader::Set(..), _)
-    ));
-
-    // A base of 8 KiB, then replaces of 4 KiB each: 15 of them stay below
-    // the floor of 64 KiB, the base not counted; the 16th reaches it.
-    states
-        .data
-        .set(u16_slice(&elements(1, 4096)), false)
-        .unwrap();
-    for v in 0..15 {
-        states
-            .data
-            .replace(u16_slice(&elements(v, 2048)), 0, false)
-            .unwrap();
-    }
-    {
-        let j = whole_journal(states.slot(DATA)).journal.lock();
-        assert!(j.base.is_some());
-        assert_eq!(j.updates.len(), 15);
-    }
-    assert!(!whole_needs_snapshot(&states, &viewer, DATA));
-    states
-        .data
-        .replace(u16_slice(&elements(15, 2048)), 0, false)
-        .unwrap();
-    {
-        let j = whole_journal(states.slot(DATA)).journal.lock();
-        assert!(j.base.is_none(), "the base stayed after byte overflow");
-    }
-    assert!(whole_needs_snapshot(&states, &viewer, DATA));
-    assert_eq!(states.hub.stats.counts().overflow_bytes, 1);
-    let units = states.drain(&mut viewer, DATA);
-    assert_eq!(units.len(), 1);
-    let mut expected = elements(15, 2048);
-    expected.extend(elements(1, 2048));
-    assert_eq!(applied_data(&units), raw(&expected));
-}
-
-/// Below the floor a small state keeps queueing: one element added 32 times to
-/// a buffer of two stays 32 queued updates.
-#[test]
-fn a_small_state_keeps_queueing_below_the_floor() {
-    let states = States::new();
-    states.data.set(u16_slice(&[1, 2]), false).unwrap();
-    let mut viewer = states.join();
-    states.catch_up(&mut viewer);
-    for v in 0..UPDATE_QUEUE_LIMIT as u16 {
-        states.data.add(u16_slice(&[v]), false).unwrap();
-    }
-    assert!(!whole_needs_snapshot(&states, &viewer, DATA));
-    assert_eq!(
-        whole_journal(states.slot(DATA))
-            .journal
-            .lock()
-            .updates
-            .len(),
-        UPDATE_QUEUE_LIMIT
-    );
-}
-
-/// A pending base far larger than the state has become is dropped by the next
-/// update: 8 MiB set, then removed down to 4 KiB.
-#[test]
-fn a_stale_base_is_dropped_when_the_state_shrank() {
-    let states = States::new();
-    let mut viewer = states.join();
-    states.catch_up(&mut viewer);
-    let count = 4 << 20;
-    states
-        .data
-        .set(u16_slice(&elements(3, count)), false)
-        .unwrap();
-    assert!(
-        whole_journal(states.slot(DATA))
-            .journal
-            .lock()
-            .base
-            .is_some()
-    );
-    states.data.remove(2048, count - 2048, None, false).unwrap();
-    assert!(
-        whole_journal(states.slot(DATA))
-            .journal
-            .lock()
-            .base
-            .is_none()
-    );
-    assert!(whole_needs_snapshot(&states, &viewer, DATA));
-    assert_eq!(states.hub.stats.counts().stale_base, 1);
-}
-
-/// A keyed slot collapses to a reset and every key when its keys' queues
-/// together reach the state's size, though each key alone stays below its own
-/// limit.
-#[test]
-fn a_keyed_slot_collapses_when_its_queues_together_reach_the_state() {
-    let states = States::new();
-    for key in 0..40 {
-        states
-            .multi
-            .set(key, u16_slice(&elements(1, 512)), false)
-            .unwrap();
-    }
-    let mut viewer = states.join();
-    states.catch_up(&mut viewer);
-    // 40 keys of 1 KiB: the state's limit is the floor, 64 KiB.
-    for round in 0..2 {
-        for key in 0..40 {
-            // About 1 KiB per update: the 64th reaches 64 KiB.
-            if round == 1 && key == 20 {
-                assert_eq!(states.hub.stats.counts().keyed_collapse, 0);
-            }
-            states
-                .multi
-                .replace(key, 0, u16_slice(&elements(2, 512)), false)
-                .unwrap();
-        }
-    }
-    assert_eq!(states.hub.stats.counts().keyed_collapse, 1);
-    let units = states.drain(&mut viewer, MULTI);
-    assert_eq!(units.len(), 41, "a reset and the 40 keys");
-}
-
-/// A keyed cursor that finishes a large round, and a keyed journal that
-/// collapses, free tables sized for many keys.
-#[test]
-fn a_keyed_slot_and_cursor_free_large_tables_once_empty_or_collapsed() {
-    const KEYS: u32 = 1000;
-    let small = |(a, b): (usize, usize)| a <= 64 && b <= 64;
-    let states = States::new();
-    for key in 0..KEYS {
-        states.multi.set(key, u16_slice(&[1]), false).unwrap();
-    }
-    let mut viewer = states.join();
-    let (_, more) = states.take(&mut viewer, MULTI);
-    assert!(more, "the reset owes every key");
-    {
-        let Cursor::Keyed(kc) = &viewer.cursors[MULTI] else {
-            unreachable!()
-        };
-        assert!(kc.pending.capacity() >= KEYS as usize);
-        assert!(kc.pending_set.capacity() >= KEYS as usize);
-    }
-    states.drain(&mut viewer, MULTI);
-    {
-        let Cursor::Keyed(kc) = &viewer.cursors[MULTI] else {
-            unreachable!()
-        };
-        let cap = (kc.pending.capacity(), kc.pending_set.capacity());
-        assert!(small(cap), "cursor kept room after the round: {cap:?}");
-    }
-
-    for key in 0..KEYS {
-        states
-            .multi
-            .replace(key, 0, u16_slice(&[2]), false)
-            .unwrap();
-    }
-    {
-        let j = keyed_journal(states.slot(MULTI)).journal.lock();
-        assert!(j.keys.capacity() >= KEYS as usize);
-    }
-    states.multi.reset().unwrap();
-    {
-        let j = keyed_journal(states.slot(MULTI)).journal.lock();
-        let cap = (j.keys.capacity(), j.log.capacity());
-        assert!(small(cap), "journal kept room after a reset: {cap:?}");
-    }
-}
-
-/// A set that keeps the stored header of a state with a header type does not
-/// describe the data alone, and a forced image update without a header needs
-/// the stored one: both clear the journal so viewers take a snapshot.
-#[test]
-fn incomplete_encodings_force_a_snapshot() {
-    let hub = Hub::new();
-    let (sender, _receiver) = MessageSender::new();
-    let connected = Arc::new(AtomicBool::new(false));
-    let data = Data::mirrored(
-        "root.data".into(),
-        30,
-        DataType::U16,
-        Some(7),
-        sender.clone(),
-        connected.clone(),
-        Mirror::new(0, Some(hub.clone())),
-    );
-    let image = Image::mirrored(
-        "root.image".into(),
-        31,
-        Some(7),
-        sender,
-        connected,
-        Mirror::new(1, Some(hub.clone())),
-    );
-    hub.install(&[
-        (data.clone() as Arc<dyn PassiveSync>, Class::Bulk),
-        (image.clone(), Class::Bulk),
-    ]);
-    let header = [1, 2];
-    let with_header = |values: &'static [u16]| DataSlice {
-        header: Some(&header),
-        ..u16_slice(values)
-    };
-    data.set(with_header(&[1]), false).unwrap();
-    image
-        .set_image(super::image(1), Some(&header), false)
-        .unwrap();
-    let _conn = hub.join(viewer());
-    let mut data_cursor = Cursor::new(Kind::Whole);
-    let mut img_cursor = Cursor::new(Kind::Whole);
-    let data_slot = &hub.states()[0].slot;
-    let img_slot = &hub.states()[1].slot;
-    let mut turn = Turn::default();
-    data.take(data_slot, &mut data_cursor, &mut turn).unwrap();
-    image.take(img_slot, &mut img_cursor, &mut turn).unwrap();
-
-    data.set(with_header(&[2]), false).unwrap();
-    let Cursor::Whole(pos) = data_cursor else {
-        unreachable!()
-    };
-    assert!(
-        whole_journal(data_slot)
-            .journal
-            .lock()
-            .try_read(pos)
-            .is_some(),
-        "a complete set gives a base"
-    );
-    data.set(u16_slice(&[3]), false).unwrap();
-    assert!(
-        whole_journal(data_slot)
-            .journal
-            .lock()
-            .try_read(pos)
-            .is_none()
-    );
-
-    image
-        .update_image(&[0, 0], super::image(2), None, false, None, false)
-        .unwrap();
-    let Cursor::Whole(img_pos) = img_cursor else {
-        unreachable!()
-    };
-    assert!(
-        whole_journal(img_slot)
-            .journal
-            .lock()
-            .try_read(img_pos)
-            .is_some(),
-        "an update keeps the header"
-    );
-    image
-        .update_image(&[0, 0], super::image(3), None, true, None, false)
-        .unwrap();
-    assert!(
-        whole_journal(img_slot)
-            .journal
-            .lock()
-            .try_read(img_pos)
-            .is_none()
-    );
 }
 
 /// A queued message in a connected state's sender.
@@ -461,71 +88,7 @@ fn is_owned_sender_data(message: &SenderData) -> bool {
     !matches!(message, SenderData::Shared(_))
 }
 
-/// Item changes of a collection reach a passive client that keeps up as items,
-/// the same bytes as the active client's; a burst falls back to a snapshot
-/// after `ITEM_QUEUE_LIMIT` of them, and the rest of the burst enters lock-free
-/// burst mode. The active client's messages stay its own, as without passive
-/// clients.
-#[test]
-fn an_item_burst_falls_back_early_and_the_active_messages_stay_its_own() {
-    let hub = Hub::new();
-    let (sender, mut receiver) = MessageSender::new();
-    let connected = Arc::new(AtomicBool::new(true));
-    let list = ValueList::mirrored(
-        "root.list".into(),
-        31,
-        1,
-        sender,
-        connected,
-        Mirror::new(0, Some(hub.clone())),
-    );
-    hub.install(&[(list.clone() as Arc<dyn PassiveSync>, Class::Small)]);
-    let _conn = hub.join(viewer());
-    let slot = &hub.states()[0].slot;
-    let mut cursor = Cursor::new(Kind::Whole);
-    list.take(slot, &mut cursor, &mut Turn::default()).unwrap();
-    sent(&mut receiver);
-
-    let item = |value: u8| Bytes::from(vec![value]);
-    list.append_item(item(1)).unwrap();
-    let mut out = Turn::default();
-    list.take(slot, &mut cursor, &mut out).unwrap();
-    assert_eq!(out.snapshots, 0);
-    let active = sent(&mut receiver);
-    assert_eq!(active.len(), 1);
-    assert!(is_owned_sender_data(&active[0]));
-    assert_eq!(bytes(&[out.messages]), [active[0].to_vec()]);
-
-    for value in 0..ITEM_QUEUE_LIMIT as u8 {
-        list.set_item_py(0usize, item(value)).unwrap();
-    }
-    assert_eq!(
-        whole_journal(slot).journal.lock().updates.len(),
-        ITEM_QUEUE_LIMIT
-    );
-    list.set_item_py(0usize, item(100)).unwrap();
-    assert!(
-        whole_journal(slot).item_burst.load(Ordering::Acquire),
-        "the burst did not enter burst mode"
-    );
-    for value in 0..100 {
-        list.set_item_py(0usize, item(value)).unwrap();
-    }
-    assert!(whole_journal(slot).item_burst.load(Ordering::Acquire));
-    let active = sent(&mut receiver);
-    assert_eq!(active.len(), ITEM_QUEUE_LIMIT + 101);
-    assert!(
-        active.iter().all(is_owned_sender_data),
-        "the active client got a shared item message"
-    );
-    let mut out = Turn::default();
-    list.take(slot, &mut cursor, &mut out).unwrap();
-    assert_eq!(out.snapshots, 1);
-    assert!(!whole_journal(slot).item_burst.load(Ordering::Acquire));
-}
-
-/// The active client and a passive one get the same bytes for a set and an
-/// update: one encoding, shared.
+/// A complete set is serialized once for active and passive clients.
 #[test]
 fn the_active_and_a_passive_client_get_the_same_bytes() {
     let hub = Hub::new();
@@ -547,23 +110,18 @@ fn the_active_and_a_passive_client_get_the_same_bytes() {
     let slot = &hub.states()[0].slot;
     sent(&mut receiver);
     data.set(u16_slice(&[1]), false).unwrap();
-    data.acknowledge();
-    data.add(u16_slice(&[2]), false).unwrap();
+    let mut cursor = Cursor::new(Kind::Snapshot);
+    let mut turn = Turn::default();
+    data.take(slot, &mut cursor, &mut turn).unwrap();
     let active = sent(&mut receiver);
-    assert_eq!(active.len(), 2);
-    let j = whole_journal(slot).journal.lock();
-    let passive = [&j.base.as_ref().unwrap()[0].0, &j.updates[0].1[0].0];
-    for (active, passive) in active.iter().zip(passive) {
-        let SenderData::Shared(active) = active else {
-            panic!("the active client got its own copy");
-        };
-        assert_eq!(active.as_ptr(), passive.as_ptr());
-    }
+    let [SenderData::Shared(bytes)] = &active[..] else {
+        panic!("expected shared set")
+    };
+    assert_eq!(bytes.as_ptr(), turn.messages[0].0.as_ptr());
 }
 
-/// A gray image updated with an RGBA rectangle in parts of one row: the active
-/// client gets one part per acknowledgement, the passive one queue entry with
-/// every part, the same bytes, and no fallback.
+/// The active connection retains its split transfer. A passive viewer reads
+/// the resulting pixels in storage format in a single update.
 #[test]
 fn a_split_image_update_is_one_change_for_a_passive_client() {
     let hub = Hub::new();
@@ -590,7 +148,7 @@ fn a_split_image_update_is_one_change_for_a_passive_client() {
     image.acknowledge();
     let _conn = hub.join(viewer());
     let slot = &hub.states()[0].slot;
-    let mut cursor = Cursor::new(Kind::Whole);
+    let mut cursor = Cursor::new(Kind::Snapshot);
     let mut turn = Turn::default();
     image.take(slot, &mut cursor, &mut turn).unwrap();
     sent(&mut receiver);
@@ -608,16 +166,18 @@ fn a_split_image_update_is_one_change_for_a_passive_client() {
         image.acknowledge();
     }
     assert!(sent(&mut receiver).is_empty());
-    assert_eq!(whole_journal(slot).journal.lock().updates.len(), 1);
+
     let mut turn = Turn::default();
     image.take(slot, &mut cursor, &mut turn).unwrap();
-    let passive = turn
-        .messages
-        .into_iter()
-        .map(|(message, _)| message)
-        .collect::<Vec<_>>();
-    assert_eq!(passive, active);
-    assert_eq!(hub.stats.counts().fallbacks(), 0);
+    assert_eq!(active.len(), 4);
+    assert_eq!(turn.messages.len(), 1);
+    let (header, pixels) = postcard::take_from_bytes::<ServerHeader>(&turn.messages[0].0).unwrap();
+    assert!(matches!(
+        header,
+        ServerHeader::Image(_, crate::protocol::image::ImageHeader::Update(_, _), _)
+    ));
+    assert_eq!(pixels, rgba);
+    assert_eq!(turn.snapshots, 0);
 }
 
 /// The take journal drops its oldest take by count and by bytes, keeps the
@@ -815,11 +375,6 @@ fn a_passive_only_server_encodes_for_the_passive_clients() {
     states.catch_up(&mut viewer);
     states.data.set(u16_slice(&[1]), false).unwrap();
     states.data.add(u16_slice(&[2]), false).unwrap();
-    {
-        let j = whole_journal(states.slot(DATA)).journal.lock();
-        assert!(j.base.is_some());
-        assert_eq!(j.updates.len(), 1);
-    }
     let units = states.drain(&mut viewer, DATA);
     assert_eq!(applied_data(&units), raw(&[1, 2]));
     assert_eq!(states.hub.stats.counts().snapshots, 0);
@@ -1044,8 +599,7 @@ fn the_encoding_gap_of_a_bulk_set_is_closed_by_the_flag() {
     assert_eq!(applied_data(&first), raw(&[1]));
     states.data.gap.release.set();
     producer.join().unwrap().unwrap();
-    assert!(whole_needs_snapshot(&states, &viewer, DATA));
-    assert_eq!(states.hub.stats.counts().encoding_gap, 1);
+    assert!(viewer.is_dirty(&states, DATA));
     assert_eq!(applied_data(&states.drain(&mut viewer, DATA)), raw(&[2]));
 }
 
@@ -1197,89 +751,43 @@ fn apply_vec(list: &mut Vec<u8>, message: &[u8]) {
     }
 }
 
-/// A passive client that keeps up gets the item messages of a list and a map,
-/// not the whole collections.
 #[test]
-fn item_changes_of_collections_are_queued() {
-    use crate::protocol::collections::{MapHeader, VecHeader};
-    let states = States::new();
-    states
-        .list
-        .set((0..4).map(|v| Bytes::from(vec![v])).collect())
-        .unwrap();
-    let mut viewer = states.join();
-    states.catch_up(&mut viewer);
-    states.list.append_item(Bytes::from_static(&[9])).unwrap();
-    states
-        .list
-        .set_item_py(0usize, Bytes::from_static(&[8]))
-        .unwrap();
-    states
-        .list
-        .insert_item(1usize, Bytes::from_static(&[7]))
-        .unwrap();
-    states.list.remove_item(2usize).unwrap();
-    states
-        .map
-        .set_item(Bytes::from_static(&[1]), Bytes::from_static(&[2]))
-        .unwrap();
-    states.map.remove_item(&Bytes::from_static(&[1])).unwrap();
-    let units = states.drain(&mut viewer, LIST);
-    let headers = units
-        .iter()
-        .flatten()
-        .map(|(message, _)| header(message))
-        .collect::<Vec<_>>();
-    assert!(matches!(
-        headers[..],
-        [
-            ServerHeader::ValueVec(_, _, VecHeader::Add, _),
-            ServerHeader::ValueVec(_, _, VecHeader::Set(0), _),
-            ServerHeader::ValueVec(_, _, VecHeader::Insert(1), _),
-            ServerHeader::ValueVec(_, _, VecHeader::Remove(2), _),
-        ]
-    ));
-    let units = states.drain(&mut viewer, MAP);
-    let headers = units
-        .iter()
-        .flatten()
-        .map(|(message, _)| header(message))
-        .collect::<Vec<_>>();
-    assert!(matches!(
-        headers[..],
-        [
-            ServerHeader::ValueMap(_, _, MapHeader::Set, _),
-            ServerHeader::ValueMap(_, _, MapHeader::Remove, _),
-        ]
-    ));
-    assert_eq!(states.hub.stats.counts().snapshots, 0);
-}
-
-/// A whole set of a list, and a queue that overflows, give a snapshot.
-#[test]
-fn a_whole_set_or_an_overflow_of_a_list_gives_a_snapshot() {
-    let states = States::new();
-    let mut viewer = states.join();
-    states.catch_up(&mut viewer);
-    for v in 0..=ITEM_QUEUE_LIMIT as u8 {
-        states.list.append_item(Bytes::from(vec![v])).unwrap();
+fn crossing_the_vector_threshold_keeps_every_edit() {
+    for &(initial, pop_first) in &[(255, false), (257, false), (256, false), (257, true)] {
+        let states = States::new();
+        let mut viewer = states.join();
+        states
+            .list
+            .set(vec![Bytes::from_static(&[1]); initial])
+            .unwrap();
+        let mut received = Vec::new();
+        for (msg, _) in states.drain(&mut viewer, LIST).iter().flatten() {
+            apply_vec(&mut received, msg);
+        }
+        assert_eq!(received, vec![1; initial]);
+        if pop_first {
+            states.list.remove_item(0usize).unwrap();
+        }
+        states
+            .list
+            .set_item_py(20usize, Bytes::from_static(&[99]))
+            .unwrap();
+        states.list.append_item(Bytes::from_static(&[2])).unwrap();
+        let out = states.drain(&mut viewer, LIST);
+        for (msg, _) in out.iter().flatten() {
+            apply_vec(&mut received, msg);
+        }
+        let stored = states.list.get();
+        let dirty = viewer.is_dirty(&states, LIST);
+        assert_eq!(received.len(), stored.len());
+        assert_eq!(
+            received[20], stored[20][0],
+            "viewer did not receive the last edit"
+        );
+        assert!(received.iter().zip(&stored).all(|(&x, y)| x == y[0]));
+        assert!(!dirty);
     }
-    assert!(whole_needs_snapshot(&states, &viewer, LIST));
-    states.catch_up(&mut viewer);
-    states.list.append_item(Bytes::from_static(&[1])).unwrap();
-    assert!(!whole_needs_snapshot(&states, &viewer, LIST));
-    states.list.set(vec![Bytes::from_static(&[2])]).unwrap();
-    assert!(whole_needs_snapshot(&states, &viewer, LIST));
-    assert_eq!(
-        whole_journal(states.slot(LIST))
-            .journal
-            .lock()
-            .updates
-            .len(),
-        0
-    );
 }
-
 /// Inserts and removals reach a passive client in the list's order, while
 /// producers change the list from two threads.
 #[test]
@@ -1328,4 +836,393 @@ fn inserts_and_removals_keep_the_lists_order() {
         .map(|item| item[0])
         .collect::<Vec<_>>();
     assert_eq!(list, stored);
+}
+
+/// A second edit can arrive after capture but before the old encoding is
+/// published. It must remain visible even if there is no subsequent write.
+#[test]
+fn the_last_edit_during_encoding_is_never_consumed_by_the_earlier_capture() {
+    let slot = StateSlot::new(Kind::Snapshot);
+    let storage = parking_lot::RwLock::new(Bytes::from_static(&[1]));
+    for joined in [false, true] {
+        let mut cursor = Cursor::new(Kind::Snapshot);
+        let mut take = |edit: bool| {
+            let mut out = Turn::default();
+            take_whole_captured(
+                &slot,
+                &mut cursor,
+                || storage.try_read(),
+                |v, _| Ok(Capture::snapshot(Bytes::clone(v))),
+                |v| {
+                    if edit {
+                        let mut write = storage.write();
+                        *write = Bytes::from_static(&[1, 2, 3]);
+                        slot.change();
+                    }
+                    Ok(vec![(SenderData::Shared(v), false)])
+                },
+                &mut out,
+            )
+            .unwrap();
+            out.messages[0].0.clone()
+        };
+        if joined {
+            take(false);
+        }
+        {
+            let mut write = storage.write();
+            *write = Bytes::from_static(&[1, 2]);
+            slot.change();
+        }
+        assert_eq!(&take(true)[..], &[1, 2]);
+        assert_eq!(&take(false)[..], &[1, 2, 3]);
+        assert!(!cursor.is_dirty(&slot));
+    }
+}
+
+#[test]
+fn evicting_cached_takes_recovers_only_the_keys_a_viewer_missed() {
+    let states = States::new();
+    let mut slow = states.join();
+    let mut fast = states.join();
+    states.catch_up(&mut fast);
+    states.catch_up(&mut slow);
+    let mut expected = Vec::new();
+    for key in 0..(TAKE_QUEUE_LEN + 8) as u32 {
+        states
+            .multi_take
+            .set(key, take_slice(&[42]), false, true, false)
+            .unwrap();
+        let event = format!("take {key} [42]");
+        assert_eq!(
+            take_events(&states.drain(&mut fast, MULTI_TAKE)),
+            std::slice::from_ref(&event)
+        );
+        expected.push(event);
+    }
+    states
+        .multi_take
+        .set(99, take_slice(&[7]), false, false, false)
+        .unwrap();
+    expected.push("take 99 [7]".to_string());
+    assert_eq!(take_events(&states.drain(&mut slow, MULTI_TAKE)), expected);
+    assert_eq!(
+        take_events(&states.drain(&mut fast, MULTI_TAKE)),
+        ["take 99 [7]"]
+    );
+}
+
+#[test]
+fn rolling_typed_data_keeps_independent_block_and_append_positions() {
+    let states = States::new();
+    let mut slow = states.join();
+    let mut fast = states.join();
+    let mut expected = vec![0u16; 2048];
+    states.data.set(u16_slice(&expected), false).unwrap();
+    let mut a = applied_data(&states.drain(&mut fast, DATA));
+    let mut b = applied_data(&states.drain(&mut slow, DATA));
+    let mut random = Random(137);
+    for step in 1..=600u16 {
+        let offset = random.next(2045) as usize;
+        let patch = [step; 3];
+        states
+            .data
+            .replace(u16_slice(&patch), offset, false)
+            .unwrap();
+        expected[offset..offset + 3].copy_from_slice(&patch);
+        let start = if step % 103 == 0 { 14 } else { 0 };
+        states.data.remove(start, 2, None, false).unwrap();
+        expected.drain(start..start + 2);
+        states.data.add(u16_slice(&[step, step]), false).unwrap();
+        expected.extend([step, step]);
+        if step % 19 == 0 || step == 600 {
+            for (msg, _) in states.drain(&mut slow, DATA).iter().flatten() {
+                apply_data(&mut b, msg);
+            }
+            assert_eq!(b, raw(&expected));
+        }
+        let (out, _) = states.take_turn(&mut fast, DATA);
+        assert_eq!(out.snapshots, usize::from(start != 0));
+        for (msg, _) in &out.messages {
+            apply_data(&mut a, msg);
+        }
+        assert_eq!(a, raw(&expected));
+    }
+}
+
+#[test]
+fn replacing_a_key_cannot_extend_the_previous_incarnation() {
+    let states = States::new();
+    let mut slow = states.join();
+    let mut fast = states.join();
+    states.multi.set(3, u16_slice(&[1]), false).unwrap();
+    states.catch_up(&mut fast);
+    states.catch_up(&mut slow);
+    states.multi.remove_index(3).unwrap();
+    states.multi.set(3, u16_slice(&[8]), false).unwrap();
+    states.drain(&mut fast, MULTI);
+    states.multi.add(3, u16_slice(&[9]), false).unwrap();
+    let mut stale = HashMap::from([(3, raw(&[1]))]);
+    for (msg, _) in states.drain(&mut slow, MULTI).iter().flatten() {
+        apply_multi_data(&mut stale, msg);
+    }
+    assert_eq!(stale[&3], raw(&[8, 9]));
+    states.multi.add(3, u16_slice(&[10]), false).unwrap();
+    let (out, _) = states.take_turn(&mut fast, MULTI);
+    let mut current = HashMap::from([(3, raw(&[8]))]);
+    for (msg, _) in &out.messages {
+        apply_multi_data(&mut current, msg);
+    }
+    assert_eq!(current[&3], raw(&[8, 9, 10]));
+    assert_eq!(out.snapshots, 0);
+}
+
+#[test]
+fn rolling_lists_and_map_replacements_invalidate_only_incompatible_baselines() {
+    use crate::protocol::collections::MapHeader;
+    let states = States::new();
+    let mut viewer = states.join();
+    let item = |n: u16| Bytes::copy_from_slice(&n.to_le_bytes());
+    states
+        .map
+        .set((0..256).map(|k| (item(k), item(k))).collect())
+        .unwrap();
+    states
+        .list
+        .set(vec![Bytes::from_static(&[0]); 1024])
+        .unwrap();
+    states.catch_up(&mut viewer);
+    states.map.set_item(item(2), item(7)).unwrap();
+    states.map.set_item(item(256), item(8)).unwrap();
+    assert_eq!(states.take_turn(&mut viewer, MAP).0.snapshots, 1);
+    states.map.set_item(item(2), item(9)).unwrap();
+    let (out, _) = states.take_turn(&mut viewer, MAP);
+    assert_eq!(out.snapshots, 0);
+    assert!(matches!(
+        header(&out.messages[0].0),
+        ServerHeader::ValueMap(_, _, MapHeader::Set, 4)
+    ));
+    assert!(out.messages[0].0.ends_with(&[2, 0, 9, 0]));
+    states.map.remove_item(&item(2)).unwrap();
+    states.map.set_item(item(2), item(12)).unwrap();
+    assert_eq!(states.take_turn(&mut viewer, MAP).0.snapshots, 1);
+    let mut applied = vec![0; 1024];
+    for i in 1..=100 {
+        states.list.remove_item(0usize).unwrap();
+        states
+            .list
+            .set_item_py(23usize, Bytes::from(vec![i]))
+            .unwrap();
+        states.list.append_item(Bytes::from(vec![i])).unwrap();
+        if i % 10 == 0 {
+            let (out, _) = states.take_turn(&mut viewer, LIST);
+            assert_eq!(out.snapshots, 0);
+            for (m, _) in out.messages {
+                apply_vec(&mut applied, &m);
+            }
+            assert!(
+                applied
+                    .iter()
+                    .zip(states.list.get())
+                    .all(|(&x, y)| x == y[0])
+            );
+            assert_eq!(applied.len(), 1024);
+        }
+    }
+}
+
+#[test]
+fn frequently_replaced_cached_takes_never_reset_a_current_viewer() {
+    let states = States::new();
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
+    for i in 0..TAKE_CONTROL_LIMIT + 2 * TAKE_QUEUE_LEN {
+        let key = (i % 8) as u32;
+        states
+            .multi_take
+            .set(key, take_slice(&[42]), false, true, false)
+            .unwrap();
+        assert_eq!(
+            take_events(&states.drain(&mut viewer, MULTI_TAKE)),
+            [format!("take {key} [42]")]
+        );
+    }
+    let j = take_journal(states.slot(MULTI_TAKE)).journal.lock();
+    assert_eq!(j.controls, 0);
+    assert!(j.recovery.is_empty());
+    assert_eq!(j.cached.len(), 8);
+}
+
+#[test]
+fn a_new_viewers_snapshot_does_not_replace_a_current_viewers_delta() {
+    let states = States::new();
+    states.data.set(u16_slice(&vec![1; 8192]), false).unwrap();
+    let mut current = states.join();
+    states.catch_up(&mut current);
+    states.data.add(u16_slice(&[2]), false).unwrap();
+    let mut newcomer = states.join();
+    let full = states.drain(&mut newcomer, DATA);
+    assert_eq!(applied_data(&full).len(), 8193 * 2);
+    let (delta, _) = states.take_turn(&mut current, DATA);
+    assert_eq!(delta.snapshots, 0);
+    assert_eq!(delta.messages.len(), 1);
+    assert!(delta.messages[0].0.len() < 32);
+    let mut applied = raw(&vec![1; 8192]);
+    apply_data(&mut applied, &delta.messages[0].0);
+    assert_eq!(applied, applied_data(&full));
+}
+
+#[test]
+fn sparse_data_edits_share_frames_and_preserve_every_range() {
+    let states = States::new();
+    let mut viewer = states.join();
+    let mut expected = vec![0u16; 512 * 256];
+    states.data.set(u16_slice(&expected), false).unwrap();
+    states.catch_up(&mut viewer);
+    for offset in (0..expected.len()).step_by(256) {
+        expected[offset] = 77;
+        states
+            .data
+            .replace(u16_slice(&[77]), offset, false)
+            .unwrap();
+    }
+    let (out, _) = states.take_turn(&mut viewer, DATA);
+    assert_eq!(out.snapshots, 0);
+    assert_eq!(out.messages.len(), 512);
+    let mut applied = vec![0; expected.len() * 2];
+    for (message, _) in &out.messages {
+        apply_data(&mut applied, message);
+    }
+    assert_eq!(applied, raw(&expected));
+    assert_eq!(
+        frames::frames(out.messages).len(),
+        512usize.div_ceil(crate::protocol::MAX_MSG_COUNT)
+    );
+}
+
+#[test]
+fn image_bands_preserve_strides_and_headers_for_different_baselines() {
+    use crate::protocol::data::HeaderUpdate;
+    use crate::protocol::image::{ImageHeader, ImageUpdateHeader};
+    let hub = Hub::new();
+    let (sender, _rx) = MessageSender::new();
+    let image = Image::mirrored(
+        "picture".into(),
+        45,
+        Some(7),
+        sender,
+        Arc::new(AtomicBool::new(false)),
+        Mirror::new(0, Some(hub.clone())),
+    );
+    hub.install(&[(image.clone() as Arc<dyn PassiveSync>, Class::Bulk)]);
+    let _conn = hub.join(viewer());
+    let mut fast = Cursor::new(Kind::Snapshot);
+    let mut slow = Cursor::new(Kind::Snapshot);
+    let read = |cur: &mut Cursor| {
+        let mut out = Turn::default();
+        image.take(&hub.states()[0].slot, cur, &mut out).unwrap();
+        out
+    };
+    image
+        .set_image(
+            ImageData::packed(&[0; 64 * 8], [64, 8], ImageType::Gray),
+            Some(&[1]),
+            false,
+        )
+        .unwrap();
+    read(&mut fast);
+    read(&mut slow);
+    let patch = [10, 11, 12, 13, 14, 15];
+    image
+        .update_image(
+            &[31, 2],
+            ImageData::packed(&patch, [3, 2], ImageType::Gray),
+            Some(&[2]),
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    let out = read(&mut fast);
+    assert_eq!(out.messages.len(), 1);
+    let (h, payload) = postcard::take_from_bytes::<ServerHeader>(&out.messages[0].0).unwrap();
+    assert!(matches!(
+        h,
+        ServerHeader::Image(
+            45,
+            ImageHeader::Update(
+                ImageUpdateHeader::All([2, 31, 2, 3], HeaderUpdate::Set(_)),
+                ImageType::Gray
+            ),
+            6
+        )
+    ));
+    assert_eq!(payload, &[2, 10, 11, 12, 13, 14, 15]);
+    image
+        .update_image(
+            &[3, 1],
+            ImageData::packed(&[99], [1, 1], ImageType::Gray),
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    let out = read(&mut slow);
+    let mut pixels = [0; 64 * 8];
+    let mut header = 1;
+    for (msg, _) in out.messages {
+        let (h, payload) = postcard::take_from_bytes::<ServerHeader>(&msg).unwrap();
+        let ServerHeader::Image(
+            _,
+            ImageHeader::Update(ImageUpdateHeader::All([x, y, w, h], change), ImageType::Gray),
+            _,
+        ) = h
+        else {
+            panic!("expected a band")
+        };
+        let pixels_in = if let HeaderUpdate::Set(_) = change {
+            header = payload[0];
+            &payload[1..]
+        } else {
+            payload
+        };
+        for r in 0..h as usize {
+            let start = (y as usize + r) * 8 + x as usize;
+            pixels[start..start + w as usize]
+                .copy_from_slice(&pixels_in[r * w as usize..(r + 1) * w as usize]);
+        }
+    }
+    assert_eq!(header, 2);
+    assert_eq!(pixels[3 * 8 + 1], 99);
+    for row in 0..3 {
+        let start = (31 + row) * 8 + 2;
+        assert_eq!(pixels[start..start + 2], patch[2 * row..2 * row + 2]);
+    }
+    image.set_header(&[3]).unwrap();
+    let header_only = read(&mut slow);
+    assert!(matches!(
+        super::header(&header_only.messages[0].0),
+        ServerHeader::Image(_, ImageHeader::Header(_), 0)
+    ));
+    assert!(header_only.messages[0].0.ends_with(&[3]));
+}
+
+#[test]
+fn the_last_disconnect_during_a_bulk_set_releases_the_encoding() {
+    let states = Arc::new(States::new());
+    let viewer = states.join();
+    states.data.gap.arm();
+    let setting = states.clone();
+    let producer = std::thread::spawn(move || setting.data.set(u16_slice(&[42]), false));
+    states.data.gap.reached.wait();
+    states.leave(&viewer);
+    states.data.gap.release.set();
+    producer.join().unwrap().unwrap();
+    let slot::SlotInner::Snapshot(state) = &states.slot(DATA).inner else {
+        unreachable!()
+    };
+    assert!(state.cache.lock().is_none());
+    let mut next = states.join();
+    assert_eq!(applied_data(&states.drain(&mut next, DATA)), raw(&[42]));
 }

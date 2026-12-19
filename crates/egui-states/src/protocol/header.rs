@@ -34,7 +34,8 @@ pub(crate) enum ServerHeader {
     /// bytes. Follows [`ServerHeader::Role`] on an active connection, before
     /// any transfer frame.
     TransferLimits(u32, u32),
-    /// Follows every frame of the low-priority lane. The client answers with
+    /// Follows an active low-priority frame or a passive update frame.
+    /// The client answers with
     /// [`ClientHeader::LaneAck`] once it has handled everything before it,
     /// which returns that frame's bytes to the lane's window.
     LaneMark,

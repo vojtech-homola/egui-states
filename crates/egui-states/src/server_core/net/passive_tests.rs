@@ -357,6 +357,11 @@ fn image_header_len(header: &ImageHeader) -> u32 {
     }
 }
 
+fn acknowledge_frame(client: &MemoryClient) {
+    let ack = postcard::to_stdvec(&ClientHeader::LaneAck).unwrap();
+    client.send.send(Incoming::Binary(ack.into())).unwrap();
+}
+
 /// The headers of a frame.
 fn headers(frame: &[u8]) -> Vec<ServerHeader> {
     let mut rest = frame;
@@ -372,6 +377,7 @@ fn headers(frame: &[u8]) -> Vec<ServerHeader> {
             ServerHeader::Update(_)
             | ServerHeader::Role(_)
             | ServerHeader::Heartbeat(_)
+            | ServerHeader::LaneMark
             | ServerHeader::KeepAlive => 0,
             _ => panic!("unexpected message in a passive test"),
         };
@@ -662,6 +668,11 @@ fn a_passive_client_gets_its_role_and_the_states() {
             panic!("no snapshot");
         };
         assert!(matches!(headers(&data)[0], ServerHeader::Data(51, _)));
+        let Some(Outgoing::Binary(mark)) = client.frames.recv().await else {
+            panic!("missing marker after the snapshot");
+        };
+        assert!(matches!(headers(&mark)[..], [ServerHeader::LaneMark]));
+        acknowledge_frame(&client);
         assert_eq!(server.hub.count(), 1);
         assert!(!server.connected.load(Ordering::Acquire));
         server.stop().await;
@@ -967,6 +978,12 @@ fn pings_go_out_during_a_long_snapshot() {
                         }
                     }
                     Some(Outgoing::Binary(frame)) => {
+                        if matches!(headers(&frame)[..], [ServerHeader::LaneMark]) {
+                            if answers {
+                                acknowledge_frame(&client);
+                            }
+                            continue;
+                        }
                         let done = headers(&frame).iter().any(|header| {
                             matches!(
                                 header,
@@ -1383,6 +1400,9 @@ fn a_keyed_join_never_holds_the_whole_collection() {
                 panic!("the client lost its connection");
             };
             for header in headers(&frame) {
+                if matches!(header, ServerHeader::LaneMark) {
+                    acknowledge_frame(&client);
+                }
                 if let ServerHeader::ImageMulti(
                     _,
                     crate::protocol::image::ImageMultiHeader::Modify(key, ..),
@@ -1394,6 +1414,114 @@ fn a_keyed_join_never_holds_the_whole_collection() {
         }
         let peak = server.hub.stats.counts().peak_in_flight;
         assert!(peak < (1 << 20) + 4096, "the thread held {peak} bytes");
+        server.stop().await;
+    });
+}
+
+/// The socket stays writable even when the viewer stops processing frames.
+/// Its private credit window must close before it takes more state.
+#[test]
+fn an_unacknowledged_viewer_resumes_at_the_latest_repaint() {
+    async fn receive(client: &mut MemoryClient) -> ServerHeader {
+        let Some(Outgoing::Binary(frame)) = tokio::time::timeout(DEADLINE, client.frames.recv())
+            .await
+            .unwrap()
+        else {
+            panic!("missing frame")
+        };
+        let mut decoded = headers(&frame);
+        assert_eq!(decoded.len(), 1);
+        decoded.pop().unwrap()
+    }
+    block_on(async {
+        let (server, connector) = PassiveServer::start(2, None, |_, _, _| Vec::new());
+        let mut slow = connect_passive(&connector);
+        let mut fast = connect_passive(&connector);
+        for c in [&mut slow, &mut fast] {
+            assert!(matches!(
+                receive(c).await,
+                ServerHeader::Role(Role::Passive)
+            ));
+        }
+        for i in 1..=10 {
+            server.hub.repaint(1.0 / i as f32);
+            assert!(
+                matches!(receive(&mut fast).await, ServerHeader::Update(delay) if delay == 1.0/i as f32)
+            );
+            assert!(matches!(receive(&mut fast).await, ServerHeader::LaneMark));
+            acknowledge_frame(&fast);
+            if i <= 3 {
+                assert!(matches!(receive(&mut slow).await, ServerHeader::Update(_)));
+                assert!(matches!(receive(&mut slow).await, ServerHeader::LaneMark));
+            }
+        }
+        assert!(slow.frames.try_recv().is_err());
+        acknowledge_frame(&slow);
+        assert!(matches!(receive(&mut slow).await,ServerHeader::Update(delay) if delay == 0.1));
+        server.stop().await;
+    });
+}
+
+/// A small key must not cost its own network round trip. Each update frame
+/// can hold up to MAX_MSG_COUNT protocol messages, including the reset.
+#[test]
+fn a_thousand_small_keys_join_in_four_frames() {
+    block_on(async {
+        let (server, connector) = PassiveServer::start(1, None, |hub, sender, connected| {
+            let images = ImageMulti::mirrored(
+                "root.images".into(),
+                16,
+                None,
+                sender.clone(),
+                connected.clone(),
+                Mirror::new(0, Some(hub.clone())),
+            );
+            for key in 0..1000 {
+                images
+                    .set_image(
+                        key,
+                        ImageData::packed(&[9; 4], [2, 2], ImageType::Gray),
+                        None,
+                        false,
+                    )
+                    .unwrap();
+            }
+            vec![(
+                images as Arc<dyn crate::server_core::passive::PassiveSync>,
+                Class::Bulk,
+            )]
+        });
+        let mut client = connect_passive(&connector);
+        let mut keys = Vec::new();
+        let mut frames = 0;
+        let mut resets = 0;
+        while keys.len() < 1000 {
+            let Some(Outgoing::Binary(frame)) =
+                tokio::time::timeout(DEADLINE, client.frames.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("missing frame")
+            };
+            let messages = headers(&frame);
+            if matches!(messages[0], ServerHeader::ImageMulti(..)) {
+                frames += 1;
+            }
+            for header in messages {
+                match header {
+                    ServerHeader::LaneMark => acknowledge_frame(&client),
+                    ServerHeader::Role(Role::Passive) => (),
+                    ServerHeader::ImageMulti(_, ImageMultiHeader::Reset) => resets += 1,
+                    ServerHeader::ImageMulti(_, ImageMultiHeader::Modify(key, ..)) => {
+                        keys.push(key)
+                    }
+                    _ => panic!("unexpected header"),
+                }
+            }
+        }
+        assert_eq!(resets, 1);
+        assert_eq!(keys, (0..1000).collect::<Vec<_>>());
+        assert_eq!(frames, 1001usize.div_ceil(crate::protocol::MAX_MSG_COUNT));
         server.stop().await;
     });
 }

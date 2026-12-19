@@ -1,10 +1,8 @@
 //! Merging the messages of a passive connection's turn into frames.
 //!
-//! The rules are the active writer's: a message that must go in a frame of
-//! its own, or one larger than [`MERGE_LIMIT`], goes alone; other messages
-//! are merged until a frame reaches [`FRAME_FLUSH_SIZE`] or holds
-//! [`MAX_MSG_COUNT`] messages. It is a type of its own, so the active
-//! connection's path stays as it is.
+//! Small self-contained bulk messages can share a frame. The active
+//! scheduler's immediate-flush hint has no meaning here. Large messages
+//! (including transfer chunks) retain their shared byte allocation.
 
 use std::collections::VecDeque;
 
@@ -13,9 +11,11 @@ use bytes::{Bytes, BytesMut};
 use crate::protocol::{FRAME_FLUSH_SIZE, MAX_MSG_COUNT};
 use crate::server_core::net::session::MERGE_LIMIT;
 
-/// The frames of `messages`, in order; each message with whether it must go
-/// in a frame of its own.
+/// The frames of a passive batch, preserving protocol order.
 pub(crate) fn frames(messages: Vec<(Bytes, bool)>) -> VecDeque<Bytes> {
+    if messages.len() == 1 {
+        return messages.into_iter().map(|(bytes, _)| bytes).collect();
+    }
     let mut frames = VecDeque::new();
     let mut current: Option<(BytesMut, usize)> = None;
     let flush = |current: &mut Option<(BytesMut, usize)>, frames: &mut VecDeque<Bytes>| {
@@ -23,8 +23,8 @@ pub(crate) fn frames(messages: Vec<(Bytes, bool)>) -> VecDeque<Bytes> {
             frames.push_back(frame.freeze());
         }
     };
-    for (message, single) in messages {
-        if single || message.len() > MERGE_LIMIT {
+    for (message, _) in messages {
+        if message.len() > MERGE_LIMIT {
             flush(&mut current, &mut frames);
             frames.push_back(message);
             continue;
@@ -55,7 +55,7 @@ mod tests {
     }
 
     #[test]
-    fn small_messages_merge_and_large_or_single_ones_go_alone() {
+    fn small_bulk_messages_merge_and_large_ones_go_alone() {
         let frames = frames(vec![
             (message(1, 10), false),
             (message(2, 10), false),
@@ -65,7 +65,7 @@ mod tests {
             (message(6, 5), false),
         ]);
         let lens = frames.iter().map(Bytes::len).collect::<Vec<_>>();
-        assert_eq!(lens, [20, MERGE_LIMIT + 1, 5, 5, 5]);
+        assert_eq!(lens, [20, MERGE_LIMIT + 1, 15]);
         assert_eq!(&frames[0][..], &[[1; 10], [2; 10]].concat()[..]);
     }
 

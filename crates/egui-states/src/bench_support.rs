@@ -256,8 +256,7 @@ pub struct StalledPassive {
 
 /// Connects a passive client to the server on loopback `port`, reads what
 /// the server sends until it is quiet for 300 ms, and then never reads
-/// again, so the server's writes to it fill the socket buffers and stay
-/// blocked.
+/// again. The server will exhaust this viewer’s frame window.
 pub fn stalled_passive(port: u16) -> StalledPassive {
     use std::io::ErrorKind;
     use tokio_tungstenite::tungstenite::{self, Message};
@@ -279,8 +278,15 @@ pub fn stalled_passive(port: u16) -> StalledPassive {
         .get_ref()
         .set_read_timeout(Some(std::time::Duration::from_millis(300)))
         .expect("read timeout");
+    let mark = postcard::to_stdvec(&crate::protocol::ServerHeader::LaneMark).unwrap();
+    let ack = postcard::to_stdvec(&crate::protocol::ClientHeader::LaneAck).unwrap();
     loop {
         match socket.read() {
+            Ok(Message::Binary(frame)) if frame[..] == mark => {
+                socket
+                    .send(Message::Binary(ack.clone().into()))
+                    .expect("acknowledge initial sync");
+            }
             Ok(_) => {}
             Err(tungstenite::Error::Io(error))
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>

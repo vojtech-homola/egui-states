@@ -12,8 +12,8 @@ use crate::protocol::{FastVec, TRANSFER_CHUNK_SIZE};
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
 use crate::server_core::passive::{
-    Cursor, Kind, Mirror, PassiveSync, StateSlot, Turn, Update, active_messages, share,
-    share_parts, take_whole,
+    Capture, Cursor, Kind, Mirror, PassiveSync, StateSlot, Turn, Update, active_messages, share,
+    take_whole_captured,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
@@ -118,7 +118,7 @@ impl Image {
         let stored = w.get_or_insert_with(StoredImage::empty);
         stored.set(&image);
         stored.store_header(header);
-        self.mirror.base(shared.as_ref());
+        stored.replace_base(self.mirror.replace(None, shared.as_ref(), 0));
 
         // A connection sync sends the latest complete image. Do not enqueue a
         // separate mutation until that initial sync has completed.
@@ -186,7 +186,7 @@ impl Image {
         let stored = w.get_or_insert_with(StoredImage::empty);
         stored.fill(size, fill);
         stored.store_header(header);
-        self.mirror.base(shared.as_ref());
+        stored.replace_base(self.mirror.replace(None, shared.as_ref(), 0));
 
         // The first sync for a connection always sends the complete stored
         // image. A compact fill is only useful after sync has completed.
@@ -236,16 +236,12 @@ impl Image {
         checked_max_lines(max_lines)?;
         let header = self.header_type.check(&self.name, header)?;
         let id = self.scheduler.id;
-        // Prepare data to send if connected before locking, and the passive
-        // clients' update, all parts as one, when they are registered.
-        let wants = self.mirror.wants_encoding();
         let to_send = match known_header(&self.header_type, header, force) {
-            Some(wire) if wants || self.scheduler.is_connected() => {
+            Some(wire) if self.scheduler.is_connected() => {
                 Some(pack_update_data(id, origin, &image, max_lines, wire)?)
             }
             _ => None,
         };
-        let (shared, to_send) = shared_update(wants, to_send);
 
         // this is main lock for set and update operation
         let lock = self.scheduler.lock(KEY);
@@ -257,7 +253,7 @@ impl Image {
         // Widens the stored image first when the update has more channels.
         stored.update(&image, origin);
         stored.store_header(header);
-        self.mirror.update(shared.as_ref(), stored.encoded_size());
+        stored.changed_pixels(self.mirror.changed(), *origin, image.size, header.is_some());
 
         // A connection sync sends the latest complete image. Do not enqueue a
         // separate mutation until that initial sync has completed.
@@ -303,12 +299,6 @@ impl Image {
                 crate::protocol::serialize_heap(&ServerHeader::Image(self.scheduler.id, header, 0))
             })
         };
-        // Encoded before the locks only for the passive clients: it needs
-        // only the caller's header.
-        let shared = match self.mirror.wants_encoding() {
-            true => Some(share(vec![(pack()?.into(), false)])),
-            false => None,
-        };
         let lock = self.scheduler.lock(KEY);
         let mut w = self.image.write();
         let stored = w.as_mut().ok_or_else(|| {
@@ -318,17 +308,12 @@ impl Image {
             ))
         })?;
         stored.store_header(Some(header));
-        self.mirror.update(shared.as_ref(), stored.encoded_size());
+        stored.changed_header(self.mirror.changed());
         let Some(generation) = self.scheduler.sendable() else {
             return Ok(());
         };
         drop(w);
-        match &shared {
-            Some(shared) => self
-                .scheduler
-                .send_after(lock, shared[0].0.clone(), generation),
-            None => self.scheduler.send_after(lock, pack()?, generation),
-        }
+        self.scheduler.send_after(lock, pack()?, generation);
         Ok(())
     }
 }
@@ -348,15 +333,33 @@ impl Acknowledge for Image {
 
 impl PassiveSync for Image {
     fn kind(&self) -> Kind {
-        Kind::Whole
+        Kind::Snapshot
     }
 
     fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
-        take_whole(
+        take_whole_captured(
             slot,
             cursor,
             || self.image.try_read(),
-            |w| self.sync_messages(w.as_ref()),
+            |w, pos| {
+                let id = self.scheduler.id;
+                let snapshot = || self.sync_messages(w.as_ref());
+                let Some(stored) = w.as_ref() else {
+                    return snapshot().map(Capture::snapshot);
+                };
+                stored.capture(
+                    pos,
+                    self.header_type,
+                    snapshot,
+                    |origin, image, wire| pack_update_data(id, origin, image, None, wire),
+                    || {
+                        pack_header(&self.header_type, stored.header(), |header| {
+                            crate::protocol::serialize_heap(&ServerHeader::Image(id, header, 0))
+                        })
+                    },
+                )
+            },
+            Ok,
             out,
         )
     }
@@ -409,21 +412,6 @@ pub(super) fn shared_set(
 ) -> (Option<Update>, Option<Messages>) {
     match prepared {
         Some(messages) if wants => (Some(share(messages)), None),
-        prepared => (None, prepared),
-    }
-}
-
-/// [`shared_set`] for the parts of an update: the passive clients get them
-/// all as one change, the active client one part per acknowledgement.
-pub(super) fn shared_update(
-    wants: bool,
-    prepared: Option<VecDeque<Messages>>,
-) -> (Option<Update>, Option<VecDeque<Messages>>) {
-    match prepared {
-        Some(parts) if wants => {
-            let (shared, parts) = share_parts(parts);
-            (Some(shared), Some(parts))
-        }
         prepared => (None, prepared),
     }
 }

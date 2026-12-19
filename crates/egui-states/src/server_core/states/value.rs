@@ -8,7 +8,8 @@ use crate::event::Event;
 use crate::protocol::{ServerHeader, check_value_size};
 use crate::server_core::net::sender::{MessageSender, SenderData};
 use crate::server_core::passive::{
-    Cursor, Kind, Mirror, PassiveSync, StateSlot, Turn, share, take_takes, take_whole_captured,
+    Capture, Cursor, Kind, Mirror, PassiveSync, StateSlot, Turn, share, take_takes,
+    take_whole_captured,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::signals::SignalsManager;
@@ -113,7 +114,7 @@ impl ValueCore {
         // passive client is told about it either.
         if w.pending == 0 {
             self.store(&mut w.value, value, signal);
-            self.mirror.full();
+            self.mirror.changed();
         }
 
         Ok(())
@@ -151,7 +152,7 @@ impl ValueCore {
             self.sender.send(message);
         }
         self.store(&mut w.value, value, set_signals);
-        self.mirror.full();
+        self.mirror.changed();
         Ok(())
     }
 }
@@ -190,7 +191,7 @@ impl PassiveSync for ValueCore {
             slot,
             cursor,
             || self.value.try_read(),
-            |w| w.value.clone(),
+            |w, _| Ok(Capture::snapshot(w.value.clone())),
             |value| self.sync_messages(&value),
             out,
         )
@@ -412,11 +413,11 @@ impl ValueStaticCore {
 
             *w = value;
             self.sender.send(message);
-            self.mirror.full();
+            self.mirror.changed();
         } else {
             let mut w = self.value.write();
             *w = value;
-            self.mirror.full();
+            self.mirror.changed();
         }
         Ok(())
     }
@@ -446,7 +447,7 @@ impl PassiveSync for ValueStaticCore {
             slot,
             cursor,
             || self.value.try_read(),
-            |w| Bytes::clone(w),
+            |w, _| Ok(Capture::snapshot(Bytes::clone(w))),
             |value| self.sync_messages(&value),
             out,
         )

@@ -7,8 +7,8 @@
 //! dozens of OS threads.
 //!
 //! Each task owns a private `Vec<Cursor>` (one per mirrored state) and serves
-//! its connection in turns: every eligible dirty small state, one unit of one
-//! eligible dirty bulk state, and any pending repaint. Storage locks are tried
+//! its connection in turns: every eligible dirty small state, a bounded batch of
+//! bulk units, and any pending repaint. Storage locks are tried
 //! non-blockingly (`try_read` / `try_lock`), so a contended state waits on its
 //! own per-state retry timer without blocking the shared runtime or delaying
 //! other states. After a completed turn with no remaining multi-unit work, the
@@ -21,6 +21,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::protocol::close::Close;
@@ -40,17 +42,51 @@ pub(crate) const PASSIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Minimum interval between completed turns during continuous streams (250 Hz).
 ///
-/// The first change after an idle period goes out immediately (0 ms delay),
-/// and multi-unit work (such as initial sync across bulk states or keyed
-/// states) sends unit after unit without pausing. Only after a completed turn
-/// does the task pause for `PACE`, coalescing high-rate bursts into smooth
-/// updates while guaranteeing convergence to the final state within `PACE`
-/// once changes stop.
+/// After idle, the first update can leave immediately. Subsequent bursts
+/// coalesce during this pause. Initial synchronization and pending batches
+/// can continue as soon as the viewer has credit.
 const PACE: Duration = Duration::from_millis(4);
 
 /// How long a passive task waits before retrying one state whose storage lock
 /// was busy. Other states of the same viewer are not delayed.
 const RETRY: Duration = Duration::from_millis(5);
+
+/// Bound both latency for small frames and outstanding bulk bytes. A
+/// protocol frame larger than the byte window can travel alone. A partial
+/// transfer cannot be abandoned, so the writer finishes the current turn
+/// before capturing another version.
+const WINDOW_FRAMES: usize = 3;
+// Three normal 512 KiB chunks must fit *including* their wire headers.
+const WINDOW_BYTES: usize = 2 << 20;
+const BULK_BATCH_BYTES: usize = 64 << 10;
+
+#[derive(Default)]
+struct Window {
+    outstanding: Mutex<VecDeque<usize>>,
+    available: Notify,
+}
+
+impl Window {
+    /// Only the writer spends credit. The reader can only return it.
+    fn ready(&self, next: usize) -> bool {
+        let sent = self.outstanding.lock();
+        sent.is_empty()
+            || (sent.len() < WINDOW_FRAMES
+                && sent.iter().sum::<usize>().saturating_add(next) <= WINDOW_BYTES)
+    }
+
+    fn mark(&self, bytes: usize) {
+        self.outstanding.lock().push_back(bytes);
+    }
+
+    fn acknowledge(&self) -> bool {
+        if self.outstanding.lock().pop_front().is_none() {
+            return false;
+        }
+        self.available.notify_one();
+        true
+    }
+}
 
 /// Faults a test injects into a passive task.
 #[cfg(test)]
@@ -268,11 +304,11 @@ impl<K: FrameSink> Writer<'_, K> {
 /// heartbeat, its timeout.
 fn first_frame(heartbeat: Option<Heartbeat>) -> Result<Bytes, ()> {
     let mut frame = serialize::<_, 32>(&ServerHeader::Role(Role::Passive))?
-        .into_bytes()
+        .as_slice()
         .to_vec();
     if let Some(heartbeat) = heartbeat {
         let timeout = ServerHeader::Heartbeat(heartbeat.timeout_millis());
-        frame.extend_from_slice(&serialize::<_, 32>(&timeout)?.into_bytes());
+        frame.extend_from_slice(serialize::<_, 32>(&timeout)?.as_slice());
     }
     Ok(Bytes::from(frame))
 }
@@ -289,7 +325,14 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
         faults,
     } = passive;
     let activity = reader.activity();
-    let reading = tokio::spawn(read(conn.clone(), reader, signals.clone()));
+    let Ok(mark) = serialize::<_, 32>(&ServerHeader::LaneMark) else {
+        signals.error("failed to serialize the passive lane mark");
+        return;
+    };
+    let mark = mark.into_bytes();
+    let window = Arc::<Window>::default();
+    let reading = tokio::spawn(read(conn.clone(), reader, signals.clone(), window.clone()));
+    let mut greeting = true;
     let mut pending = VecDeque::new();
     let Ok(first) = first_frame(heartbeat) else {
         signals.error("failed to serialize the first frame of a passive client");
@@ -330,6 +373,21 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
     faults.starting.pause_async().await;
 
     let ending = loop {
+        // Wait before taking storage or advancing any cursor. While stalled,
+        // heartbeat and shutdown still run, and updates coalesce in storage.
+        if (!pacing || !pending.is_empty()) && !window.ready(pending.front().map_or(1, Bytes::len))
+        {
+            tokio::select! {
+                biased;
+                () = conn.stop.wait_async() => break Ending::Between,
+                () = next_ping(&mut pings) => {
+                    if !writer.ping(false).await { break Ending::Drop; }
+                    pinged = true;
+                }
+                () = window.available.notified() => {}
+            }
+            continue;
+        }
         let states = hub.states();
         let now = Instant::now();
         let has_eligible =
@@ -351,7 +409,7 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
             let notified = hub.wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            hub.waiters.fetch_add(1, Ordering::SeqCst);
+            hub.waiters.store(1, Ordering::SeqCst);
             if conn.stop.is_set() {
                 break Ending::Between;
             }
@@ -424,9 +482,25 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
         };
         #[cfg(test)]
         faults.sending.set();
+        let size = frame.len();
         match writer.send(Outgoing::Binary(frame)).await {
             Sent::Done => (writer.sent_message, pinged) = (true, false),
             Sent::Stopped | Sent::Failed => break Ending::Drop,
+        }
+        if std::mem::take(&mut greeting) {
+            continue;
+        }
+        // A separate mark preserves shared bulk bytes and never pushes a
+        // frame past its message limit.
+        if conn.stop.is_set() {
+            break Ending::Between;
+        }
+        window.mark(size);
+        if !matches!(
+            writer.send(Outgoing::Binary(mark.clone())).await,
+            Sent::Done
+        ) {
+            break Ending::Drop;
         }
     };
 
@@ -449,8 +523,8 @@ struct Turns {
 }
 
 impl Turns {
-    /// Builds the frames of one turn: every eligible dirty small state, one
-    /// unit of one eligible dirty bulk state, and a pending repaint; returns
+    /// Builds the frames of one turn: every eligible dirty small state, a batch
+    /// of eligible bulk states, and a pending repaint; returns
     /// `(frames, more_units)`.
     fn build(
         &mut self,
@@ -473,17 +547,33 @@ impl Turns {
                 more_units |= more;
             }
         }
-        if let Some(index) = self.next_bulk(states, cursors, retry_at, now) {
+        // A window of individual tiny keys would make a join take one
+        // network round trip per three keys. Batch them up to the message
+        // or byte budget, rotating between states. An entire large unit
+        // can travel alone and is split into credit-limited frames below.
+        let mut bulk_bytes = 0;
+        for _ in 0..crate::protocol::MAX_MSG_COUNT {
+            let Some(index) = self.next_bulk(states, cursors, retry_at, now) else {
+                break;
+            };
+            let start = turn.messages.len();
             let more = take_one(states, cursors, retry_at, index, now, &mut turn)?;
-            more_units |= more;
-            // Continue immediately if another eligible bulk state is also owed
-            // (for example, during initial synchronization).
-            more_units |= states.iter().enumerate().any(|(i, s)| {
-                i != index
-                    && s.class != Class::Small
-                    && cursors[i].is_dirty(&s.slot)
-                    && retry_at[i].is_none_or(|t| now >= t)
-            });
+            bulk_bytes += turn.messages[start..]
+                .iter()
+                .map(|(m, _)| m.len())
+                .sum::<usize>();
+            if bulk_bytes >= BULK_BATCH_BYTES
+                || turn.messages.len() >= crate::protocol::MAX_MSG_COUNT
+            {
+                more_units |= more
+                    || states.iter().enumerate().any(|(i, s)| {
+                        i != index
+                            && s.class != Class::Small
+                            && cursors[i].is_dirty(&s.slot)
+                            && retry_at[i].is_none_or(|t| now >= t)
+                    });
+                break;
+            }
         }
         if let Some(duration) = conn.take_repaint()
             && let Ok(update) = serialize::<_, 32>(&ServerHeader::Update(duration))
@@ -563,13 +653,14 @@ fn take_one(
 /// passive runtime.
 const READ_BATCH: u32 = 64;
 
-/// Reads what a passive client sends: its error reports reach the
-/// client-message callbacks, everything else is dropped. Ends the connection
+/// Returns credit for processed frames and forwards error reports.
+/// Other client messages are dropped. Ends the connection
 /// when the client leaves.
 async fn read<S: FrameSource>(
     conn: Arc<PassiveConn>,
     mut reader: SocketReader<PassiveSource<S>>,
     signals: SignalsManager,
+    window: Arc<Window>,
 ) {
     let mut handled = 0u32;
     loop {
@@ -579,6 +670,7 @@ async fn read<S: FrameSource>(
             tokio::task::yield_now().await;
         }
         match reader.next().await {
+            Ok(ClientMessage::LaneAck) if window.acknowledge() => {}
             Ok(ClientMessage::Message(data)) => report(&conn, &signals, &data),
             Ok(message) => dropped(&conn, &signals, &message),
             Err(error) => {
@@ -666,7 +758,12 @@ mod read_tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let reading = tokio::spawn(read(conn.clone(), reader, SignalsManager::new()));
+            let reading = tokio::spawn(read(
+                conn.clone(),
+                reader,
+                SignalsManager::new(),
+                Arc::default(),
+            ));
             tokio::task::yield_now().await;
             let seen = conn.dropped() + 1;
             assert!(conn.dropped() > 0, "the reader did not run");
@@ -674,4 +771,24 @@ mod read_tests {
             reading.abort();
         });
     }
+}
+
+#[test]
+fn credit_is_bounded_by_frames_and_bytes_and_cannot_be_banked() {
+    let w = Window::default();
+    assert!(!w.acknowledge());
+    for _ in 0..WINDOW_FRAMES {
+        assert!(w.ready(1));
+        w.mark(1);
+    }
+    assert!(!w.ready(1));
+    assert!(w.acknowledge());
+    assert!(w.ready(1));
+    assert!(!w.ready(WINDOW_BYTES));
+    while w.acknowledge() {}
+    assert!(w.ready(WINDOW_BYTES + 1));
+    w.mark(WINDOW_BYTES + 1);
+    assert!(!w.ready(1));
+    assert!(w.acknowledge());
+    assert!(w.ready(1));
 }

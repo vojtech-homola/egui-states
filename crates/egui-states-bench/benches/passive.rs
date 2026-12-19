@@ -18,14 +18,13 @@
 //! callback -> `Static`), the `value x1` and `static x16` bursts of `burst`,
 //! a burst of `Value` writes from the active client (`client val`),
 //! a burst of item sets of a 64-item `VecState`,
-//! a burst of 1 KiB `Data` adds, a stream of 64-line updates of a 4 MiB
+//! a burst of 1 KiB `Data` adds, sparse replacements in that buffer,
+//! a stream of 64-line updates of a 4 MiB
 //! image as fast as the active client acknowledges them, and 4 MiB image sets
 //! at 30 per second, of which it reports each set's latency at the active
 //! client. Each workload reports the active client's time and how much later
 //! the passive clients that keep up had the final state; the case ends with
-//! what the passive tasks did: snapshots, the most bytes a task held
-//! for a turn and a slot held pending, and the fallbacks to a snapshot by
-//! reason.
+//! snapshot counts, peak bytes per turn and statistics for take journals.
 //!
 //! ```sh
 //! cargo bench -p egui_states_bench --bench passive
@@ -57,6 +56,9 @@ const CLIENT_VALUE_BURST: u64 = 5_000;
 const ITEMS: usize = 64;
 /// Adds per run of the `Data` burst, of 1 KiB each.
 const DATA_ADDS: usize = 2_000;
+/// Scattered writes in the buffer populated by the preceding data burst.
+const PATCHES: usize = 512;
+const PATCH_STRIDE: usize = DATA_ADDS * 1024 / PATCHES;
 /// The image of the update and set streams: 1024 x 1024 RGBA, 4 MiB.
 const SIDE: usize = 1024;
 /// Rows of one update.
@@ -257,6 +259,7 @@ enum Final {
     Static(usize, u64),
     /// The data's length and its first byte, which marks the repetition.
     Data(usize, u8),
+    Patches(u64),
     Image(u64),
     Frame(u64),
     Item(usize, u64),
@@ -272,6 +275,15 @@ impl Final {
             Self::Data(len, marker) => states
                 .data
                 .read(|data| data.is_some_and(|data| data.len() == len && data[0] == marker)),
+            Self::Patches(marker) => states.data.read(|data| {
+                data.is_some_and(|data| {
+                    let bytes = marker.to_le_bytes();
+                    (0..PATCHES).rev().all(|i| {
+                        let offset = i * PATCH_STRIDE;
+                        data.get(offset..offset + bytes.len()) == Some(bytes.as_slice())
+                    })
+                })
+            }),
             Self::Image(header) => states.image.header() == Some(header),
             Self::Frame(header) => states.frames.header() == Some(header),
             Self::Item(index, value) => states.items.get_item(index) == Some(value),
@@ -394,6 +406,17 @@ impl Bench {
         Final::Data(1 + DATA_ADDS * 1024, marker)
     }
 
+    fn sparse_patches(&mut self) -> Final {
+        let marker = self.next();
+        for i in 0..PATCHES {
+            self.server
+                .data
+                .replace(&marker.to_le_bytes(), i * PATCH_STRIDE, false)
+                .expect("data replacement");
+        }
+        Final::Patches(marker)
+    }
+
     fn update_stream(&mut self) -> Final {
         let mut header = 0;
         for i in 0..UPDATES as usize {
@@ -449,13 +472,14 @@ impl Bench {
 
 type Workload = fn(&mut Bench) -> Final;
 
-const WORKLOADS: [(&str, Workload); 8] = [
+const WORKLOADS: [(&str, Workload); 9] = [
     ("round trip", Bench::round_trips),
     ("value x1", Bench::value_burst),
     ("client val", Bench::client_value_burst),
     ("static x16", Bench::static_burst),
     ("vec items", Bench::item_burst),
     ("data adds", Bench::data_burst),
+    ("patches", Bench::sparse_patches),
     ("updates", Bench::update_stream),
     ("sets", Bench::set_stream),
 ];
@@ -555,20 +579,14 @@ fn run_case(case: &Case, link: Option<Link>, repeats: usize) {
     if let Some(counts) = passive_counts(&bench.server.server) {
         let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
         println!(
-            "passive tasks: {} snapshots, at most {:.1} MiB in flight, {:.1} MiB pending",
+            "passive tasks: {} snapshots, peak {:.1} MiB per turn, {:.1} MiB in a take journal",
             counts.snapshots,
             mib(counts.peak_in_flight),
             mib(counts.peak_pending),
         );
         println!(
-            "fallbacks: {} by count, {} by bytes, {} stale bases, {} collapses, \
-             {} control limits, {} encoding gaps",
-            counts.overflow_count,
-            counts.overflow_bytes,
-            counts.stale_base,
-            counts.keyed_collapse,
-            counts.control_limit,
-            counts.encoding_gap,
+            "take queues: {} control limits, {} encoding gaps",
+            counts.control_limit, counts.encoding_gap,
         );
     }
     bench.active.1.disconnect();

@@ -149,7 +149,7 @@ fn parse_to_send(message: ChannelMessage, data: &mut FastVec<64>) {
 pub(crate) struct MessagesSerializer {
     rx: UnboundedReceiver<Option<ChannelMessage>>,
     stopped: bool,
-    /// Whether the connection is passive: it sends only error reports.
+    /// A passive connection can send error reports and lane acknowledgements.
     passive: bool,
 }
 
@@ -205,10 +205,15 @@ impl MessagesSerializer {
         }
     }
 
-    /// [`Self::next`] on a passive connection, which sends only error
-    /// reports, whatever a handle queued.
+    /// [`Self::next`] on a passive connection, which sends only lane
+    /// acknowledgements and error reports.
     async fn next_passive(&mut self) -> Option<FastVec<64>> {
-        let sends = |message: &ChannelMessage| matches!(message, ChannelMessage::Message(_));
+        let sends = |message: &ChannelMessage| {
+            matches!(
+                message,
+                ChannelMessage::Message(_) | ChannelMessage::LaneAck
+            )
+        };
         let mut message = FastVec::<64>::new();
         loop {
             match self.rx.recv().await {
@@ -1295,10 +1300,10 @@ mod serializer_tests {
         assert!(runtime.block_on(serializer.next()).is_none());
     }
 
-    /// On a passive connection only error reports go to the server; every
+    /// On a passive connection only error reports and lane acks go to the server. Every
     /// other message is dropped where it is serialized.
     #[test]
-    fn a_passive_connection_sends_only_error_reports() {
+    fn a_passive_connection_sends_only_error_reports_and_lane_acks() {
         let (sender, receiver) = MessageSender::new();
         let mut serializer = MessagesSerializer::new(receiver, Role::Passive);
         let data = || FastVec::Heap(vec![1]);
@@ -1323,7 +1328,7 @@ mod serializer_tests {
         assert_eq!(frames.len(), 1);
         assert!(matches!(
             headers(&frames[0])[..],
-            [ClientHeader::Message(_)]
+            [ClientHeader::LaneAck, ClientHeader::Message(_)]
         ));
     }
 

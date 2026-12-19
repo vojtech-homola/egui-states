@@ -1,10 +1,8 @@
-//! What each passive client receives: O(1) per-state versioned slots and
-//! per-connection cursors.
+//! State versions, shared encodings and a private cursor per viewer.
 //!
 //! Every mirrored state owns one shared [`StateSlot`] inside [`Hub`].
 //! Producers report changes through [`Mirror`] while holding the state's
-//! storage lock — always O(1) work regardless of how many passive clients are
-//! connected, and without locking `Hub::conns`.
+//! storage lock. They never walk the viewer list or lock `Hub::conns`.
 //!
 //! Each passive connection runs as an async task on the server's dedicated
 //! passive Tokio runtime and owns a private `Vec<Cursor>` (no mutexes, no
@@ -15,7 +13,7 @@
 //! # Lock order
 //!
 //! ```text
-//! state storage lock  ->  StateSlot journal mutex
+//! state storage lock  ->  StateSlot cache or event journal mutex
 //! ```
 //!
 //! - A producer marks the state's slot while it holds the state's storage
@@ -34,7 +32,6 @@ pub(crate) mod slot;
 pub(crate) mod stats;
 pub(crate) mod take;
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -43,32 +40,15 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
 
 use crate::event::Event;
-use crate::protocol::FastVec;
+
 use crate::protocol::close::Close;
 use crate::server_core::admission::ClientInfo;
 use crate::server_core::net::sender::SenderData;
 use crate::server_core::signals::{Hold, Outstanding};
 use crate::server_core::transfer::Messages;
 
-pub(crate) use slot::{
-    Cursor, Fallback, KeyChange, KeyedSize, Kind, StateSlot, TakeControl, sized,
-};
-pub(crate) use take::{Turn, take_keyed, take_takes, take_whole, take_whole_captured};
-
-/// Keys a keyed journal may track beyond twice the keys of its state before
-/// collapsing back to full-reset snapshots.
-pub(crate) const KEY_SLACK: usize = 16;
-
-/// Updates a whole or per-key journal may retain before evicting oldest
-/// updates and dropping the base.
-pub(crate) const UPDATE_QUEUE_LIMIT: usize = 32;
-
-/// Item changes of a `VecState` or `MapState` a journal may retain before
-/// entering burst mode (lock-free sequence bumps until the next snapshot).
-pub(crate) const ITEM_QUEUE_LIMIT: usize = 4;
-
-/// Minimum byte floor for queue sizing rules.
-pub(crate) const QUEUE_BYTES_FLOOR: usize = 64 * 1024;
+pub(crate) use slot::{Cursor, Fallback, Kind, Position, StateSlot, TakeControl};
+pub(crate) use take::{Capture, Turn, take_keyed, take_takes, take_whole_captured};
 
 /// Takes a take journal may retain; the oldest take is dropped beyond it.
 pub(crate) const TAKE_QUEUE_LEN: usize = 16;
@@ -77,7 +57,7 @@ pub(crate) const TAKE_QUEUE_LEN: usize = 16;
 /// beyond it while always keeping the newest take.
 pub(crate) const TAKE_QUEUE_BYTES: usize = 64 << 20;
 
-/// Removals and resets a take journal may retain before starting a new round.
+/// Removals and resets a take journal can retain before a new round.
 pub(crate) const TAKE_CONTROL_LIMIT: usize = 4096;
 
 /// Error reports of one passive client that may wait in the callback queue.
@@ -104,15 +84,15 @@ pub(crate) use crate::test_support::Pause as GapHook;
 pub(crate) enum Class {
     /// Value, value take, static, vec and map: all dirty ones in every turn.
     Small,
-    /// Images, data and data takes: one unit per turn.
+    /// Images, data and data takes share a bounded batch.
     Bulk,
     /// A bulk state created with low priority.
     LowBulk,
 }
 
 /// The messages of one change, encoded once and shared by the active
-/// client's queue and every passive viewer; each with whether it goes in a
-/// frame of its own.
+/// client's queue and passive viewers. Each message retains the active
+/// writer’s immediate-flush hint.
 pub(crate) type Update = Arc<[(Bytes, bool)]>;
 
 /// The bytes of `update`.
@@ -126,29 +106,6 @@ pub(crate) fn share(messages: Messages) -> Update {
         .into_iter()
         .map(|(message, single)| (message.into_bytes(), single))
         .collect()
-}
-
-/// Freezes the parts of a split image update once: passive clients get all
-/// parts as one [`Update`], one change, and the active client gets the same
-/// bytes part by part, one per acknowledgement.
-pub(crate) fn share_parts(parts: VecDeque<Messages>) -> (Update, VecDeque<Messages>) {
-    let parts = parts.into_iter().map(share).collect::<Vec<_>>();
-    let all = parts.iter().flat_map(|part| part.iter().cloned()).collect();
-    (all, parts.iter().map(active_messages).collect())
-}
-
-/// The message of an item change of a collection, built under its lock.
-pub(crate) struct Item {
-    /// Built when the active client is connected or a passive client is
-    /// registered.
-    pub(crate) message: Option<FastVec<32>>,
-    /// Whether the active client was connected when it was built.
-    pub(crate) connected: bool,
-}
-
-/// A copy of an item change's message for the passive journal.
-pub(crate) fn copy_item(message: &FastVec<32>) -> Update {
-    Arc::new([(Bytes::copy_from_slice(message.as_slice()), false)])
 }
 
 /// The messages of `update` for the active client's queue: the same bytes.
@@ -313,13 +270,13 @@ impl PassiveConn {
 pub(crate) struct Hub {
     /// Number of connected passive clients; producers read it first.
     count: AtomicUsize,
-    /// Number of passive tasks currently waiting on `wake`.
+    /// Set if any passive task may be waiting on `wake`.
     pub(crate) waiters: AtomicUsize,
     /// Broadcast wakeup for idle passive tasks.
     pub(crate) wake: Notify,
     /// Connected passive clients, in join order (never locked by producers!).
     conns: RwLock<Vec<Arc<PassiveConn>>>,
-    /// Mirrored states and their shared O(1) slots, by mirror index.
+    /// Mirrored states and their shared slots, by mirror index.
     states: OnceLock<Box<[Installed]>>,
     /// Error reports of all connections, present and past, waiting in the
     /// callback queue.
@@ -365,7 +322,7 @@ impl Hub {
     /// Wakes idle passive tasks, if any are sleeping.
     #[inline]
     fn notify(&self) {
-        if self.waiters.load(Ordering::Relaxed) > 0 {
+        if self.waiters.load(Ordering::SeqCst) > 0 {
             self.notify_slow();
         }
     }
@@ -446,7 +403,7 @@ impl Hub {
         let len = conns.len();
         self.count.store(len, Ordering::Release);
         then();
-        drop(conns);
+        // Finish cache eviction before a new viewer can be admitted.
         if len == 0 {
             for state in self.states() {
                 state.slot.clear_cache();
@@ -505,111 +462,32 @@ impl Mirror {
         self.0.as_ref().is_some_and(|t| t.hub.wants_encoding())
     }
 
-    /// The state changed as a whole: every viewer needs its content.
+    /// Mark persistent state under its write lock. In multi-client mode
+    /// track changes even before the first join, so registration needs no
+    /// synchronization with a producer checking the connection count.
     #[inline]
-    pub(crate) fn full(&self) {
-        let Some(target) = &self.0 else { return };
-        if target.hub.count.load(Ordering::Relaxed) == 0 {
-            return;
+    pub(crate) fn changed(&self) -> u64 {
+        let Some(t) = &self.0 else { return 0 };
+        let Some(slot) = t.hub.slot(t.index) else {
+            return 0;
+        };
+        let (seq, wake) = slot.change();
+        if wake {
+            t.hub.notify();
         }
-        if let Some(slot) = target.hub.slot(target.index) {
-            let (fb, pending) = slot.mark_full();
-            target.hub.record_stats(fb, pending);
-            target.hub.notify();
-        }
+        seq
     }
 
-    /// The state was set as a whole; `base` is its shared encoding, `None` on
-    /// an encoding gap.
+    /// A full set, removal or reset invalidates earlier baselines.
     #[inline]
-    pub(crate) fn base(&self, base: Option<&Update>) {
-        let Some(target) = &self.0 else { return };
-        if target.hub.count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        if let Some(slot) = target.hub.slot(target.index) {
-            let (fb, pending) = slot.mark_base(base);
-            target.hub.record_stats(fb, pending);
-            target.hub.notify();
-        }
-    }
-
-    /// A partial change; `full_size` is the state's encoded size after it.
-    #[inline]
-    pub(crate) fn update(&self, update: Option<&Update>, full_size: usize) {
-        let Some(target) = &self.0 else { return };
-        if target.hub.count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        if let Some(slot) = target.hub.slot(target.index) {
-            let (fb, pending) = slot.mark_update(update, full_size);
-            target.hub.record_stats(fb, pending);
-            target.hub.notify();
-        }
-    }
-
-    /// One item of a collection changed; `build` encodes the change for the
-    /// shared journal unless it is already in burst mode.
-    #[inline]
-    pub(crate) fn item(&self, build: impl FnOnce() -> Option<Update>, full_size: usize) {
-        let Some(target) = &self.0 else { return };
-        if target.hub.count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        if let Some(slot) = target.hub.slot(target.index) {
-            let (fb, pending) = slot.mark_item(build, full_size);
-            target.hub.record_stats(fb, pending);
-            target.hub.notify();
-        }
-    }
-
-    /// Every key of a keyed state changed (reset).
-    #[inline]
-    pub(crate) fn full_all_keys(&self) {
-        self.full();
-    }
-
-    /// `key` of a keyed state changed in a way only a snapshot describes, or
-    /// was removed.
-    #[inline]
-    pub(crate) fn full_key(&self, key: u32, size: KeyedSize) {
-        let Some(target) = &self.0 else { return };
-        if target.hub.count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        if let Some(slot) = target.hub.slot(target.index) {
-            let (fb, pending) = slot.mark_key(key, KeyChange::Full, size);
-            target.hub.record_stats(fb, pending);
-            target.hub.notify();
-        }
-    }
-
-    /// `key` of a keyed state was set as a whole.
-    #[inline]
-    pub(crate) fn base_key(&self, key: u32, base: Option<&Update>, size: KeyedSize) {
-        let Some(target) = &self.0 else { return };
-        if target.hub.count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        if let Some(slot) = target.hub.slot(target.index) {
-            let (fb, pending) = slot.mark_key(key, KeyChange::Base(base), size);
-            target.hub.record_stats(fb, pending);
-            target.hub.notify();
-        }
-    }
-
-    /// A partial change of `key` of a keyed state.
-    #[inline]
-    pub(crate) fn update_key(&self, key: u32, update: Option<&Update>, size: KeyedSize) {
-        let Some(target) = &self.0 else { return };
-        if target.hub.count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        if let Some(slot) = target.hub.slot(target.index) {
-            let (fb, pending) = slot.mark_key(key, KeyChange::Update(update), size);
-            target.hub.record_stats(fb, pending);
-            target.hub.notify();
-        }
+    pub(crate) fn replace(&self, key: Option<u32>, bytes: Option<&Update>, end: usize) -> u64 {
+        let Some(t) = &self.0 else { return 0 };
+        let Some(slot) = t.hub.slot(t.index) else {
+            return 0;
+        };
+        let seq = slot.replace(key, bytes, end, &t.hub.count);
+        t.hub.notify();
+        seq
     }
 
     /// A take of `key` (0 for a state without keys); `cached` when cached.
