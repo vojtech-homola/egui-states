@@ -2,6 +2,7 @@
 pub(crate) mod client;
 pub(crate) mod messages;
 pub(crate) mod net;
+pub(crate) mod role;
 pub(crate) mod states;
 pub(crate) mod states_creator;
 #[cfg(feature = "tls")]

@@ -838,7 +838,12 @@ impl StatesCreator for StatesCreatorClient {
             .transfers
             .register(id, Role::Send, meta_type_id::<M>())
             .expect("a client endpoint has a view");
-        Upload::new(id, self.val.transfers.clone(), view)
+        Upload::new(
+            id,
+            self.val.transfers.clone(),
+            view,
+            self.sender.role().clone(),
+        )
     }
 }
 

@@ -137,7 +137,7 @@ fn data_from_bytes<T: DataElement>(data: &[u8]) -> Result<Vec<T>> {
 /// [`Self::clear`], [`Self::set_header`] and [`Self::reset`] are not
 /// acknowledged and do not wait for the client.
 pub struct Data<T, H = ()> {
-    inner: Arc<CoreData>,
+    pub(crate) inner: Arc<CoreData>,
     _type: PhantomData<fn() -> (T, H)>,
 }
 

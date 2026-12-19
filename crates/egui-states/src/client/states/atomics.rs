@@ -130,6 +130,16 @@ impl<T: Atomic> UpdateLock<T> {
         before_store();
         self.1.store(value);
     }
+
+    /// Runs `before_store` and then stores `value` if it returned `true`, as
+    /// one update.
+    #[inline]
+    pub(crate) fn update_if(&self, value: T, before_store: impl FnOnce() -> bool) {
+        let _guard = self.0.lock();
+        if before_store() {
+            self.1.store(value);
+        }
+    }
 }
 
 // Built-in values --------------------------------------------------------------

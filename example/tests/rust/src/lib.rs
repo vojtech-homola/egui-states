@@ -1,6 +1,6 @@
 //! Headless smoke scenarios against the actual example setup functions.
 use counter_gui::CounterState;
-use egui_states::{Client, ClientBuilder, ConnectionState};
+use egui_states::{Client, ClientBuilder, ConnectionState, Role};
 use std::time::{Duration, Instant};
 
 pub fn wait(label: &str, mut condition: impl FnMut() -> bool) {
@@ -132,5 +132,45 @@ pub fn showcase(port: u16) {
     state.value_vec.actions.append_item.emit(());
     wait("final roundtrip", || {
         state.value_vec.items.read(|v| v.len() == 4)
+    });
+}
+
+/// An operator and a viewer of the showcase: the viewer is granted the
+/// passive role, follows the server's changes, and its own writes change
+/// nothing.
+pub fn showcase_viewer(port: u16) {
+    let build = |description: &str| {
+        ClientBuilder::<showcase_gui_core::ShowcaseState>::new(egui::Context::default(), port)
+            .description(description)
+            .build()
+    };
+    let (operator, client) = build("operator");
+    let operator_connection = Connection(client);
+    connect(&operator_connection.0);
+    let (viewer, client) = build("viewer");
+    let viewer_connection = Connection(client);
+    wait("viewer connection", || {
+        viewer_connection.0.connect_as(Role::Passive);
+        viewer_connection.0.get_state() == ConnectionState::Connected
+    });
+    assert_eq!(viewer_connection.0.role(), Role::Passive);
+    assert_eq!(operator_connection.0.role(), Role::Active);
+    wait("viewer initial count", || viewer.values.count.get() == 7);
+
+    // A viewer's write changes nothing, here or on the server.
+    viewer.values.count.set_signal(99);
+    viewer.value_vec.actions.append_item.emit(());
+    assert_eq!(viewer.values.count.get(), 7);
+
+    // A change the server makes for the operator reaches the viewer.
+    operator.value_vec.actions.append_item.emit(());
+    wait("viewer sees the append", || {
+        viewer.value_vec.items.read(|v| v == &[10, -3, 27, 32])
+    });
+    operator.values.count.set_signal(42);
+    operator.value_vec.actions.remove_last.emit(());
+    wait("viewer sees the count", || viewer.values.count.get() == 42);
+    wait("viewer sees the removal", || {
+        viewer.value_vec.items.read(|v| v == &[10, -3, 27])
     });
 }

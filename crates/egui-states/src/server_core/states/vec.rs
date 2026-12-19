@@ -5,8 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 
 use crate::protocol::collections::{VecHeader, serialize_replacement};
-use crate::protocol::{ServerHeader, check_value_size, serialize};
-use crate::server_core::net::sender::{MessageSender, SenderData};
+use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
+use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::{
+    Capture, Cursor, Kind, Mirror, PassiveSync, Position, StateSlot, Turn, take_whole_captured,
+};
 use crate::server_core::server::SyncTrait;
 
 /// An index into a list. It is resolved against the length of the list under
@@ -55,17 +58,99 @@ fn from_end(index: isize, len: usize) -> Option<usize> {
     }
 }
 
+#[derive(Default)]
+struct List {
+    values: Vec<Bytes>,
+    bytes: usize,
+    base: u64,
+    front: usize,
+    versions: std::collections::VecDeque<u64>,
+}
+
+enum ListChange {
+    All(Vec<Bytes>),
+    Items {
+        remove: usize,
+        append: Vec<Bytes>,
+        edits: Vec<(usize, Bytes)>,
+    },
+}
+
+impl List {
+    /// Small lists are cheaper to snapshot. Changing representation invalidates
+    /// every earlier baseline, including edits made before this same append.
+    fn track(&mut self, seq: u64, reset: bool) {
+        let large = self.values.len() > 256 || self.bytes > 8192;
+        if reset || self.front > isize::MAX as usize || large == self.versions.is_empty() {
+            self.base = seq;
+            self.front = 0;
+            self.versions.clear();
+        }
+        self.versions
+            .resize(if large { self.values.len() } else { 0 }, 0);
+    }
+
+    fn capture(&self, pos: Position) -> Capture<ListChange> {
+        let front = self.front;
+        let end = front + self.values.len();
+        let snapshot = || Capture {
+            full: true,
+            front,
+            end,
+            content: ListChange::All(self.values.clone()),
+        };
+        if pos.seq == 0
+            || pos.seq < self.base
+            || self.versions.is_empty()
+            || pos.front > front
+            || pos.end <= front
+            || pos.end > end
+        {
+            return snapshot();
+        }
+        let remove = front - pos.front;
+        let kept = pos.end - front;
+        let mut cost = (remove + (end - pos.end)) * 16;
+        cost += self.values[kept..].iter().map(Bytes::len).sum::<usize>();
+        let mut edits = Vec::new();
+        for (i, &version) in self.versions.iter().take(kept).enumerate() {
+            if version > pos.seq {
+                cost += 16 + self.values[i].len();
+                if cost >= self.bytes {
+                    return snapshot();
+                }
+                edits.push((i, self.values[i].clone()));
+            }
+        }
+        if cost >= self.bytes || remove > 512 {
+            return snapshot();
+        }
+        Capture {
+            full: false,
+            front,
+            end,
+            content: ListChange::Items {
+                remove,
+                append: self.values[kept..].to_vec(),
+                edits,
+            },
+        }
+    }
+}
+
 pub(crate) struct ValueList {
     // #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) name: String,
     id: u64,
     type_id: u32,
-    list: RwLock<Vec<Bytes>>,
+    list: RwLock<List>,
     sender: MessageSender,
     connected: Arc<AtomicBool>,
+    mirror: Mirror,
 }
 
 impl ValueList {
+    #[cfg(test)]
     pub(crate) fn new(
         name: String,
         id: u64,
@@ -73,18 +158,31 @@ impl ValueList {
         sender: MessageSender,
         connected: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        Self::mirrored(name, id, type_id, sender, connected, Mirror::default())
+    }
+
+    /// A collection whose changes `mirror` reports to the passive clients.
+    pub(crate) fn mirrored(
+        name: String,
+        id: u64,
+        type_id: u32,
+        sender: MessageSender,
+        connected: Arc<AtomicBool>,
+        mirror: Mirror,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
             id,
             type_id,
-            list: RwLock::new(Vec::new()),
+            list: RwLock::default(),
             sender,
             connected,
+            mirror,
         })
     }
 
     /// Serializes a whole-list replacement, split into frame-sized messages.
-    fn serialize_all(&self, vec: &[Bytes]) -> Result<Vec<SenderData>, &'static str> {
+    fn serialize_all(&self, vec: &[Bytes]) -> Result<Vec<FastVec<32>>, &'static str> {
         serialize_replacement(
             vec.iter(),
             |item| item.len(),
@@ -95,7 +193,7 @@ impl ValueList {
         )
     }
 
-    fn send_all(&self, messages: Vec<SenderData>) {
+    fn send_all(&self, messages: Vec<FastVec<32>>) {
         for message in messages {
             self.sender.send(message);
         }
@@ -113,19 +211,23 @@ impl ValueList {
             self.send_all(self.serialize_all(&list)?);
         }
 
-        *w = list;
+        w.values = list;
+        if self.mirror.exists() {
+            w.bytes = w.values.iter().map(Bytes::len).sum();
+            w.track(self.mirror.changed(), true);
+        }
         Ok(())
     }
 
     pub(crate) fn get(&self) -> Vec<Bytes> {
-        self.list.read().clone()
+        self.list.read().values.clone()
     }
 
     pub(crate) fn set_item_py(&self, idx: impl ListIndex, value: Bytes) -> Result<(), String> {
         check_value_size(&self.name, value.len())?;
 
         let mut w = self.list.write();
-        let Some(idx) = idx.item(w.len()) else {
+        let Some(idx) = idx.item(w.values.len()) else {
             return Err("Index out of bounds".to_string());
         };
 
@@ -141,28 +243,47 @@ impl ValueList {
             self.sender.send(message);
         }
 
-        w[idx] = value;
+        if self.mirror.exists() {
+            let seq = self.mirror.changed();
+            let previous = w.values[idx].len();
+            if previous != value.len() {
+                w.bytes = w.bytes - previous + value.len();
+                w.track(seq, false);
+            }
+            if let Some(tag) = w.versions.get_mut(idx) {
+                *tag = seq;
+            }
+        }
+        w.values[idx] = value;
         Ok(())
     }
 
     pub(crate) fn get_item(&self, idx: impl ListIndex) -> Result<Bytes, &'static str> {
         let r = self.list.read();
-        let Some(idx) = idx.item(r.len()) else {
+        let Some(idx) = idx.item(r.values.len()) else {
             return Err("Index out of bounds");
         };
-        Ok(r[idx].clone())
+        Ok(r.values[idx].clone())
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.list.read().len()
+        self.list.read().values.len()
     }
 
     pub(crate) fn remove_item(&self, idx: impl ListIndex) -> Result<Bytes, &'static str> {
         let mut w = self.list.write();
-        let Some(idx) = idx.item(w.len()) else {
+        let Some(idx) = idx.item(w.values.len()) else {
             return Err("Index out of bounds");
         };
-        let value = w.remove(idx);
+        let value = w.values.remove(idx);
+        if self.mirror.exists() {
+            w.bytes -= value.len();
+            if idx == 0 {
+                w.front += 1;
+                w.versions.pop_front();
+            }
+            w.track(self.mirror.changed(), idx != 0);
+        }
 
         if self.connected.load(Ordering::Acquire) {
             let header =
@@ -179,7 +300,7 @@ impl ValueList {
         check_value_size(&self.name, value.len())?;
 
         let mut w = self.list.write();
-        let Some(idx) = idx.insert(w.len()) else {
+        let Some(idx) = idx.insert(w.values.len()) else {
             return Err("Index out of bounds".to_string());
         };
         if self.connected.load(Ordering::Acquire) {
@@ -193,7 +314,12 @@ impl ValueList {
             message.extend_from_slice(&value);
             self.sender.send(message);
         }
-        w.insert(idx, value);
+        w.values.insert(idx, value);
+        if self.mirror.exists() {
+            w.bytes += w.values[idx].len();
+            let middle = idx + 1 != w.values.len();
+            w.track(self.mirror.changed(), middle);
+        }
         Ok(())
     }
 
@@ -208,15 +334,72 @@ impl ValueList {
             message.extend_from_slice(&value);
             self.sender.send(message);
         }
-        w.push(value);
+        w.values.push(value);
+        if self.mirror.exists() {
+            w.bytes += w.values.last().unwrap().len();
+            w.track(self.mirror.changed(), false);
+        }
         Ok(())
+    }
+}
+
+impl PassiveSync for ValueList {
+    fn kind(&self) -> Kind {
+        Kind::Snapshot
+    }
+    fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()> {
+        take_whole_captured(
+            slot,
+            cursor,
+            || self.list.try_read(),
+            |r, pos| Ok(r.capture(pos)),
+            |change| {
+                let mut messages = Vec::new();
+                match change {
+                    ListChange::All(values) => {
+                        for message in self.serialize_all(&values).map_err(|_| ())? {
+                            messages.push((message.into(), false));
+                        }
+                    }
+                    ListChange::Items {
+                        remove,
+                        append,
+                        edits,
+                    } => {
+                        let mut emit = |kind, bytes: &[u8]| -> Result<(), ()> {
+                            let header = ServerHeader::ValueVec(
+                                self.id,
+                                self.type_id,
+                                kind,
+                                bytes.len() as u32,
+                            );
+                            let mut message = serialize::<_, 32>(&header)?;
+                            message.extend_from_slice(bytes);
+                            messages.push((message.into(), false));
+                            Ok(())
+                        };
+                        for _ in 0..remove {
+                            emit(VecHeader::Remove(0), &[])?;
+                        }
+                        for value in append {
+                            emit(VecHeader::Add, &value)?;
+                        }
+                        for (i, value) in edits {
+                            emit(VecHeader::Set(i as u64), &value)?;
+                        }
+                    }
+                }
+                Ok(messages)
+            },
+            out,
+        )
     }
 }
 
 impl SyncTrait for ValueList {
     fn sync(&self) -> Result<(), ()> {
         let r = self.list.read();
-        self.send_all(self.serialize_all(&r).map_err(|_| ())?);
+        self.send_all(self.serialize_all(&r.values).map_err(|_| ())?);
         Ok(())
     }
 }

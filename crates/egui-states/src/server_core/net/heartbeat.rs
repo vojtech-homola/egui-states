@@ -12,11 +12,14 @@
 //! web client sees, unlike a ping. A client that hears nothing from the server
 //! for the timeout treats the connection as lost.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::time::Instant;
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
+
+use crate::server_core::signals::SignalsManager;
 
 /// Default time a peer may stay silent before the connection counts as lost.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -121,6 +124,52 @@ impl Activity {
             tokio::time::sleep(timeout - silent).await;
         }
     }
+}
+
+/// Completes at the next heartbeat tick; never without a heartbeat.
+pub(crate) async fn next_ping(pings: &mut Option<Interval>) {
+    match pings {
+        Some(pings) => {
+            pings.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// The ticks of the heartbeat `heartbeat` asks for, the first one an
+/// interval from now; `None` without a heartbeat.
+pub(crate) fn pings(heartbeat: Option<Heartbeat>) -> Option<Interval> {
+    heartbeat.map(|heartbeat| {
+        let interval = heartbeat.interval();
+        let mut pings = interval_at(Instant::now() + interval, interval);
+        pings.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        pings
+    })
+}
+
+/// Runs `operation` to completion, or with a heartbeat until the client has
+/// been silent for the heartbeat timeout; `None` means the client went silent.
+pub(crate) async fn unless_silent<T>(
+    operation: impl Future<Output = T>,
+    heartbeat: Option<Heartbeat>,
+    activity: &Activity,
+) -> Option<T> {
+    match heartbeat {
+        None => Some(operation.await),
+        Some(heartbeat) => tokio::select! {
+            biased;
+            output = operation => Some(output),
+            () = activity.expired(heartbeat.timeout) => None,
+        },
+    }
+}
+
+/// Logs that a client was silent for the heartbeat timeout.
+pub(crate) fn report_silent(signals: &SignalsManager, heartbeat: Heartbeat) {
+    signals.warning(format_args!(
+        "client sent nothing for {:?}, disconnecting it",
+        heartbeat.timeout
+    ));
 }
 
 #[cfg(test)]

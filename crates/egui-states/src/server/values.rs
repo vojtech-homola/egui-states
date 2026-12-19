@@ -24,7 +24,7 @@ use super::{Result, ServerError};
 pub struct Value<T> {
     server: WeakServer,
     id: u64,
-    inner: Arc<ValueCore>,
+    pub(crate) inner: Arc<ValueCore>,
     _type: PhantomData<T>,
 }
 

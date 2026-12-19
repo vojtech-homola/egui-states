@@ -2,11 +2,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-#[cfg(any(feature = "server", feature = "python"))]
+#[cfg(any(feature = "server", feature = "python", test))]
 use std::time::Instant;
 
 use event_listener::Event as ListenerEvent;
-#[cfg(any(feature = "server", feature = "python"))]
+#[cfg(any(feature = "server", feature = "python", test))]
 use event_listener::Listener;
 
 struct Inner {
@@ -69,7 +69,7 @@ impl Event {
     /// is raised, or at `deadline`. The flag and `stop` are checked again
     /// after the listener is registered, so a `set` that lands between the
     /// first check and the registration is not missed.
-    #[cfg(any(feature = "server", feature = "python"))]
+    #[cfg(any(feature = "server", feature = "python", test))]
     fn wait_for(
         &self,
         consume: bool,
@@ -123,7 +123,7 @@ impl Event {
     }
 
     /// Waits until the event is set, leaving it set.
-    #[cfg(any(feature = "server", feature = "python"))]
+    #[cfg(any(feature = "server", feature = "python", test))]
     pub(crate) fn wait(&self) {
         self.wait_for(false, None, None);
     }
@@ -152,14 +152,14 @@ impl Event {
     }
 
     /// Waits until the event is set, leaving it set.
-    #[cfg(feature = "client")]
+    #[cfg(any(feature = "server", feature = "python", feature = "client"))]
     pub(crate) async fn wait_async(&self) {
         self.wait_for_async(false).await
     }
 }
 
 /// Result of a blocking wait.
-#[cfg(any(feature = "server", feature = "python"))]
+#[cfg(any(feature = "server", feature = "python", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitOutcome {
     /// The event was set and has been cleared by this waiter.

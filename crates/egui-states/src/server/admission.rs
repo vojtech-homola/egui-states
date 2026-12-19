@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::protocol::Role;
 use crate::server_core::admission::Request;
 
 /// A client that passed the handshake and asks to connect.
@@ -16,6 +17,18 @@ impl ConnectRequest {
     /// Returns the client's address, as `ip:port`.
     pub fn address(&self) -> &str {
         self.0.address()
+    }
+
+    /// Returns the role the client asks for. Accepting the request accepts
+    /// the client in this role.
+    pub fn role(&self) -> Role {
+        self.0.role()
+    }
+
+    /// Returns the client's description of itself; empty when it gave none.
+    /// It is a label the client chose, not an identity.
+    pub fn description(&self) -> &str {
+        self.0.description()
     }
 
     /// Returns whether the server still waits for the answer.
@@ -35,6 +48,8 @@ impl std::fmt::Debug for ConnectRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectRequest")
             .field("address", &self.address())
+            .field("role", &self.role())
+            .field("description", &self.description())
             .field("pending", &self.is_pending())
             .finish()
     }

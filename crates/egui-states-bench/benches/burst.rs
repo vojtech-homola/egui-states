@@ -11,6 +11,7 @@
 //! - `value x1`: one server `Value`, which the client acknowledges per set.
 //! - `blob`: a server `Static` of the given payload size.
 //! - `mixed`: small sets alternating with 16 KiB sets.
+//! - `vec item`: one item of a server `VecState` set repeatedly.
 //! - `client x1`: one client `Value` set repeatedly.
 //! - `round trip`: a client `Value` echoed into a server `Static`, idle and
 //!   while the server sets another state 50 000 times a second.
@@ -60,6 +61,7 @@ struct BurstStates {
     input: egui_states::Value<u64>,
     ping: egui_states::Value<u64>,
     echo: egui_states::Static<u64>,
+    items: egui_states::VecState<u64>,
 }
 
 impl State for BurstStates {
@@ -74,6 +76,7 @@ impl State for BurstStates {
             input: c.value("input", 0),
             ping: c.value("ping", 0),
             echo: c.add_static("echo", 0),
+            items: c.vec("items"),
         }
     }
 }
@@ -84,6 +87,7 @@ struct Session {
     value: server::Value<u64>,
     blob: server::Static<String>,
     marker: server::Static<u64>,
+    items: server::VecState<u64>,
     /// The last client `input` value the server saw.
     input_seen: Arc<AtomicU64>,
     states: BurstStates,
@@ -109,7 +113,9 @@ impl Session {
         let input = server::Value::new(&server, "root.input", 0_u64, false).expect("input");
         let ping = server::Value::new(&server, "root.ping", 0_u64, true).expect("ping");
         let echo = server::Static::new(&server, "root.echo", 0_u64).expect("echo");
+        let items = server::VecState::new(&server, "root.items").expect("items");
         server.finalize().expect("finalize");
+        items.set(vec![0_u64]).expect("items");
         server
             .start(port, Some(Ipv4Addr::LOCALHOST), None)
             .expect("start");
@@ -137,6 +143,7 @@ impl Session {
             value,
             blob,
             marker,
+            items,
             input_seen,
             states,
             client,
@@ -192,6 +199,19 @@ impl Session {
         }
         let _ = self.marker.set(last);
         wait_until("blob burst", || self.states.marker.get() == last);
+        start.elapsed()
+    }
+
+    fn vec_items(&mut self) -> Duration {
+        let first = self.reserve(SMALL_BURST);
+        let last = first + SMALL_BURST - 1;
+        let start = Instant::now();
+        for i in 0..SMALL_BURST {
+            let _ = self.items.set_item(0, first + i);
+        }
+        wait_until("vec item burst", || {
+            self.states.items.get_item(0) == Some(last)
+        });
         start.elapsed()
     }
 
@@ -279,6 +299,11 @@ fn run_cases(session: &mut Session) {
         "mixed 16 KiB",
         repeat(|| session.blobs(16 * KIB, 500, true)),
         Some(1000),
+    );
+    report(
+        "vec item",
+        repeat(|| session.vec_items()),
+        Some(SMALL_BURST),
     );
     report(
         "client x1",

@@ -63,8 +63,8 @@ See [website lifecycle and memory](../README.md#website-lifecycle-and-memory).
 
 ## Admitting a client
 
-The server serves one client at a time. A new connection goes through these
-steps; the first that refuses it closes the connection with a WebSocket close
+The server serves one active client and up to `max_passive_clients` passive
+ones. A new connection goes through these steps; the first that refuses it closes the connection with a WebSocket close
 code from the application range and a readable reason, which the client reports
 as a `CloseReason`.
 
@@ -74,7 +74,13 @@ as a `CloseReason`.
    application version (4001). The token comes before the application version,
    and the reason sent to the client does not say what the server expects, so a
    client without the token learns nothing about the version. The server's log
-   has the details.
+   has the details. In the same frame as its handshake the client sends a
+   `Join` message with the role it asks for, active or passive, and an optional
+   description of at most 128 bytes. The handshake keeps its layout, so a
+   client of another protocol version is still told so (4000). A handshake
+   without `Join` in its frame is dropped at once, and a description that is
+   longer or not UTF-8 is refused with 4004; the client checks its description
+   itself before it connects and reports `InvalidSettings` instead.
 3. If a connect-request callback is registered, the server sends
    `ConnectPending` with the time the decision may take, and the client reports
    `WaitingForApproval` and waits that long. Requests are decided one at a
@@ -84,13 +90,31 @@ as a `CloseReason`.
    the while: one that leaves ends its request, also while it waits for its
    turn, and a later answer is ignored. A waiting client sends nothing until
    the server's first synchronization message; one that does is refused.
-4. Without a callback, `ClientPolicy::Reject` refuses the client with 4003 while
-   another client is connected. The check is made where the run loop publishes
-   connections, so no other client can connect in between.
-5. The connected client, if any, is closed with 4005, and the new one is
-   synchronized.
+4. The role is decided. A client that asks for the passive role becomes
+   passive while the server has room for one more passive client, and is
+   refused with 4008 otherwise, which it reports as `Full`. A client that
+   asks for the active role gets it when no active client is connected or
+   the connect-request callback approved it; otherwise the policy decides:
+   `ClientPolicy::Replace` gives it the active role, `ClientPolicy::Reject`
+   refuses it with 4003, and `ClientPolicy::Passive` makes it passive, or
+   refuses it with 4008 at the limit. An approval means "accepted in the role
+   asked for": it never lifts the limit of passive clients. The decision is
+   made where the run loop publishes connections, so no other client can
+   take the seat in between.
+5. An active client: the connected one, if any, is closed with 4005, and the
+   new one is synchronized. The first message of the accepted connection is
+   `Role`, the role the server granted; the transfer limits, the heartbeat
+   timeout and the synchronization follow. The connection's writer sends the
+   first three in its first frame, before anything of the shared queue, so a
+   producer that still saw the replaced client and queued after the queue
+   was cleared cannot get ahead of them. The client records the granted role
+   before it applies any state message.
+6. A passive client is spawned as an async task on the server's dedicated
+   passive runtime (see "Passive clients"), which sends `Role` and the
+   heartbeat timeout first and then a snapshot of every state. If the task
+   cannot start, the client is closed with 4006 and no callback runs for it.
 
-The server also closes with 4006 when it disconnects the client or fails to
+The server also closes with 4006 when it disconnects a client or fails to
 synchronize a new client, and with 4007 when it stops. A client that stops
 answering is dropped by the heartbeat without a close frame, as it no longer
 reads; the client then reports `ConnectionLost`, as it does when the server
@@ -100,9 +124,11 @@ answer at all fails with `Timeout` after the client's connect timeout.
 A client built with reconnecting starts a new attempt by itself only after
 causes that can pass: an unreachable server, a timeout, a lost connection or a
 stopped server (4007), with a wait that doubles up to a maximum, and a busy
-server (4003), with a wait of its own. A busy server frees its place once the
-heartbeat drops a client that vanished. The client does not retry 4006: the
-server disconnecting it would otherwise be undone at once.
+server (4003) or one that admits no more passive clients (4008), with a wait
+of its own. A busy server frees its place once the heartbeat drops a client
+that vanished. The client does not retry 4006: the server disconnecting it
+would otherwise be undone at once. An automatic attempt asks for the role of
+the last `connect` or `connect_as` call.
 
 ## State directions
 
@@ -498,6 +524,110 @@ waiting frame of the low-priority lane or one chunk of file data, taking turns
 between the two, so a busy normal lane slows the other lanes down but never
 stops them.
 
+## Passive clients
+
+With `max_passive_clients = 0` the server creates no passive runtime or
+registry and producers skip version tracking. When enabled, the server
+runs passive connections as asynchronous tasks on one dedicated Tokio
+worker. The active connection retains its own scheduler, acknowledgements
+and writer. A viewer never participates in the active client's flow control.
+
+### State versions and cursors
+
+Each state has a slot in the server's `Hub`. A producer marks it under the
+same write lock that protects storage. The first edit since capture advances
+the version and wakes idle viewers. Further edits can reuse that version
+until a reader captures storage under the read lock. A write during
+serialization then gets its own version. Readers register before checking
+for changes again to avoid sleeping through a notification.
+
+Each viewer records its own position in each state. A shared encoding is
+reusable for the exact source position and target version. A complete
+replacement published directly by a producer can serve any source position.
+An older encoding cannot overwrite a newer publication. A slow viewer
+recovering from storage cannot invalidate another viewer's position.
+
+- Values and small collections use snapshots. Lists and maps larger than
+  256 items or 8 KiB of content track changes by item or key. Crossing
+  either way between representations starts a fresh baseline.
+- Lists and numeric buffers track logical front and end positions. A
+  viewer can discard a prefix and append a suffix in one batch. Structural
+  edits that invalidate those positions require a fresh snapshot.
+- Numeric buffers track modified spans in blocks starting at 256 elements.
+  Blocks grow for large buffers to bound metadata to about 16K entries. Images
+  track rectangles in bands of 32 rows. A viewer that missed multiple
+  versions of a region gets the current block or band. Adjacent spans
+  merge, and a header change can travel with the patch or on its own.
+- Keyed images and buffers compare the live keys and their versions with
+  the viewer's known keys. Each keyed state caches up to 64 MiB of
+  encoded payloads across all viewers. Removing a key needs no tombstone.
+  Recreating a key invalidates its old baseline. A viewer finishes its
+  sweep before starting another, so a hot key cannot monopolize the
+  connection.
+- Complete data and image sets can share encoded bytes with the active
+  writer. The hub releases its cached encodings on last disconnect.
+  Per-viewer storage includes cursors, known keys and the current batch.
+  The shared metadata scales with the live state and its modified regions.
+
+A viewer tries each storage lock without waiting. After one prompt retry,
+continued contention schedules that state for retry after 5 ms. Producers
+acquire storage before the slot cache or event journal. Viewers never
+acquire storage while holding a slot lock and never hold either lock during
+socket I/O. Encoding a large buffer or image from storage can delay a
+writer of that state for the copy.
+
+### Delivery and recovery
+
+A turn collects dirty small states, a batch of bulk units in round-robin
+order, and the shortest pending repaint delay. Low-priority bulk states
+get periodic turns. The task stops adding bulk units once it reaches
+64 KiB or 256 messages, or after 256 attempts. One unit may be larger.
+Small bulk messages can share a WebSocket frame. A completed turn is
+followed by a 4 ms pause during bursts. A viewer with work left can
+continue immediately. An idle viewer sleeps until notified.
+
+After each update frame the writer sends `LaneMark`. The client returns
+`LaneAck` after processing the preceding messages. Each connection allows
+up to three outstanding frames and 2 MiB of payload. A larger indivisible
+frame can travel alone. This bounds unacknowledged traffic. A task may
+also hold the rest of its current encoded batch, which can include a
+complete large transfer. It finishes that batch in order before capturing
+new state. A paused viewer still handles heartbeats and shutdown.
+
+Takes keep an ordered journal per state. It holds up to 16 payloads
+and 64 MiB, retaining at least the newest payload. When a cached take is
+evicted, a sequence number points to the live cache entry until that key
+is superseded or removed. Only viewers that missed it reload the key.
+Uncached events outside the journal are lost. More than 4096 queued
+removals and resets, or a cached operation that raced with the first
+viewer joining before encoding, start a new synchronization from cache.
+
+A stop between two frames sends the close frame and drops the connection if
+the frame has not gone out within a second; a stop while a frame is being
+written drops the connection at once, without a close frame, because closing
+would first flush the partial frame onto the same full socket. Either way a
+viewer that does not read cannot hold up `disconnect_client` or `stop`.
+`on_connect` of a passive client is queued once its task is admitted, and
+`on_disconnect` by a guard the task drops when it ends, also when it panics;
+a task that never started queues neither. The callback workers deliver the
+connect and disconnect events of all clients as one stream, one at a time in
+the order they were queued, so a client's `on_disconnect` never runs before
+or alongside its `on_connect`. The guard queues `on_disconnect` while it
+holds `Hub::conns`'s write lock, in the step that removes the connection, and
+the run loop needs that lock to admit a passive client: a viewer admitted
+into the room another one left is announced after that one's `on_disconnect`,
+so the callbacks never show more viewers than the limit allows. The run loop
+keeps only each task's `JoinHandle` and its end event.
+
+Besides frame acknowledgements, a passive client can send error reports to
+`on_client_message`. The callback queue allows 16 reports and 256 KiB per
+connection, with a combined limit of 64 reports and 1 MiB across viewers.
+Reports waiting after a disconnect still count toward the combined limit.
+The server drops excess reports and unauthorized messages. It warns once
+per kind and reports additional drops when the connection ends. A viewer
+cannot write active state, complete requests, or acknowledge active work.
+Disconnecting it leaves the active session intact.
+
 ## File transfers
 
 `Download<M>` and `Upload<M>` move files and buffers that are not state. They
@@ -523,8 +653,8 @@ filling memory. The window also caps throughput at about one window per round
 trip, which matters only over long round trips.
 
 **Profiles.** The window and the chunk size come from the server's transfer
-profile, which the server announces as the first message of every connection,
-so both peers use the same:
+profile, which the server announces right after the granted role, before any
+transfer frame, so both peers use the same:
 
 | Profile | Window | Chunk | For |
 | --- | --- | --- | --- |

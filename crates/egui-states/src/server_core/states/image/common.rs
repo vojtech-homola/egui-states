@@ -7,6 +7,7 @@ use crate::protocol::image::{
     ImageHeader, ImageSetHeader, ImageType, ImageUpdateHeader, checked_image_bounds,
     checked_image_bytes, checked_image_shape, to_rgba, widen, widen_into,
 };
+use crate::server_core::passive::{Capture, Position};
 use crate::server_core::states::header::{HeaderType, WireHeader};
 use crate::server_core::transfer::{Chunk, Messages, chunk_transfer};
 
@@ -289,9 +290,170 @@ pub(crate) struct StoredImage {
     size: [usize; 2],
     image_type: ImageType,
     header: Vec<u8>,
+    revision: Option<Box<ImageRevision>>,
+}
+
+/// One stamp per touched horizontal band. A viewer that missed the
+/// preceding change to a band receives the complete band.
+const ROWS: usize = 32;
+
+#[derive(Default)]
+struct Band {
+    seq: u64,
+    previous: u64,
+    top: usize,
+    bottom: usize,
+    left: usize,
+    right: usize,
+}
+
+#[derive(Default)]
+struct ImageRevision {
+    seq: u64,
+    base: u64,
+    header: u64,
+    bands: std::collections::BTreeMap<usize, Band>,
 }
 
 impl StoredImage {
+    pub(super) fn version(&self) -> u64 {
+        self.revision.as_ref().map_or(1, |r| r.seq)
+    }
+
+    pub(super) fn replace_base(&mut self, seq: u64) {
+        if seq != 0 {
+            self.revision = Some(Box::new(ImageRevision {
+                seq,
+                base: seq,
+                ..Default::default()
+            }));
+        }
+    }
+
+    pub(super) fn changed_header(&mut self, seq: u64) {
+        if seq != 0 {
+            let rev = self.revision.get_or_insert_with(Default::default);
+            rev.seq = seq;
+            rev.header = seq;
+        }
+    }
+
+    pub(super) fn changed_pixels(
+        &mut self,
+        seq: u64,
+        origin: [usize; 2],
+        size: [usize; 2],
+        header: bool,
+    ) {
+        if seq == 0 {
+            return;
+        }
+        let rev = self.revision.get_or_insert_with(Default::default);
+        rev.seq = seq;
+        if header {
+            rev.header = seq;
+        }
+        let [y, x] = origin;
+        let [height, width] = size;
+        for i in y / ROWS..=(y + height - 1) / ROWS {
+            let band = rev.bands.entry(i).or_default();
+            if band.seq != seq {
+                *band = Band {
+                    previous: band.seq,
+                    seq,
+                    top: y,
+                    bottom: y + height,
+                    left: x,
+                    right: x + width,
+                };
+            }
+            band.top = y.min(band.top).max(i * ROWS);
+            band.bottom = (y + height).max(band.bottom).min((i + 1) * ROWS);
+            band.left = x.min(band.left);
+            band.right = (x + width).max(band.right);
+        }
+    }
+
+    pub(super) fn capture(
+        &self,
+        pos: Position,
+        headers: HeaderType,
+        snapshot: impl FnOnce() -> Result<Messages, ()>,
+        update: impl Fn(&[usize; 2], &ImageData, WireHeader) -> Result<VecDeque<Messages>, String>,
+        header: impl FnOnce() -> Result<FastVec<32>, String>,
+    ) -> Result<Capture<Messages>, ()> {
+        let Some(rev) = self
+            .revision
+            .as_deref()
+            .filter(|r| pos.seq > 0 && pos.seq >= r.base)
+        else {
+            return snapshot().map(Capture::snapshot);
+        };
+        let [height, width] = self.size;
+        let stride = width * self.image_type.bytes_per_pixel();
+        let mut rects: Vec<[usize; 4]> = Vec::new();
+        for (&i, b) in &rev.bands {
+            if b.seq <= pos.seq {
+                continue;
+            }
+            let [y, x, bottom, right] = if b.previous > pos.seq {
+                [i * ROWS, 0, ((i + 1) * ROWS).min(height), width]
+            } else {
+                [b.top, b.left, b.bottom, b.right]
+            };
+            if let Some(last) = rects.last_mut()
+                && last[2] == y
+                && last[1] == x
+                && last[3] == right
+            {
+                last[2] = bottom;
+            } else {
+                rects.push([y, x, bottom, right]);
+                if rects.len() > 256 {
+                    return snapshot().map(Capture::snapshot);
+                }
+            }
+        }
+        if rects.len() > 1 {
+            let pixels = rects
+                .iter()
+                .map(|[y, x, bottom, right]| (bottom - y) * (right - x))
+                .sum::<usize>();
+            if self.data.len() - pixels * self.image_type.bytes_per_pixel()
+                <= (rects.len() - 1) * 16
+            {
+                return snapshot().map(Capture::snapshot);
+            }
+        }
+        let mut content = Vec::new();
+        if rects.is_empty() && rev.header > pos.seq {
+            content.push((header().map_err(|_| ())?.into(), false));
+        }
+        let mut wire = if rev.header > pos.seq {
+            headers.change(Some(&self.header))
+        } else {
+            WireHeader::KEEP
+        };
+        for [y, x, bottom, right] in rects {
+            let offset = y * stride + x * self.image_type.bytes_per_pixel();
+            let image = ImageData {
+                size: [bottom - y, right - x],
+                stride,
+                image_type: self.image_type,
+                data: &self.data[offset..],
+            };
+            let parts = update(&[y, x], &image, wire).map_err(|_| ())?;
+            content.extend(parts.into_iter().flatten());
+            wire = WireHeader::KEEP;
+        }
+        Ok(Capture {
+            content,
+            full: false,
+            front: 0,
+            end: 0,
+        })
+    }
+
     /// An image without pixels, for a [`set`](Self::set) or
     /// [`fill`](Self::fill) that follows at once and gives it its format.
     pub(crate) fn empty() -> Self {
@@ -300,6 +462,7 @@ impl StoredImage {
             size: [0, 0],
             image_type: ImageType::Gray,
             header: Vec::new(),
+            revision: None,
         }
     }
 

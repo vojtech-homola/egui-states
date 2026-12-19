@@ -4,11 +4,27 @@
 use postcard::ser_flavors::Flavor;
 use serde::Serialize;
 
-pub(crate) struct StackVec<const N: usize>(pub(super) [u8; N], pub(super) usize);
+/// Inline byte buffer of at most `N` bytes (`N <= 255`), using a `u8` length so
+/// `StackVec<32>` stays 33 bytes (alignment 1) and keeps `FastVec<32>` /
+/// `SenderData` compact (40 bytes).
+pub(crate) struct StackVec<const N: usize>(pub(super) [u8; N], pub(super) u8);
+
+impl<const N: usize> StackVec<N> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.1 as usize
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0[..self.1 as usize]
+    }
+}
 
 impl<const N: usize> AsRef<[u8]> for StackVec<N> {
+    #[inline]
     fn as_ref(&self) -> &[u8] {
-        &self.0[..self.1]
+        self.as_slice()
     }
 }
 
@@ -22,6 +38,12 @@ pub(crate) enum FastVec<const N: usize> {
 impl<const N: usize> FastVec<N> {
     #[inline]
     pub fn new() -> Self {
+        const {
+            assert!(
+                N <= u8::MAX as usize,
+                "FastVec inline capacity exceeds u8::MAX"
+            )
+        };
         Self::Stack(StackVec([0; N], 0))
     }
 
@@ -39,12 +61,12 @@ impl<const N: usize> FastVec<N> {
     pub fn into_vec(self) -> Vec<u8> {
         match self {
             Self::Heap(vec) => vec,
-            Self::Stack(stack_vec) => stack_vec.0[..stack_vec.1].to_vec(),
+            Self::Stack(stack_vec) => stack_vec.as_slice().to_vec(),
         }
     }
 
     /// The bytes written so far.
-    #[cfg(feature = "client")]
+    #[cfg(any(feature = "client", feature = "server", feature = "python"))]
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match self {
@@ -53,11 +75,12 @@ impl<const N: usize> FastVec<N> {
         }
     }
 
+    #[cfg(any(test, feature = "client"))]
     #[inline]
     pub fn len(&self) -> usize {
         match self {
             Self::Heap(vec) => vec.len(),
-            Self::Stack(stack_vec) => stack_vec.1,
+            Self::Stack(stack_vec) => stack_vec.len(),
         }
     }
 
@@ -65,33 +88,24 @@ impl<const N: usize> FastVec<N> {
         match self {
             Self::Heap(vec) => match data {
                 FastVec::Heap(dvec) => vec.extend_from_slice(dvec),
-                FastVec::Stack(dvec) => vec.extend_from_slice(dvec.as_ref()),
+                FastVec::Stack(dvec) => vec.extend_from_slice(dvec.as_slice()),
             },
-            Self::Stack(stack_vec) => match data {
-                FastVec::Heap(dvec) => {
-                    if stack_vec.1 + dvec.len() <= N {
-                        stack_vec.0[stack_vec.1..stack_vec.1 + dvec.len()].copy_from_slice(dvec);
-                        stack_vec.1 += dvec.len();
-                    } else {
-                        let mut new_vec = Vec::with_capacity(stack_vec.1 + dvec.len());
-                        new_vec.extend_from_slice(&stack_vec.0[..stack_vec.1]);
-                        new_vec.extend_from_slice(dvec);
-                        *self = Self::Heap(new_vec);
-                    }
+            Self::Stack(stack_vec) => {
+                let slice = match data {
+                    FastVec::Heap(dvec) => dvec.as_slice(),
+                    FastVec::Stack(dvec) => dvec.as_slice(),
+                };
+                let len = stack_vec.len();
+                if len + slice.len() <= N {
+                    stack_vec.0[len..len + slice.len()].copy_from_slice(slice);
+                    stack_vec.1 = (len + slice.len()) as u8;
+                } else {
+                    let mut new_vec = Vec::with_capacity(len + slice.len());
+                    new_vec.extend_from_slice(&stack_vec.0[..len]);
+                    new_vec.extend_from_slice(slice);
+                    *self = Self::Heap(new_vec);
                 }
-                FastVec::Stack(dvec) => {
-                    if stack_vec.1 + dvec.1 <= N {
-                        stack_vec.0[stack_vec.1..stack_vec.1 + dvec.1]
-                            .copy_from_slice(&dvec.0[..dvec.1]);
-                        stack_vec.1 += dvec.1;
-                    } else {
-                        let mut new_vec = Vec::with_capacity(stack_vec.1 + dvec.1);
-                        new_vec.extend_from_slice(&stack_vec.0[..stack_vec.1]);
-                        new_vec.extend_from_slice(&dvec.0[..dvec.1]);
-                        *self = Self::Heap(new_vec);
-                    }
-                }
-            },
+            }
         }
     }
 }
@@ -106,12 +120,13 @@ impl<const N: usize> Flavor for FastVec<N> {
                 Ok(())
             }
             Self::Stack(stack_vec) => {
-                if stack_vec.1 < N {
-                    stack_vec.0[stack_vec.1] = data;
-                    stack_vec.1 += 1;
+                let len = stack_vec.len();
+                if len < N {
+                    stack_vec.0[len] = data;
+                    stack_vec.1 = (len + 1) as u8;
                     Ok(())
                 } else {
-                    let mut new_vec = Vec::with_capacity(stack_vec.1 + 1);
+                    let mut new_vec = Vec::with_capacity(len + 1);
                     new_vec.extend_from_slice(&stack_vec.0);
                     new_vec.push(data);
                     *self = Self::Heap(new_vec);
@@ -128,13 +143,14 @@ impl<const N: usize> Flavor for FastVec<N> {
                 Ok(())
             }
             Self::Stack(stack_vec) => {
-                if stack_vec.1 + data.len() <= N {
-                    stack_vec.0[stack_vec.1..stack_vec.1 + data.len()].copy_from_slice(data);
-                    stack_vec.1 += data.len();
+                let len = stack_vec.len();
+                if len + data.len() <= N {
+                    stack_vec.0[len..len + data.len()].copy_from_slice(data);
+                    stack_vec.1 = (len + data.len()) as u8;
                     Ok(())
                 } else {
-                    let mut new_vec = Vec::with_capacity(stack_vec.1 + data.len());
-                    new_vec.extend_from_slice(&stack_vec.0[..stack_vec.1]);
+                    let mut new_vec = Vec::with_capacity(len + data.len());
+                    new_vec.extend_from_slice(&stack_vec.0[..len]);
                     new_vec.extend_from_slice(data);
                     *self = Self::Heap(new_vec);
                     Ok(())
