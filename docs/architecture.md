@@ -526,130 +526,78 @@ stops them.
 
 ## Passive clients
 
-The active client has the seat: the session of the run loop, its message
-queue, its scheduler and its acknowledgements. Passive clients have none of
-that. The server keeps them in a registry, the `Hub` of
-`server_core/passive`, which exists only when `max_passive_clients` is above
-0, and spawns every passive connection as an async task on one dedicated
-single-worker Tokio runtime (`StatesPassive`), completely isolated from the
-server runtime's workers that serve the active client. The socket was
-accepted on the server's runtime; reading and writing it from the passive
-runtime works because the socket stays registered with the server's I/O
-driver, which keeps running. When the server stops, it closes every passive
-client before its runtime goes, waits for the passive tasks to finish, and
-then shuts down the passive runtime.
+With `max_passive_clients = 0` the server creates no passive runtime or
+registry and producers skip version tracking. When enabled, the server
+runs passive connections as asynchronous tasks on one dedicated Tokio
+worker. The active connection retains its own scheduler, acknowledgements
+and writer. A viewer never participates in the active client's flow control.
 
-The design this follows, with its reasons, and the plan it was built in are
-[multi-client.md](multi-client.md) and
-[multi-client-plan.md](multi-client-plan.md); the feature is implemented on
-branch `feat/multi-client`, and both documents stay until it is merged.
+### State versions and cursors
 
-Synchronization uses **O(1) per-state versioned slots** (`StateSlot` in
-`Hub`, one per mirrored state) paired with **private per-connection cursors**
-(`Vec<Cursor>`, owned exclusively by each connection's async task with no
-locks or shared cache lines). Every producer marks only its own state's
-single `StateSlot` through its `Mirror` under the storage lock right after
-storing its change, without touching `Hub::conns` and in O(1) time regardless
-of how many passive clients are connected. If any passive tasks are idle on
-`Hub::wake`, the producer wakes them with a single atomic check. Without a
-registry (`max_passive_clients == 0`), `Mirror` is `None` (8 bytes) and every
-mark is a single predictable no-op branch.
+Each state has a slot in the server's `Hub`. A producer marks it under the
+same write lock that protects storage. The first edit since capture advances
+the version and wakes idle viewers. Further edits can reuse that version
+until a reader captures storage under the read lock. A write during
+serialization then gets its own version. Readers register before checking
+for changes again to avoid sleeping through a notification.
 
-- **Encoded once, cached once.** A producer that sees at least one passive
-  connection registered encodes its change once, before taking any lock, and
-  freezes it into an `Arc<[(Bytes, bool)]>` (`Update`) shared by the active
-  client's queue (`SenderData::Shared`) and the state's `StateSlot`. Without
-  a passive connection nothing is shared, so single-client mode builds its
-  messages as before. When a passive task builds a snapshot from storage, it
-  caches the encoded `Update` in the state's `StateSlot` so sibling viewers
-  joining or falling behind reuse the exact same `Bytes` without touching
-  storage or re-encoding. When the last passive client disconnects, `Hub`
-  clears all cached snapshots and bases.
-- **Values and statics (`Kind::Snapshot`).** A set, and an edit of the active
-  client that the server stores, only increments the slot's cache-line-padded
-  `AtomicU64` sequence number — zero mutex locks on the producer path. The
-  first viewer that serves the new sequence clones the value under a
-  non-blocking read lock, encodes it after releasing the lock, and caches the
-  encoded `Update` for all other viewers.
-- **Whole states (`Kind::Whole`: `Data`, `Image`).** A set replaces the slot's
-  shared *base* with the set's encoding; an add, a replace, a removal of
-  elements, an image update or a header change appends to the slot's bounded
-  sliding window of partial updates. A viewer whose cursor sits inside the
-  contiguous window reads only the updates after its cursor; a viewer that
-  joined or fell behind receives the base (plus following updates) or a
-  cached snapshot. A set that keeps the stored header or a forced image
-  update without a header clears the journal so viewers take a snapshot. A
-  split image update is one queued change for viewers, all its parts back to
-  back, while the active client still gets one part per acknowledgement.
-- **Collections (`Kind::Whole`: `VecState`, `MapState`).** Single-item
-  changes are encoded under the collection's lock for the active client as
-  before, keeping its own unshared `SenderData`. When passive clients are
-  connected and fewer than four unread item changes have accumulated since
-  the last viewer read (`ITEM_QUEUE_LIMIT = 4`), one copy is appended to the
-  shared journal so viewers that keep up receive item deltas. Once a burst
-  exceeds four unread items, the slot enters lock-free burst mode: producers
-  skip both copying and locking the journal, bumping only the atomic sequence
-  number until a viewer caches a fresh snapshot of the collection.
-- **Keyed states (`Kind::Keyed`: `DataMulti`, `ImageMulti`).** The slot keeps
-  a bounded per-key `WholeJournal` table plus a change log; each viewer's
-  `KeyedCursor` collects only changed keys and drains one key per turn, so a
-  viewer never holds the whole collection at once. A reset or collapse clears
-  the table and advances `reset_seq` / `min_log_seq`, causing lagging viewers
-  to start over with a reset and present keys one per turn.
-- **Limits.** A whole or per-key journal retains up to 32 partial updates (4
-  for collection items), keeps queued updates below `max(state_size, 64 KiB)`,
-  and drops a pending base when it exceeds twice that limit or `base +
-  updates > limit + 64 KiB`. A keyed slot collapses when it tracks more than
-  `2 * keys + 16` keys or its keys together exceed the byte bound, freeing
-  oversized tables on collapse and on cursor drain. Because journals and
-  cached snapshots are shared per state rather than duplicated per viewer,
-  server memory is O(1) in the number of passive clients.
-- **Takes (`Kind::Takes`: `ValueTake`, `DataTake`, `DataMultiTake`).** Viewers
-  synchronize in rounds starting from cached takes (nothing for `ValueTake`,
-  the cached take, or a reset and cached keys one per turn) followed by
-  queued takes, removals and resets in order. The shared journal keeps the
-  newest 16 takes and at most 64 MiB of them (always keeping the newest), and
-  up to 4096 removals and resets before starting a new round. A blocking
-  `ValueTake` set marks the slot before waiting for the active client's
-  acknowledgement.
+Each viewer records its own position in each state. A shared encoding is
+reusable for the exact source position and target version. A complete
+replacement published directly by a producer can serve any source position.
+An older encoding cannot overwrite a newer publication. A slow viewer
+recovering from storage cannot invalidate another viewer's position.
 
-The order of a viewer's changes within a state is the storage's: a producer
-marks under the storage lock, and producers of one key are serialized by that
-key's scheduler lock. Changes of different keys can overtake each other, for
-viewers as for the active client.
+- Values and small collections use snapshots. Lists and maps larger than
+  256 items or 8 KiB of content track changes by item or key. Crossing
+  either way between representations starts a fresh baseline.
+- Lists and numeric buffers track logical front and end positions. A
+  viewer can discard a prefix and append a suffix in one batch. Structural
+  edits that invalidate those positions require a fresh snapshot.
+- Numeric buffers track modified spans in blocks starting at 256 elements.
+  Blocks grow for large buffers to bound metadata to about 16K entries. Images
+  track rectangles in bands of 32 rows. A viewer that missed multiple
+  versions of a region gets the current block or band. Adjacent spans
+  merge, and a header change can travel with the patch or on its own.
+- Keyed images and buffers compare the live keys and their versions with
+  the viewer's known keys. Removal needs no tombstone. Recreating a key
+  invalidates its old baseline. A viewer finishes its sweep before
+  starting another, so a hot key cannot monopolize the connection.
+- Complete data and image sets can share encoded bytes with the active
+  writer. The hub releases its cached encodings on last disconnect.
+  Per-viewer storage includes cursors, known keys and the current batch.
+  The shared metadata scales with the live state and its modified regions.
 
-The lock order is:
+A viewer tries each storage lock without waiting. Contention schedules that
+state for retry after 5 ms. Producers acquire storage before the slot cache
+or event journal. Viewers never acquire storage while holding a slot lock
+and never hold either lock during socket I/O. Encoding a large buffer or
+image from storage can delay a writer of that state for the copy.
 
-```text
-state storage lock  ->  StateSlot journal mutex
-```
+### Delivery and recovery
 
-A passive task never holds a slot mutex while attempting a storage lock
-(enforced in debug builds by `assert_no_slot_lock`), never holds any lock
-across an `.await`, and never touches any scheduler lock. All passive storage
-lock attempts are **non-blocking** (`try_read` / `try_lock`). When a storage
-lock is busy (for example while a read callback or producer holds it), the
-state is marked blocked for 5 ms in that viewer's per-state `retry_at` table,
-while the task immediately continues serving all other states, reading its
-socket, and sending heartbeat pings — so one contended state never blocks the
-shared passive runtime worker or delays sibling states.
+A turn collects dirty small states, a batch of bulk units in round-robin
+order, and the shortest pending repaint delay. Low-priority bulk states
+get periodic turns. The task stops adding bulk units once it reaches
+64 KiB or 256 messages, or after 256 attempts. One unit may be larger.
+Small bulk messages can share a WebSocket frame. A completed turn is
+followed by a 4 ms pause during bursts. A viewer with work left can
+continue immediately. An idle viewer sleeps until notified.
 
-Each passive task runs a turn loop checking stop requests and heartbeat pings
-before every frame. A turn gathers all eligible dirty small states, one unit
-of the next eligible bulk state (round-robin, with low-priority states
-advancing when they have waited too long), and any pending repaint. After
-serving work:
+After each update frame the writer sends `LaneMark`. The client returns
+`LaneAck` after processing the preceding messages. Each connection allows
+up to three outstanding frames and 2 MiB of payload. A larger indivisible
+frame can travel alone. This bounds unacknowledged traffic. A task may
+also hold the rest of its current encoded batch, which can include a
+complete large transfer. It finishes that batch in order before capturing
+new state. A paused viewer still handles heartbeats and shutdown.
 
-- If a state still has more units to drain (such as an initial keyed snapshot
-  or queued takes), the next turn runs immediately (`0 ms`) after yielding to
-  sibling tasks on the passive runtime.
-- After a completed turn (no multi-unit drain remaining), the task paces
-  itself for 4 ms (`PACE`, up to 250 Hz) before inspecting slots again, so
-  continuous bursts coalesce naturally instead of spinning the CPU and
-  contending with producers.
-- Once a turn finds no work, the task registers on `Hub::wake` and sleeps
-  with zero CPU usage; the first change after idle wakes it immediately
-  (`0 ms` latency).
+Takes keep an ordered journal per state. It holds up to 16 payloads
+and 64 MiB, retaining at least the newest payload. When a cached take is
+evicted, a sequence number points to the live cache entry until that key
+is superseded or removed. Only viewers that missed it reload the key.
+Uncached events outside the journal are lost. More than 4096 queued
+removals and resets, or a cached operation that raced with the first
+viewer joining before encoding, start a new synchronization from cache.
 
 A stop between two frames sends the close frame and drops the connection if
 the frame has not gone out within a second; a stop while a frame is being
@@ -668,31 +616,14 @@ into the room another one left is announced after that one's `on_disconnect`,
 so the callbacks never show more viewers than the limit allows. The run loop
 keeps only each task's `JoinHandle` and its end event.
 
-What a passive client sends is read only for its error reports, which reach
-`on_client_message`, as the active client's do: one callback, or one
-warning without a callback, per report. At most 16 reports of one viewer,
-and 256 KiB of them, wait in the callback queue for the callback or, without
-one, for the log consumer, and at most 64 reports, and 1 MiB, of all viewers
-together, the hub's budget: a waiting report outlives its connection, so
-viewers that reconnect do not each bring a fresh budget. A report must fit
-both; one beyond them is dropped, the first of a connection with a warning,
-and the number dropped is logged when the connection ends. A viewer that
-reports faster than the callback runs can neither grow the server's memory
-nor hold up the active client's callbacks. A waiting report keeps a
-copy of its own bytes, not the frame it came in. Anything else is dropped: the first
-of each kind is logged as a warning naming the client; the rest are only
-counted, and their number is logged once, when the connection ends, so a
-client that sends millions of them in one frame cannot flood the log or the
-queue of a log consumer. The connection stays open. The client already
-sends nothing else on a passive connection, so this only catches a client
-that misbehaves.
-
-None of this touches the active path. The active session writes as before,
-its serializer loop has no check per message, and "server wins" of
-concurrent `Value` writes is unchanged: it decides between the server and
-the active client, the only client that writes, and a passive client's
-writes never reach a state. A passive connection that ends resets nothing of
-the active client's: no signals, no transfers, no pending acknowledgements.
+Besides frame acknowledgements, a passive client can send error reports to
+`on_client_message`. The callback queue allows 16 reports and 256 KiB per
+connection, with a combined limit of 64 reports and 1 MiB across viewers.
+Reports waiting after a disconnect still count toward the combined limit.
+The server drops excess reports and unauthorized messages. It warns once
+per kind and reports additional drops when the connection ends. A viewer
+cannot write active state, complete requests, or acknowledge active work.
+Disconnecting it leaves the active session intact.
 
 ## File transfers
 

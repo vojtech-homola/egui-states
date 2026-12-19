@@ -733,42 +733,26 @@ ui.add_enabled_ui(client.role() == Role::Active, |ui| {
 });
 ```
 
-A viewer receives every state the active client receives: values, statics,
-collections, data, images and takes. Its thread sends the first change after
-a quiet time at once. After a turn that sent something it starts the next
-turn at once when more is already waiting, and otherwise looks again 2 ms
-later instead of waiting to be woken, so the changes of a burst go out
-together: of a state sent as a whole a viewer may see the newest content
-instead of every intermediate one, always ending on the final one, while
-partial updates are queued and arrive in order. The server encodes a bulk
-set, a partial update, a take or a take's removal or reset once and shares
-the bytes between the active client and the viewers; a single-item change
-of a collection is copied once for all viewers; a `Value`, a `Static` and a
-whole `VecState` or `MapState` set are encoded by each viewer's thread from
-a snapshot of the state. When the server changes a state faster than a
-viewer reads, the viewer skips to the newest content instead of falling
-behind, and a slow viewer does not hold up the active client. A viewer makes
-a producer wait only while it copies a snapshot under the state's lock, when
-it joins or falls back to a snapshot. For a `Data`, an `Image`, one key of a
-keyed state or a cached take that copy is as large as the content, so a
-producer of that state, and through it the active client, waits for one
-such copy. Takes reach viewers
-in order but only best effort: a take state keeps the newest 16 takes for a
-viewer, and at most 64 MiB of them, and drops the oldest beyond that, and the
-viewer's thread sends one take of a bulk take state per turn, so a viewer
-that falls behind loses the oldest takes. It starts again from the cached
-takes only after 4096 waiting removals and resets, or after a cached take,
-a removal or a reset that was not encoded for the viewers because one joined
-while it was made. A slow
-viewer costs the server memory of up to about three times
-each state's size (64 KiB at least) plus the frame it is writing, and for
-each take state up to 16 takes and 64 MiB of them (the newest take is kept
-however large it is) plus up to 4096 removals and resets. For a keyed state
-each viewer also keeps a small record per key, so a state with very many
-small keys costs more than that. A viewer
-receives no queries and no file transfers. Repaint requests reach viewers
-too. Each viewer is served by a thread of its own, so a server that admits
-many viewers runs as many threads.
+Viewers receive values, collections, data, images, takes and repaint
+requests. They receive no queries or file transfers. A viewer can skip
+intermediate changes to stored state. Once writes stop, a connected viewer
+that keeps reading catches up to the latest state. Each viewer has its own
+position, so a slow connection can pause without making other clients wait
+for it to acknowledge an update.
+
+The server sends the first change after idle promptly. During bursts it
+groups changes and normally waits 4 ms between completed batches. All
+viewers share a dedicated runtime. A viewer can briefly delay a write to
+the same state while copying data under a read lock, particularly during
+initial synchronization of large buffers or images.
+
+Takes represent events. Delivery to viewers is ordered and best effort.
+Each take state retains up to 16 takes and 64 MiB of payloads, always
+keeping the newest take even if it exceeds the byte limit. A slow viewer
+can miss older uncached takes. If an evicted take is still cached, the
+viewer can recover that key from storage. [Passive client
+synchronization](docs/architecture.md#passive-clients) covers the limits
+and recovery rules.
 
 The server describes each client with a `ClientInfo`: its `address`
 (`ip:port`), the `role` it was granted and the `description` it gave. The
