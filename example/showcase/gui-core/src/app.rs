@@ -68,7 +68,7 @@ impl MainApp {
     /// Creates the app, connecting to `host` (the default without one) on
     /// `port`, with TLS when `tls` is set. The server lists the client with
     /// `description`.
-    pub fn new(
+    pub fn create(
         cc: &CreationContext,
         port: u16,
         host: Option<String>,

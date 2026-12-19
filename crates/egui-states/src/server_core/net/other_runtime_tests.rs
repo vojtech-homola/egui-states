@@ -104,7 +104,8 @@ fn connect(runtime: &Runtime, secure: bool) -> (Opened<SocketListener>, ClientSo
         let engine = Engine::new(Side::Server, None);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let Served::Connection(connection) =
-            SocketListener::serve_web(connection, None, &engine, deadline, &signals).await
+            SocketListener::serve_web(connection, Arc::default(), &engine, deadline, &signals)
+                .await
         else {
             panic!("the connection was not opened");
         };

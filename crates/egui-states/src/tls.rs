@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 use tokio_rustls::rustls::SupportedProtocolVersion;
-use tokio_rustls::rustls::crypto::{CryptoProvider, ring};
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio_rustls::rustls::version::TLS13;
 
 /// The protocol versions both peers accept: TLS 1.3 only.
@@ -18,11 +18,11 @@ pub(crate) const VERSIONS: &[&SupportedProtocolVersion] = &[&TLS13];
 /// the WebSocket upgrade, the web page, and browser downloads.
 pub(crate) const ALPN: &[u8] = b"http/1.1";
 
-/// The `ring` crypto provider.
+/// The AWS-LC crypto provider.
 pub(crate) fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER
-        .get_or_init(|| Arc::new(ring::default_provider()))
+        .get_or_init(|| Arc::new(aws_lc_rs::default_provider()))
         .clone()
 }
 

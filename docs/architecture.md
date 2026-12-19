@@ -45,6 +45,22 @@ same source module into both the GUI and build-script crates. See the
 module and the [showcase build script](../example/showcase/gui/build.rs) for
 an application library imported by a separate GUI launcher package.
 
+## Static websites on the state server port
+
+Each accepted connection takes a shared snapshot of the active mounts.
+WebSocket upgrades go through client admission as usual. Browser download
+tickets take precedence over static files. Other HTTP requests use the
+longest matching mount at a path boundary. The response retains only the
+requested file's shared bytes while writing to the socket.
+
+Starting a mount reads the directory on the calling thread, outside the
+server and routing locks and with the Python GIL released. Lifecycle calls
+for the same mount run one at a time. Different mounts can load concurrently.
+A successful start publishes the new file table, directory and size limit
+together. Stopping a mount removes its route but retains the directory and
+limit. Neither operation restarts the listener or interrupts a connected GUI.
+See [website lifecycle and memory](../README.md#website-lifecycle-and-memory).
+
 ## Admitting a client
 
 The server serves one active client and up to `max_passive_clients` passive

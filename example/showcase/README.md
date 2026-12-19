@@ -104,6 +104,29 @@ The Python server always uses `example/showcase/gui/web`, resolved relative to
 
 Then open [localhost:8091](http://localhost:8091) and click **Connect**.
 
+## Serve documentation alongside the GUI
+
+Both servers accept `--docs DIR` independently of `--web`. If your built
+documentation is in `site/`, run either command from the repository root.
+
+```sh
+uv run python example/showcase/python/run.py --docs site
+cargo run -p showcase_server --bin showcase-server -- --docs site
+```
+
+Open [localhost:8091/docs/](http://localhost:8091/docs/). The native GUI
+can connect as usual and the WASM files stay unloaded. To serve both sites,
+add the corresponding `--web` option shown above. In the Python interactive
+console you can also switch sites while the client is connected.
+
+```python
+server.start_web("site", mount="/docs/", max_size=512 * 1024**2)
+server.start_web()  # Load the built GUI at /
+server.start_web(mount="/docs/")  # Reload the documentation after a rebuild
+server.stop_web()  # Keep only the documentation
+server.stop_web(mount="/docs/")
+```
+
 ## Encrypted connection
 
 Both servers take `--tls` to encrypt connections with a certificate generated

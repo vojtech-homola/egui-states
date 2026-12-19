@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use parking_lot::RwLock;
 
 use super::*;
 use crate::protocol::ClientHeader;
@@ -203,7 +202,7 @@ impl PassiveServer {
                 token: None,
                 origins: Default::default(),
             },
-            Arc::new(RwLock::new(None)),
+            Arc::default(),
             Session {
                 sender: sender.clone(),
                 connected: connected.clone(),

@@ -15,16 +15,14 @@ Paths are relative to `crates/egui-states/src/` unless they start with
 Checked against the code on branch `docs/multi-client-design` (commit
 `0a58d1f`). The code wins; the plan follows these findings.
 
-1. **Protocol version 8.** The latest release tag `0.17.0` has
-   `PROTOCOL_VERSION = 7`; `main` already has `8` for the unreleased
-   incompatible changes since then (Request, Query, transfer reshape). By
-   `AGENT.md` rule 5 the multi-client changes keep **8**. If a release is cut
-   before step 3 merges, step 3 bumps to `9`.
+1. **Protocol version 9.** Release `0.19.0` uses protocol 8. The multi-client
+   handshake adds `Join` and `Role`, so it requires protocol 9 under rule 5
+   of `AGENT.md`.
 2. **The handshake keeps its layout; role and description travel in
    `ClientHeader::Join`.** `ClientHeader::Handshake(u16, Option<u64>,
    Option<String>)` is read before the protocol version is checked
    (`session.rs`, `handshake_client`). Appending fields to it would make a
-   protocol-7 client fail to parse and be closed without code 4000, so it
+   protocol-8 client fail to parse and be closed without code 4000, so it
    would report `ConnectionLost` instead of `ProtocolMismatch`. `Join` comes in
    the same frame right after the handshake (section 1.16); the server reads
    both before it decides.
@@ -1174,7 +1172,7 @@ gains `max_passive`, `ClientPolicy::Passive` (`from_code(2)`),
 - An automatic reconnect asks for `asked`.
 
 **Handshake** (`client/client.rs` around `ClientHeader::serialize_handshake`,
-`protocol/client_side.rs`): the first frame carries `Handshake(8, version,
+`protocol/client_side.rs`): the first frame carries `Handshake(9, version,
 token)` followed by `Join(role, len)` with the description's UTF-8 bytes as
 payload. `ClientBuilder::description(impl Into<String>)` sets it (empty by
 default).
@@ -1281,7 +1279,7 @@ Server side: `server_core/net/socket_reader.rs` gains
 runs `check_handshake` (protocol, token, version, unchanged order), then
 requires the next message **of the same frame** to be `Join`. Today
 `SocketReader::next` reads a new frame when nothing of the current one is
-left, so a protocol-8 `Handshake` without `Join` would wait up to
+left, so a protocol-9 `Handshake` without `Join` would wait up to
 `HANDSHAKE_TIMEOUT` for another frame and then accept a `Join` from it.
 `SocketReader` therefore gains `next_in_frame(&mut self) -> Option<Result<ClientMessage, String>>`,
 which parses the next message of the frame it holds and returns `None` at
@@ -1292,7 +1290,7 @@ UTF-8 or longer than 128 bytes is refused with 4004 (section 1.15), checked
 after the token, so an unauthenticated peer learns nothing new.
 `ServerHeader::Role` returns `false` from `changes_state`.
 
-`PROTOCOL_VERSION` stays `8` (finding 1). Steps 7 and 8 change no wire format.
+`PROTOCOL_VERSION` becomes `9` (finding 1). Steps 7 and 8 change no wire format.
 
 ### 1.17 Ordering of entries and wire, per producer kind
 
@@ -1486,8 +1484,8 @@ Put the table in the pull request description.
   (`serialize_join`, `changes_state`, `ServerHeader::payload_len` for
   `Role`), `protocol/server_side.rs` (`ClientHeader::payload_len` returns the
   description length of `Join`), `protocol/close.rs` (`FULL`),
-  `lib.rs` (re-export `Role`; `PROTOCOL_VERSION` stays 8, re-check the latest
-  tag), `server_core/net/socket_reader.rs` (`ClientMessage::Join`,
+  `lib.rs` (re-export `Role`; `PROTOCOL_VERSION` becomes 9),
+  `server_core/net/socket_reader.rs` (`ClientMessage::Join`,
   `next_in_frame`), `server_core/net/session.rs`
   (`handshake_client`, description check, `ClientReady.role/description`,
   `Role(Active)` first, every passive request refused with 4008 since no
@@ -1527,7 +1525,7 @@ Put the table in the pull request description.
   - unit (`protocol/header.rs`): variant indexes 12 and 22; `Role` order;
   - unit (`session.rs` `run_tests`, memory transport): the first message of an
     accepted connection is `Role(Active)`; a passive request is closed with
-    4008; a protocol-7 handshake without `Join` still gets 4000; a protocol-8
+    4008; a protocol-8 handshake without `Join` still gets 4000; a protocol-9
     `Handshake` alone in its frame is closed at once (well before
     `HANDSHAKE_TIMEOUT`), even when a `Join` follows in a second frame; a
     129-byte description gets 4004; the connect-request callback sees role

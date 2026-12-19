@@ -175,11 +175,7 @@ pub fn populate_initial_data(states: &ShowcaseState) -> s::Result<()> {
         false,
     )?;
 
-    let mut image_patch = vec![0u8; 64 * 64 * 4];
-    for pixel in image_patch.chunks_exact_mut(4) {
-        pixel[1] = 220;
-        pixel[3] = 255;
-    }
+    let image_patch = [0, 220, 0, 255].repeat(64 * 64);
     // The patch is the next frame; its header comes with it.
     states.image.image.update_with_header(
         &image_patch,

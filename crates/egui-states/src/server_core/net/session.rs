@@ -25,8 +25,8 @@ use crate::protocol::{
     FRAME_FLUSH_SIZE, FastVec, MAX_DESCRIPTION, MAX_MSG_COUNT, Role, ServerHeader, serialize,
 };
 use crate::server_core::admission::{ClientInfo, ClientPolicy, Request};
+use crate::server_core::http::mounts::{Routes, WebMounts};
 use crate::server_core::http::origin::OriginPolicy;
-use crate::server_core::http::web::{WebSite, WebSlot};
 use crate::server_core::net::heartbeat::{
     self, Activity, Heartbeat, next_ping, report_silent, unless_silent,
 };
@@ -364,7 +364,7 @@ pub(crate) async fn run<L: Listener>(
     rx: MessageReceiver,
     stop_event: Event,
     handshake: Handshake,
-    web: WebSlot,
+    web: Arc<WebMounts>,
     session: Session,
 ) -> MessageReceiver {
     let Session {
@@ -434,10 +434,10 @@ pub(crate) async fn run<L: Listener>(
             s = listener.accept(), if pending.len() < MAX_PENDING_CONNECTIONS => {
                 match s {
                     Ok(connection) => {
-                        let site = web.read().clone();
+                        let routes = web.routes();
                         pending.spawn(accept_client::<L>(
                             connection,
-                            site,
+                            routes,
                             handshake.clone(),
                             admission.clone(),
                             signals.clone(),
@@ -733,14 +733,14 @@ fn close_unread<L: Listener>(pending: &mut JoinSet<Accepted<L>>, mut sink: L::Si
 /// yield `None`. Failures never touch the current client's connection.
 async fn accept_client<L: Listener>(
     connection: L::Connection,
-    site: Option<Arc<WebSite>>,
+    routes: Arc<Routes>,
     handshake: Handshake,
     admission: Admission,
     signals: SignalsManager,
     transfers: Engine,
 ) -> Accepted<L> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let connection = match L::serve_web(connection, site, &transfers, deadline, &signals).await {
+    let connection = match L::serve_web(connection, routes, &transfers, deadline, &signals).await {
         Served::Connection(connection) => connection,
         Served::Download(streaming) => return Accepted::Download(streaming),
         Served::Done => return Accepted::Nothing,
@@ -1867,7 +1867,6 @@ mod run_tests {
 
     use bytes::Bytes;
     use futures_util::SinkExt;
-    use parking_lot::RwLock;
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
@@ -2045,7 +2044,7 @@ mod run_tests {
                     token: None,
                     origins: Default::default(),
                 },
-                Arc::new(RwLock::new(None)),
+                Arc::default(),
                 Session {
                     sender: sender.clone(),
                     connected: connected.clone(),
@@ -3259,13 +3258,13 @@ mod run_tests {
         });
     }
 
-    /// A client of protocol 7 sends its handshake without a role; it is still
+    /// A client of protocol 8 sends its handshake without a role; it is still
     /// told that the protocols differ.
     #[test]
     fn a_handshake_of_another_protocol_without_a_join_is_told_the_mismatch() {
         block_on(async {
             let (server, connector) = TestServer::memory(None);
-            let handshake = postcard::to_stdvec(&ClientHeader::Handshake(7, None, None)).unwrap();
+            let handshake = postcard::to_stdvec(&ClientHeader::Handshake(8, None, None)).unwrap();
             let mut old = connect_frames(&connector, &[handshake]);
             let closed = tokio::time::timeout(DEADLINE, old.closed()).await.unwrap();
             assert_eq!(

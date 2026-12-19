@@ -20,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut port = 8091;
     let mut web = None;
+    let mut docs = None;
     let mut tls = false;
     // Viewers watch the operator's session without changing anything.
     let mut max_passive = 4;
@@ -32,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .parse::<u16>()?
             }
             "--web" => web = Some(args.next().ok_or("--web requires a directory")?),
+            "--docs" => docs = Some(args.next().ok_or("--docs requires a directory")?),
             "--tls" => tls = true,
             "--max-passive" => {
                 max_passive = args
@@ -41,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => {
                 return Err(
-                    "Usage: showcase-server [--port PORT] [--web DIR] [--tls] [--max-passive N]"
+                    "Usage: showcase-server [--port PORT] [--web DIR] [--docs DIR] [--tls] [--max-passive N]"
                         .into(),
                 );
             }
@@ -58,6 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if demo.server.web_path().is_some() {
         demo.server.start_web()?;
+    }
+    if let Some(path) = docs {
+        demo.server
+            .start_web_at("/docs/", Some(std::path::Path::new(&path)))?;
     }
     demo.server
         .start(port, Some(std::net::Ipv4Addr::LOCALHOST), None)?;

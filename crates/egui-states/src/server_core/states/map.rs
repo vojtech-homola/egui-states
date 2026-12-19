@@ -194,7 +194,7 @@ impl ValueMap {
                 ServerHeader::ValueMap(self.id, self.type_id, MapHeader::Remove, key.len() as u32);
             let mut data = serialize(&header)?;
             data.extend_from_slice(key);
-            Ok(data)
+            Ok::<_, ()>(data)
         })?;
         let size = self
             .mirror

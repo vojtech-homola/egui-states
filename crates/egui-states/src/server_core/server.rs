@@ -1,5 +1,5 @@
 use std::net::SocketAddrV4;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -21,8 +21,9 @@ use crate::protocol::data::DataType;
 use crate::protocol::{ServerHeader, check_value_size, serialize};
 use crate::server_core::admission::{AdmissionSettings, ClientInfo, ClientPolicy};
 use crate::server_core::file_transfer::{TransferEndpoint, record_event};
+use crate::server_core::http::mounts::WebMounts;
 use crate::server_core::http::origin::OriginPolicy;
-use crate::server_core::http::web::{LoadError, WebSite, WebSlot};
+use crate::server_core::http::web::LoadError;
 use crate::server_core::net::heartbeat::Heartbeat;
 use crate::server_core::net::sender::{MessageReceiver, MessageSender};
 use crate::server_core::net::session::{self, CloseSlot, Seat};
@@ -337,8 +338,7 @@ pub(crate) struct ServerConfig {
     version: Option<u64>,
     /// `None` disables the heartbeat.
     heartbeat: Option<Heartbeat>,
-    /// The absolute directory of the web page that `start_web` serves.
-    web_path: Option<PathBuf>,
+    web: Arc<WebMounts>,
     origins: Arc<OriginPolicy>,
     /// How file transfers share the connection.
     transfer_profile: TransferProfile,
@@ -381,13 +381,7 @@ impl ServerConfig {
                 "the Passive client policy needs max_passive_clients above 0".to_string(),
             ));
         }
-        let web_path = web_path
-            .map(|path| {
-                std::path::absolute(path).map_err(|e| {
-                    LoadError::Invalid(format!("invalid web page path {}: {e}", path.display()))
-                })
-            })
-            .transpose()?;
+        let web = Arc::new(WebMounts::new(web_path)?);
         #[cfg(feature = "tls")]
         let tls = TlsIdentity::from_settings(&tls)?;
         #[cfg(feature = "tls")]
@@ -406,7 +400,7 @@ impl ServerConfig {
         Ok(Self {
             version,
             heartbeat,
-            web_path,
+            web,
             origins: Arc::new(origins),
             transfer_profile,
             admission,
@@ -422,7 +416,7 @@ impl ServerConfig {
         Self {
             version,
             heartbeat: Some(Heartbeat::default()),
-            web_path: None,
+            web: Arc::default(),
             origins: Arc::default(),
             transfer_profile: TransferProfile::default(),
             admission: AdmissionSettings::default(),
@@ -446,7 +440,6 @@ pub(crate) struct Server {
     states_server: Option<ServerStatesList>,
     signals: SignalsManager,
     config: ServerConfig,
-    web: WebSlot,
     /// The engine of the file transfer endpoints.
     transfers: Engine,
     /// Whether any state uses the low-priority lane.
@@ -522,7 +515,6 @@ impl Server {
             states_server: None,
             signals,
             config,
-            web: WebSlot::default(),
             transfers,
             low_priority: false,
             hub,
@@ -593,7 +585,7 @@ impl Server {
                 let stop_event = self.stop_event.clone();
                 let values = states_server.clone();
                 let signals = self.signals.clone();
-                let web = self.web.clone();
+                let web = self.web();
                 let heartbeat = self.config.heartbeat;
                 let policy = self.config.admission.policy;
                 let request_timeout = self.config.admission.request_timeout;
@@ -808,22 +800,9 @@ impl Server {
         self.connected.load(Ordering::Acquire)
     }
 
-    /// Replaces the served web page, or stops serving it with `None`.
-    ///
-    /// The setting applies to connections accepted afterwards and is kept
-    /// while the server is stopped.
-    pub(crate) fn set_web(&self, site: Option<WebSite>) {
-        *self.web.write() = site.map(Arc::new);
-    }
-
-    /// Returns whether a web page is being served.
-    pub(crate) fn is_web_running(&self) -> bool {
-        self.web.read().is_some()
-    }
-
-    /// Returns the configured absolute web page directory, served or not.
-    pub(crate) fn web_path(&self) -> Option<PathBuf> {
-        self.config.web_path.clone()
+    /// Clone before loading a site so disk access never holds the server lock.
+    pub(crate) fn web(&self) -> Arc<WebMounts> {
+        self.config.web.clone()
     }
 
     /// The SHA-256 fingerprint of the TLS certificate, in lowercase

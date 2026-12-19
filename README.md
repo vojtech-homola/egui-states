@@ -461,14 +461,84 @@ Transfers end when the connection does and are not resumed. See
 
 ## Browser clients
 
-A browser (WASM) client is usually loaded from the machine that runs the
-server. Instead of running a separate web server, create the server with the
-directory of the built page (for example Trunk's output) as its `web_path`
-option and call `start_web`. The page is then served on the WebSocket port, so
-a single port must be reachable. `start_web` and `stop_web` switch serving on
-and off at any time, before or after `start`, without affecting the connected
-client; `start_web` reads the directory each time it is called, so calling it
-again after a rebuild serves the new page.
+The state server can serve several static websites on its WebSocket port.
+For example, build the WASM GUI with Trunk into `dist/` and the documentation
+with Zensical into `site/`. Configure the documentation to use relative links
+or a base path of `/docs/`. The server does not rewrite HTML or asset URLs.
+
+```python
+server = StatesServer(web_path="dist")
+server.start(8091)
+server.start_web("site", mount="/docs/", max_size=512 * 1024**2)
+# Only the documentation is in memory. A native GUI can already connect.
+server.start_web()  # Load the GUI at /
+server.start_web(mount="/docs/")  # Reload after rebuilding the docs
+server.stop_web()  # Unload the GUI only
+assert server.is_web_running(mount="/docs/")
+server.stop_web(mount="/docs/")
+```
+
+The same operations are available on Rust `StateServer` and generated
+`StatesServer` instances. The constructor's `web_path` is optional in both
+languages. You can also supply the root directory on first use.
+
+```rust
+use std::path::Path;
+
+server.start_web_at_with_limit("/docs/", Some(Path::new("site")), 512 * 1024 * 1024)?;
+server.start_web_at("/", Some(Path::new("dist")))?;
+server.start_web_at("/docs/", None)?;
+server.stop_web();
+assert!(server.is_web_running_at("/docs/")?);
+server.stop_web_at("/docs/")?;
+```
+
+### Website lifecycle and memory
+
+- Calls without a mount refer only to `/`. Each mount remembers its absolute
+  directory and byte limit after stopping. Query the directory with
+  `web_path(mount="/docs/")` in Python or `web_path_at("/docs/")?` in Rust.
+  Relative directories are resolved when supplied.
+- Each start reads that directory into memory. Starting the same mount again
+  reloads it or replaces it if a new path is supplied. Failure preserves the
+  previous files, path and limit. Changes apply to newly accepted connections.
+  A stop waits for a load in progress on the same mount. Existing requests
+  can finish, and a browser fetching several assets may see both versions.
+  A connection opened in advance can still use its previous routing table
+  until it sends a request or the 10-second handshake timeout expires.
+- The default **128 MiB per mount** counts file contents. Python's `max_size`
+  and Rust's `start_web_at_with_limit` set a limit in bytes. Memory use adds
+  up across sites and may temporarily include both snapshots during reload.
+- Mounts can start before or after the server starts, including while a GUI
+  is connected. Stopping the listener leaves active sites in memory for the
+  next server start. Stop each mount to release its files.
+- Each directory needs an `index.html`. Names starting with a dot are skipped.
+  Symlinks are followed, including links outside the directory, except cycles.
+  Only serve trusted builds. Sites on the same origin share access to the
+  state WebSocket, subject to the same token and admission checks. Anyone
+  who can reach the port can read static files even when a token is set.
+
+### Routing
+
+Mounts are case-sensitive absolute URL paths. A trailing slash is optional
+when configuring a mount. Empty segments, `.` and `..` segments, backslashes,
+whitespace, control characters, percent escapes, queries and fragments are
+invalid in mount names. Request paths are percent-decoded once. Encoded
+slashes (`%2F`) in a path return 404 so only literal slashes separate segments.
+
+The most specific active mount wins at a path boundary. A request to `/docs`
+redirects to `/docs/` with the query intact (307). Under that mount, `/docs/`
+serves `index.html` and `/docs/gui/` serves `gui/index.html`. Only mount roots
+redirect. An ordinary directory such as `/docs/gui/` needs the final slash.
+A missing file returns 404 even if the root site has that file. `/docs-other/`
+still belongs to the root site. Once `/docs/` stops, the root site can serve
+its own files under that path again. Redirects and errors use
+`Cache-Control: no-store` so clients can see mount changes immediately.
+Static files retain ETag revalidation. WebSocket upgrades always take priority.
+`/egui-states/transfer` and its subtree are reserved for browser downloads,
+even on servers without a download endpoint.
+
+### Connecting a browser client
 
 A WASM client connects back to the host and port its page was loaded from (using
 `wss` for HTTPS pages), so a page served this way reaches the server through any

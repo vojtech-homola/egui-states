@@ -1058,7 +1058,8 @@ class StatesServer(_StateServerBase[{root_name}]):
                 heartbeat on both sides. Defaults to 20.
             web_path (str | PathLike[str] | None, optional): Directory of a
                 static web page, such as a built WASM client, that
-                ``start_web`` serves on the server port. Defaults to no page.
+                ``start_web`` serves at ``/`` on the server port. Other mounts
+                can be started independently. Defaults to no root directory.
             allowed_origins (Sequence[str], optional): Origin patterns of
                 other web pages that may connect, such as
                 ``http://localhost:8090`` or ``http://myserver.corp.example:*``;

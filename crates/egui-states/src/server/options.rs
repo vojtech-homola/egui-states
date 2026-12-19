@@ -43,10 +43,10 @@ pub struct ServerOptions {
     pub heartbeat_timeout: Option<Duration>,
     /// Directory of a static web page, such as a built WASM client, that
     /// [`StateServer::start_web`](super::StateServer::start_web) serves on the
-    /// server port. `None` (the default) means no page can be served.
+    /// server port at `/`. By default no root directory is configured.
     ///
     /// A relative path is resolved against the current directory when the
-    /// server is created. The directory is read only by `start_web`, so it
+    /// server is created. The directory is read only when started, so it
     /// need not exist before then.
     pub web_path: Option<PathBuf>,
     /// Origins of other web pages that may connect, as `scheme://host[:port]`
