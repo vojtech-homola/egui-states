@@ -11,7 +11,7 @@
 //! - `slow`: one passive client behind a 2 Mbit/s link with 20 ms each way.
 //! - `stalled`: one passive client that reads the first synchronization and
 //!   then never reads again; the heartbeat is off, so it stays.
-//! - `keep up x1, no heartbeat`: `keep up x1` without the heartbeat, the
+//! - `keep up x1 (no heartbeat)`: `keep up x1` without the heartbeat, the
 //!   reference for `stalled`.
 //!
 //! Workloads: the idle round trip of `latency` (client `Value` -> server
@@ -33,6 +33,7 @@
 //! EGUI_PASSIVE_REPEATS=9 EGUI_PASSIVE_LINKS=0,1000:0.1 cargo bench -p egui_states_bench --bench passive
 //! # Only some cases.
 //! EGUI_PASSIVE_CASES="single,keep up x1" cargo bench -p egui_states_bench --bench passive
+//! EGUI_PASSIVE_CASES="keep up x1 (no heartbeat),stalled" cargo bench -p egui_states_bench --bench passive
 //! ```
 
 use std::net::Ipv4Addr;
@@ -161,7 +162,7 @@ const CASES: [Case; 9] = [
         passives: Passives::Slow,
     },
     Case {
-        label: "keep up x1, no heartbeat",
+        label: "keep up x1 (no heartbeat)",
         max_passive: 4,
         heartbeat: false,
         passives: Passives::KeepUp(1),
@@ -603,17 +604,27 @@ fn main() {
         .and_then(|repeats| repeats.parse().ok())
         .unwrap_or(REPEATS);
     let links = std::env::var("EGUI_PASSIVE_LINKS").unwrap_or_else(|_| "0".into());
+    // Accept the original label before splitting the comma-separated list.
+    let only = std::env::var("EGUI_PASSIVE_CASES")
+        .ok()
+        .map(|s| s.replace("keep up x1, no heartbeat", "keep up x1 (no heartbeat)"));
+    if let Some(only) = &only {
+        for name in only.split(',').map(str::trim) {
+            assert!(
+                CASES.iter().any(|case| case.label == name),
+                "unknown EGUI_PASSIVE_CASES entry {name:?}"
+            );
+        }
+    }
     for link in links.split(',').map(Link::parse) {
         println!(
             "=== {}",
             link.map_or("loopback".to_string(), |link| link.label())
         );
-        // `EGUI_PASSIVE_CASES=single,keep up x1` runs only the cases named.
-        let only = std::env::var("EGUI_PASSIVE_CASES").ok();
         for case in &CASES {
             if only
                 .as_ref()
-                .is_some_and(|only| !only.split(',').any(|name| name == case.label))
+                .is_some_and(|only| !only.split(',').any(|name| name.trim() == case.label))
             {
                 continue;
             }

@@ -1,7 +1,9 @@
 # ruff: noqa: PLC0415
 """Native worker regressions run outside pytest so leaked threads cannot accumulate."""
 
+import gc
 import sys
+import weakref
 from typing import Any, cast
 
 import pytest
@@ -91,6 +93,33 @@ def test_replacing_the_connect_request_callback_keeps_it_registered(monkeypatch)
     assert manager._callbacks[request_id] == []
     server.on_connect_request(lambda request: True)
     assert len(manager._callbacks[request_id]) == 1
+
+
+@pytest.mark.parametrize("unregister", [True, False])
+def test_connect_request_releases_the_old_callback_outside_the_lock(unregister):
+    """A callback owner can unregister another callback during finalization."""
+    from egui_states_test_bindings import StatesServer  # ty: ignore[import-not-found]
+
+    class Listener:
+        def __call__(self, _request):
+            return True
+
+    server = StatesServer(signals_workers=1)
+    locked = []
+
+    def cleanup():
+        # Record the regression without deadlocking the test runner.
+        locked.append(server._callbacks_lock.locked())
+        if not locked[-1]:
+            server.on_disconnect(None)
+
+    listener = Listener()
+    weakref.finalize(listener, cleanup)
+    server.on_connect_request(listener)
+    del listener
+    server.on_connect_request(None if unregister else lambda _request: False)
+    gc.collect()
+    assert locked == [False]
 
 
 def test_connect_request_callback_is_not_asked_about_an_ended_request():

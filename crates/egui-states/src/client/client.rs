@@ -291,7 +291,7 @@ async fn start_gui_client(
             client.set_state(ConnectionState::NotConnected);
             continue;
         }
-        client.begin_attempt();
+        let asked = client.begin_attempt();
         client.set_state(ConnectionState::Connecting);
 
         // A description the server would refuse fails the attempt before a
@@ -353,12 +353,11 @@ async fn start_gui_client(
         }
 
         // communicate handshake and initialization -------------------------
-        // An automatic attempt asks for the role of the last connect call.
         let message = ClientHeader::serialize_handshake(
             PROTOCOL_VERSION,
             settings.version,
             settings.token.clone(),
-            client.asked(),
+            asked,
             &settings.description,
         );
         // Nothing is queued for this connection yet, so a shutdown can drop it.
@@ -940,8 +939,9 @@ pub enum CloseReason {
     /// The connection broke, the server closed it without a reason, or the
     /// server sent nothing for its heartbeat timeout.
     ConnectionLost,
-    /// The client asked for [`Role::Passive`] and the server admits no more
-    /// passive clients, or none at all.
+    /// No viewer slot is available. The client asked for [`Role::Passive`]
+    /// or asked for [`Role::Active`] while the active slot was taken and
+    /// the server applied `ClientPolicy::Passive`.
     Full,
     /// The client's settings cannot work, so the client did not open a
     /// connection: its description is too long
@@ -1130,13 +1130,15 @@ impl ClientCore {
         until(future, flush_after(&self.0.shutdown)).await
     }
 
-    /// Begins an attempt for the last call to `Client::connect`: only a
-    /// disconnect after that call ends it.
-    fn begin_attempt(&self) {
+    /// Takes the role and disconnect counter of the same connect call.
+    /// After a disconnect, a new call can change the requested role while
+    /// this attempt is still preparing its handshake.
+    fn begin_attempt(&self) -> Role {
         let mut running = self.0.requests.lock();
         let requested = self.0.requested.load(Ordering::Acquire);
         self.0.attempt.store(requested, Ordering::Release);
         *running = true;
+        self.asked()
     }
 
     /// Ends a connection attempt or connection: requests to connect made
@@ -2173,6 +2175,27 @@ mod tests {
         assert_eq!(client.core().asked(), Role::Active);
         assert_eq!(client.role(), Role::Passive, "the grant was replaced");
         client.disconnect();
+    }
+
+    /// A cancelled viewer can still be preparing its handshake when an
+    /// operator request is made and withdrawn. It must keep its own role.
+    #[test]
+    fn a_cancelled_attempt_keeps_its_handshake_role() {
+        let (sender, mut rx) = MessageSender::new();
+        let core = ClientCore::new(egui::Context::default(), sender);
+        let client = Client::new(core.clone());
+        client.connect_as(Role::Passive);
+        core.0.connect_signal.clear();
+        let asked = core.begin_attempt();
+        assert!(!drain_queue(&mut rx, &core));
+
+        client.disconnect();
+        client.connect();
+        client.disconnect();
+        assert_eq!(core.asked(), Role::Active);
+        assert_eq!(asked, Role::Passive);
+        core.end_attempt();
+        assert!(!core.0.connect_signal.is_set());
     }
 
     /// How an attempt waiting for approval ends.

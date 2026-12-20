@@ -62,6 +62,8 @@ impl ViewState {
 pub struct MainApp {
     state: ViewState,
     client: Client,
+    /// Retry the user's choice even if the server granted a different role.
+    requested_role: Role,
 }
 
 impl MainApp {
@@ -95,6 +97,7 @@ impl MainApp {
         Ok(Box::new(Self {
             state: ViewState::new(state),
             client,
+            requested_role: Role::Active,
         }))
     }
 }
@@ -138,17 +141,22 @@ impl eframe::App for MainApp {
                         None => response,
                     };
                     if response.clicked() {
-                        self.client.connect();
+                        self.client.connect_as(self.requested_role);
                     }
-                    // A viewer watches the operator's session; the server
-                    // decides whether it gets in.
+                    // Only the explicit role switch changes what we ask for.
                     let connected = state == ConnectionState::Connected;
-                    if !connected
-                        && ui
-                            .add_enabled(!attempting, egui::Button::new("Connect as viewer"))
+                    if !connected {
+                        let (label, role) = match self.requested_role {
+                            Role::Active => ("Connect as viewer", Role::Passive),
+                            Role::Passive => ("Connect as operator", Role::Active),
+                        };
+                        if ui
+                            .add_enabled(!attempting, egui::Button::new(label))
                             .clicked()
-                    {
-                        self.client.connect_as(Role::Passive);
+                        {
+                            self.requested_role = role;
+                            self.client.connect_as(role);
+                        }
                     }
                     if connected {
                         ui.label(match self.client.role() {

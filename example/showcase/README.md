@@ -39,7 +39,9 @@ The servers admit up to four viewers alongside the operator. Start a second
 GUI, click **Connect as viewer** and expand any section to inspect the
 synchronized state. Each viewer can open and close sections independently.
 Editing controls are disabled. Only the operator receives queries and file
-transfers.
+transfers. Clicking **Reconnecting…** retries immediately with the same
+requested role. To switch from viewer to operator while disconnected, click
+**Connect as operator**.
 
 The label next to the buttons shows the role the server granted. Both
 servers print each client that connects or leaves, with its role and

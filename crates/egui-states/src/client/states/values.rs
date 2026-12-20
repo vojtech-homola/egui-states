@@ -792,9 +792,10 @@ struct Pending<T> {
 /// once to the server as an error, until the queue was below its capacity
 /// again.
 ///
-/// Taking a blocking value sends the acknowledgement that releases the
-/// server's next send. Untaken values stay takeable while the client is
-/// disconnected, and are dropped once a new connection is accepted.
+/// On the active client, taking or clearing a blocking value releases
+/// the server's next send. The server never waits for a viewer to take
+/// a value. Untaken values stay takeable while the client is disconnected
+/// and are dropped once a new connection is accepted.
 pub struct ValueTake<T> {
     shared: Arc<Shared<RwLock<Pending<T>>>>,
 }
@@ -821,9 +822,9 @@ impl<T> ValueTake<T> {
 
     /// Removes and returns the oldest untaken value, if one has arrived.
     ///
-    /// Each value can be taken once. Taking a blocking value also acknowledges
-    /// it, allowing the server to send the next pending value. A queued value
-    /// is drained in arrival order:
+    /// Each value can be taken once. Only the active client acknowledges
+    /// a blocking value when taking it. Queued values are taken in arrival
+    /// order.
     ///
     /// ```no_run
     /// # fn ui(events: &egui_states::ValueTake<String>, log: &mut Vec<String>) {
@@ -836,12 +837,8 @@ impl<T> ValueTake<T> {
         let (value, blocking) = {
             let mut pending = self.shared.value.write();
             let taken = pending.values.pop_front()?;
-            if pending
-                .capacity
-                .is_some_and(|capacity| pending.values.len() < capacity)
-            {
-                pending.overflowed = false;
-            }
+            // A successful pop always leaves room for the next value.
+            pending.overflowed = false;
             taken
         };
         if blocking {
@@ -866,8 +863,8 @@ impl<T> ValueTake<T> {
         self.shared.value.read().values.is_empty()
     }
 
-    /// Drops every value waiting to be taken. A blocking one is
-    /// acknowledged, as taking it would.
+    /// Drops every pending value. The active client acknowledges a
+    /// blocking value as if it had taken it.
     pub fn clear(&self) {
         let blocking = {
             let mut pending = self.shared.value.write();
@@ -889,6 +886,7 @@ where
     T: for<'a> Deserialize<'a> + Send + Sync,
 {
     fn update_take(&self, type_id: u32, data: &[u8], blocking: bool) -> Result<(), String> {
+        let blocking = self.shared.sender.ack_on_take(blocking);
         if type_id != self.shared.type_id {
             if blocking {
                 self.shared.sender.send(ChannelMessage::Ack(self.shared.id));
@@ -909,8 +907,8 @@ where
         let (dropped, report) = {
             let mut pending = self.shared.value.write();
             let Some(capacity) = pending.capacity else {
-                // The server sends no value while a blocking one is untaken,
-                // so a replaced value never waits for an acknowledgement.
+                // Only a viewer can receive a new value while a blocking
+                // one is untaken, and it owes no acknowledgement.
                 pending.values.clear();
                 pending.values.push_back((value, blocking));
                 return Ok(());
@@ -1181,6 +1179,25 @@ mod tests {
         value.update_take(4, &[5], true).unwrap();
         value.disconnected();
         assert_eq!(value.take(), Some(5));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_viewers_values_never_acknowledge_a_later_active_send() {
+        use crate::protocol::Role;
+
+        let (sender, mut rx) = MessageSender::new();
+        sender.role().grant(Role::Passive);
+        let value = ValueTake::<u8>::new("take".into(), 33, 4, None, sender.clone());
+        let queued = ValueTake::<u8>::new("queue".into(), 34, 4, Some(2), sender.clone());
+        value.update_take(4, &[5], true).unwrap();
+        queued.update_take(4, &[6], true).unwrap();
+
+        // Change just the role, as seen by a UI thread that already
+        // removed the values before disconnect cleared pending duties.
+        sender.role().grant(Role::Active);
+        assert_eq!(value.take(), Some(5));
+        queued.clear();
         assert!(rx.try_recv().is_err());
     }
 

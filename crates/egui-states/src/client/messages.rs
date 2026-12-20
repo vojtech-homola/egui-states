@@ -64,6 +64,14 @@ impl MessageSender {
         self.role.is_passive()
     }
 
+    /// Record the acknowledgement duty when a take arrives. A viewer
+    /// never owes one, even if the UI finishes taking the item after
+    /// reconnecting as the active client.
+    #[inline]
+    pub(crate) fn ack_on_take(&self, blocking: bool) -> bool {
+        blocking && !self.is_passive()
+    }
+
     // Sends fail only once the connection thread has stopped; the UI thread
     // must not panic because of that.
     pub(crate) fn send(&self, msg: ChannelMessage) {

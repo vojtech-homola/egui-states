@@ -681,17 +681,21 @@ let (state, client) = ClientBuilder::<AppState>::new(ctx, 8091)
 client.connect();
 ```
 
-After the first `connect()`, a client that cannot reach the server, loses the
-connection or sees the server stop tries again after 0.5 s, waiting twice as
-long after each failed attempt up to 5 s. A client refused as `Busy` tries
-every 5 s. Other causes, such as a version mismatch, a refusal, or another
-client taking over, wait for `connect()` as before. Between attempts
-`get_state()` reports `Reconnecting`; `connect()` tries at once and
-`disconnect()` stops. The waits can be set in `Reconnect`; each is at least
-100 ms. Each connection synchronizes every state from the
-server, so what the UI changed while disconnected is replaced. A request that
-was pending when the connection ended fails with `Disconnected`; requests are
-never carried over to a new connection.
+After the first `connect()` or `connect_as()`, a client that cannot reach the
+server, loses the connection or sees the server stop tries again after 0.5 s.
+The wait doubles after each failed attempt up to 5 s. A client refused as
+`Busy` or `Full` retries every 5 s. Other causes, such as a version mismatch,
+an explicit refusal or another client taking over, require a manual retry.
+You can set the waits in `Reconnect`. Each wait is at least 100 ms.
+
+Between attempts `get_state()` reports `Reconnecting`. Automatic retries
+keep the last requested role. To retry immediately as a viewer, call
+`connect_as(Role::Passive)`. Calling `connect()` requests the active role.
+Use `disconnect()` to stop retrying.
+
+Each connection synchronizes every state from the server, replacing changes
+the UI made while disconnected. A pending request fails with `Disconnected`
+when the connection ends and never carries over to a new connection.
 
 ## Clients and viewers
 

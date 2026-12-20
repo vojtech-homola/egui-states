@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
-use tokio::runtime::Builder;
+use tokio::runtime::{Builder, Runtime};
 
 use crate::event::Event;
 use crate::file_transfer::TransferProfile;
@@ -459,9 +459,7 @@ pub(crate) struct Server {
 /// Binds `addr` and builds the runtime whose thread will serve it.
 ///
 /// Returns the runtime, the listener registered with it and the bound address.
-fn listen(
-    addr: SocketAddrV4,
-) -> Result<(tokio::runtime::Runtime, TcpListener, SocketAddrV4), StartError> {
+fn listen(addr: SocketAddrV4) -> Result<(Runtime, TcpListener, SocketAddrV4), StartError> {
     let listener = std::net::TcpListener::bind(addr)
         .map_err(|error| StartError::Io(format!("binding failed: {error:?}")))?;
     let bound = match listener.local_addr() {
@@ -492,6 +490,16 @@ fn listen(
     }
     .map_err(|error| StartError::Io(format!("failed to initialize listener: {error:?}")))?;
     Ok((runtime, listener, bound))
+}
+
+/// Shut down the main runtime first. It owns the sockets, so this also
+/// ends pending viewer I/O. Dropping it waits for blocking file writes
+/// and temporary file cleanup, which can outlast the viewer timeout.
+fn shutdown_runtimes(runtime: Runtime, passive: Option<Runtime>) {
+    drop(runtime);
+    if let Some(passive) = passive {
+        passive.shutdown_timeout(Duration::from_secs(1));
+    }
 }
 
 impl Server {
@@ -650,13 +658,7 @@ impl Server {
                         let listener = listener.with_tls(tls);
                         session::run(listener, rx, stop_event, handshake, web, session).await
                     });
-                    // The sockets of passive clients stay registered with this
-                    // runtime; shutting it down makes any stuck passive I/O
-                    // fail before the passive runtime shuts down.
-                    runtime.shutdown_timeout(Duration::from_secs(1));
-                    if let Some(passive_rt) = passive_rt {
-                        passive_rt.shutdown_timeout(Duration::from_secs(1));
-                    }
+                    shutdown_runtimes(runtime, passive_rt);
                     rx
                 });
 
@@ -1260,6 +1262,21 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    /// Simulate disk work that takes longer than the viewer shutdown
+    /// timeout. A server with no viewers must still join the worker.
+    #[test]
+    fn shutdown_waits_for_blocking_file_work() {
+        let runtime = Builder::new_current_thread().build().unwrap();
+        let (started, running) = mpsc::channel();
+        let cleanup = runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            thread::sleep(Duration::from_millis(1250));
+        });
+        running.recv().unwrap();
+        shutdown_runtimes(runtime, None);
+        assert!(cleanup.is_finished(), "cleanup outlived server shutdown");
+    }
 
     /// `stop` holds the runner lock while it joins the server thread, and the
     /// front-ends call it under a shared lock. The calls a connected client

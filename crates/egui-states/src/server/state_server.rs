@@ -237,7 +237,8 @@ impl StateServer {
         Ok(())
     }
 
-    /// Stops listening and disconnects the current client.
+    /// Stops listening and disconnects all clients, active and passive.
+    /// Waits for outstanding file writes and temporary file cleanup.
     pub fn stop(&self) {
         self.inner.server.read().stop();
     }
@@ -1183,7 +1184,6 @@ fn report_failure(
 /// What a registered callback returns to its worker.
 pub(super) type RawResult = std::result::Result<(), CallbackFailure>;
 
-/// What the application's callback returned, for its worker.
 /// The client of the event `event_id` whose callbacks are running.
 fn client_of(signals: &CoreSignalsManager, event_id: u64) -> Option<ClientInfo> {
     signals
@@ -1192,6 +1192,7 @@ fn client_of(signals: &CoreSignalsManager, event_id: u64) -> Option<ClientInfo> 
         .map(|client| (*client).clone())
 }
 
+/// What the application's callback returned, for its worker.
 pub(super) fn returned(result: impl CallbackResult) -> RawResult {
     result.into_result().map_err(CallbackFailure::Returned)
 }
