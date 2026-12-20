@@ -391,6 +391,7 @@ impl StoredImage {
         };
         let [height, width] = self.size;
         let stride = width * self.image_type.bytes_per_pixel();
+        let header_changed = rev.header > pos.seq;
         let mut rects: Vec<[usize; 4]> = Vec::new();
         for (&i, b) in &rev.bands {
             if b.seq <= pos.seq {
@@ -401,12 +402,14 @@ impl StoredImage {
             } else {
                 [b.top, b.left, b.bottom, b.right]
             };
+            // Bands are in row order. With a new header, cover all changes
+            // in one rectangle so the client publishes the pixels together.
             if let Some(last) = rects.last_mut()
-                && last[2] == y
-                && last[1] == x
-                && last[3] == right
+                && (header_changed || (last[2] == y && last[1] == x && last[3] == right))
             {
+                last[1] = last[1].min(x);
                 last[2] = bottom;
+                last[3] = last[3].max(right);
             } else {
                 rects.push([y, x, bottom, right]);
                 if rects.len() > 256 {
@@ -426,10 +429,10 @@ impl StoredImage {
             }
         }
         let mut content = Vec::new();
-        if rects.is_empty() && rev.header > pos.seq {
+        if rects.is_empty() && header_changed {
             content.push((header().map_err(|_| ())?.into(), false));
         }
-        let mut wire = if rev.header > pos.seq {
+        let wire = if header_changed {
             headers.change(Some(&self.header))
         } else {
             WireHeader::KEEP
@@ -444,7 +447,6 @@ impl StoredImage {
             };
             let parts = update(&[y, x], &image, wire).map_err(|_| ())?;
             content.extend(parts.into_iter().flatten());
-            wire = WireHeader::KEEP;
         }
         Ok(Capture {
             content,

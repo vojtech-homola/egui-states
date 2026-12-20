@@ -1,7 +1,7 @@
 //! End-to-end cursor and event tests without sockets. A gated viewer
 //! keeps its cursor while other viewers advance.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
@@ -188,11 +188,12 @@ fn the_take_queue_drops_the_oldest_takes_and_keeps_controls() {
         Arc::from(vec![(Bytes::from(vec![0u8; len]), false)].into_boxed_slice())
     };
     let control = take(3);
+    let viewers = AtomicUsize::new(1);
     let slot = StateSlot::new(Kind::Takes);
-    slot.mark_take(0, Some(&take(1)), false);
-    slot.mark_take_control(TakeControl::Remove(9), Some(&control));
+    slot.mark_take(0, Some(&take(1)), false, &viewers);
+    slot.mark_take_control(TakeControl::Remove(9), Some(&control), &viewers);
     for _ in 0..TAKE_QUEUE_LEN {
-        slot.mark_take(0, Some(&take(2)), false);
+        slot.mark_take(0, Some(&take(2)), false, &viewers);
     }
     // The first take was dropped; the control stays first.
     {
@@ -206,21 +207,40 @@ fn the_take_queue_drops_the_oldest_takes_and_keeps_controls() {
     }
 
     let slot = StateSlot::new(Kind::Takes);
-    slot.mark_take(0, Some(&take(40 << 20)), false);
-    slot.mark_take(0, Some(&take(40 << 20)), false);
+    slot.mark_take(0, Some(&take(40 << 20)), false, &viewers);
+    slot.mark_take(0, Some(&take(40 << 20)), false, &viewers);
     assert_eq!(
         take_journal(&slot).journal.lock().takes,
         1,
         "the bytes bound kept both"
     );
     let huge = take(TAKE_QUEUE_BYTES + 1);
-    let (_, pending) = slot.mark_take(0, Some(&huge), false);
+    let (_, pending) = slot.mark_take(0, Some(&huge), false, &viewers);
     assert_eq!(
         take_journal(&slot).journal.lock().takes,
         1,
         "the newest take was dropped"
     );
     assert_eq!(pending, huge[0].0.len());
+}
+
+#[test]
+fn late_take_producers_cannot_refill_a_disconnected_journal() {
+    let states = States::new();
+    let viewer = states.join();
+    let slot = states.slot(MULTI_TAKE);
+    let viewers = &states.hub.count;
+    let update: Update = Arc::from([(Bytes::from_static(&[5]), false)]);
+    // Both producers passed Mirror's fast check but have yet to lock the journal.
+    assert!(states.hub.wants_encoding());
+    states.leave(&viewer);
+    let seq = slot.seq();
+    slot.mark_take(1, Some(&update), false, viewers);
+    slot.mark_take_control(TakeControl::Remove(2), Some(&update), viewers);
+    let j = take_journal(slot).journal.lock();
+    assert!(j.queue.is_empty());
+    assert_eq!(j.bytes, 0);
+    assert_eq!(slot.seq(), seq);
 }
 
 /// All leading controls go in one turn, without a take behind them, and
@@ -271,14 +291,78 @@ fn controls_start_a_new_round_only_beyond_their_limit() {
             <= cursor_seq
     );
     states.multi_take.remove_index(0).unwrap();
-    assert!(
+    // A viewer that received just the oldest control can still catch up.
+    assert_eq!(
         take_journal(states.slot(MULTI_TAKE))
             .journal
             .lock()
-            .round_seq
-            > cursor_seq
+            .round_seq,
+        cursor_seq + 1
     );
     assert_eq!(states.hub.stats.counts().control_limit, 1);
+}
+
+/// Only viewers that missed an evicted removal need a reset. A current
+/// viewer keeps its pending events and never sees a consumed take again.
+#[test]
+fn evicting_removals_only_resets_viewers_that_missed_them() {
+    let states = States::new();
+    let mut fast = states.join();
+    let mut slow = states.join();
+    states.catch_up(&mut fast);
+    states.catch_up(&mut slow);
+    states
+        .multi_take
+        .set(1, take_slice(&[5]), false, true, false)
+        .unwrap();
+    for viewer in [&mut fast, &mut slow] {
+        assert_eq!(
+            take_events(&states.drain(viewer, MULTI_TAKE)),
+            ["take 1 [5]"]
+        );
+    }
+
+    // Evict the cached take's payload, leaving only its recovery entry.
+    for _ in 0..TAKE_QUEUE_LEN {
+        states
+            .multi_take
+            .set(3, take_slice(&[6]), false, false, false)
+            .unwrap();
+    }
+    states.drain(&mut fast, MULTI_TAKE);
+    let slot = take_journal(states.slot(MULTI_TAKE));
+    assert_eq!(slot.journal.lock().recovery.len(), 1);
+
+    for _ in 0..TAKE_CONTROL_LIMIT {
+        states.multi_take.remove_index(10).unwrap();
+        assert_eq!(
+            take_events(&states.drain(&mut fast, MULTI_TAKE)),
+            ["remove 10"]
+        );
+    }
+    states
+        .multi_take
+        .set(2, take_slice(&[7]), false, false, false)
+        .unwrap();
+    states.multi_take.remove_index(10).unwrap();
+    assert_eq!(
+        take_events(&states.drain(&mut fast, MULTI_TAKE)),
+        ["take 2 [7]", "remove 10"]
+    );
+    assert_eq!(
+        take_events(&states.drain(&mut slow, MULTI_TAKE)),
+        ["reset", "take 1 [5]"]
+    );
+    let journal = slot.journal.lock();
+    assert!(journal.recovery.is_empty());
+    assert!(journal.cached.is_empty());
+    assert_eq!(journal.controls, TAKE_CONTROL_LIMIT);
+    assert_eq!(journal.takes, 1);
+    assert_eq!(journal.queue.len(), TAKE_CONTROL_LIMIT + 1);
+    let slot::TakeRecord::Take { bytes, .. } = &journal.queue[TAKE_CONTROL_LIMIT - 1].1 else {
+        panic!("pending take was lost");
+    };
+    assert_eq!(journal.bytes, *bytes);
 }
 
 /// A burst of 65 removals does not resend a cached take a passive client that
@@ -1101,6 +1185,95 @@ fn sparse_data_edits_share_frames_and_preserve_every_range() {
 }
 
 #[test]
+fn a_changed_header_and_its_buffer_are_applied_in_one_operation() {
+    use crate::protocol::data::{DataHeader, HeaderUpdate, TransportType};
+    let hub = Hub::new();
+    let (sender, _rx) = MessageSender::new();
+    let data = Data::mirrored(
+        "buffer".into(),
+        45,
+        DataType::U8,
+        Some(7),
+        sender,
+        Arc::new(AtomicBool::new(false)),
+        Mirror::new(0, Some(hub.clone())),
+    );
+    hub.install(&[(data.clone() as Arc<dyn PassiveSync>, Class::Bulk)]);
+    let _conn = hub.join(viewer());
+    let mut cursor = Cursor::new(Kind::Snapshot);
+    let mut read = || {
+        let mut out = Turn::default();
+        data.take(&hub.states()[0].slot, &mut cursor, &mut out)
+            .unwrap();
+        assert_eq!(out.messages.len(), 1);
+        out.messages.pop().unwrap().0
+    };
+    data.set(
+        DataSlice {
+            header: Some(&[1]),
+            ..take_slice(&[0; 1024])
+        },
+        false,
+    )
+    .unwrap();
+    read();
+
+    // The append would go in a separate frame from the small replacement.
+    data.replace(take_slice(&[42]), 0, false).unwrap();
+    data.add(
+        DataSlice {
+            header: Some(&[2]),
+            ..take_slice(&vec![1; 100_000])
+        },
+        false,
+    )
+    .unwrap();
+    let message = read();
+    let (header, bytes) = postcard::take_from_bytes::<ServerHeader>(&message).unwrap();
+    assert!(matches!(
+        header,
+        ServerHeader::Data(
+            _,
+            DataHeader::All(_, TransportType::Set(101_024), _, HeaderUpdate::Set(_))
+        )
+    ));
+    assert_eq!(&bytes[..2], &[2, 42]);
+    assert_eq!(bytes.len(), 101_025);
+    assert!(bytes[1025..].iter().all(|&b| b == 1));
+
+    data.remove(0, 1, Some(&[3]), false).unwrap();
+    data.add(take_slice(&[5]), false).unwrap();
+    let message = read();
+    let (_, bytes) = postcard::take_from_bytes::<ServerHeader>(&message).unwrap();
+    assert_eq!(bytes[0], 3);
+    assert_eq!(bytes.last(), Some(&5));
+
+    // Even disjoint replacements can use one delta with a new header.
+    data.replace(take_slice(&[8]), 900, false).unwrap();
+    data.replace(
+        DataSlice {
+            header: Some(&[4]),
+            ..take_slice(&[6])
+        },
+        5,
+        false,
+    )
+    .unwrap();
+    let message = read();
+    let (header, bytes) = postcard::take_from_bytes::<ServerHeader>(&message).unwrap();
+    assert!(matches!(
+        header,
+        ServerHeader::Data(
+            _,
+            DataHeader::All(_, TransportType::Replace(5, 896), _, HeaderUpdate::Set(_))
+        )
+    ));
+    assert_eq!(&bytes[..2], &[4, 6]);
+    assert_eq!(bytes.last(), Some(&8));
+    assert!(bytes[2..896].iter().all(|&b| b == 0));
+}
+
+#[test]
 fn image_bands_preserve_strides_and_headers_for_different_baselines() {
     use crate::protocol::data::HeaderUpdate;
     use crate::protocol::image::{ImageHeader, ImageUpdateHeader};
@@ -1169,6 +1342,8 @@ fn image_bands_preserve_strides_and_headers_for_different_baselines() {
         )
         .unwrap();
     let out = read(&mut slow);
+    // The unrelated top pixel must not carry the new header by itself.
+    assert_eq!(out.messages.len(), 1);
     let mut pixels = [0; 64 * 8];
     let mut header = 1;
     for (msg, _) in out.messages {

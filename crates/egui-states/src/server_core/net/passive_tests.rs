@@ -798,9 +798,13 @@ fn a_panicking_passive_thread_cleans_up() {
                     Class::Bulk,
                 )]
             });
-        let _panicking = connect_passive(&connector);
+        let panicking = connect_passive(&connector);
         assert!(until(DEADLINE, || server.recorded.callbacks().len() == 2).await);
         assert!(until(DEADLINE, || server.hub.count() == 0).await);
+        // A detached reader would still accept reports after on_disconnect.
+        tokio::time::timeout(DEADLINE, panicking.send.closed())
+            .await
+            .expect("reader survived the writer panic");
         faults
             .passive
             .panic_first_turn

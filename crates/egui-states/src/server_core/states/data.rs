@@ -131,30 +131,7 @@ impl Stored {
         {
             return full();
         }
-        let mut content = Vec::new();
-        let mut wire = if rev.header > pos.seq {
-            headers.change(Some(&self.header))
-        } else {
-            WireHeader::KEEP
-        };
-        let encode = |header: DataHeader| match key {
-            Some(key) => MultiDataHeader::serialize_modify(id, key, header),
-            None => header.serialize(id, false),
-        };
-        if front > pos.front {
-            let change = wire;
-            let message = change
-                .message(|| {
-                    encode(DataHeader::Drain(
-                        0,
-                        (front - pos.front) as u64,
-                        change.update,
-                    ))
-                })
-                .map_err(|_| ())?;
-            content.push((message.into(), false));
-            wire = WireHeader::KEEP;
-        }
+        let header_changed = rev.header > pos.seq;
         let unit = ty.item_size();
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
         let width = rev.width();
@@ -175,8 +152,10 @@ impl Stored {
                 if lo >= hi {
                     continue;
                 }
+                // With a new header all edits must become visible together.
+                // Include any unchanged gaps in a single replacement.
                 if let Some(last) = ranges.last_mut()
-                    && last.end == lo
+                    && (header_changed || last.end == lo)
                 {
                     last.end = hi;
                 } else {
@@ -187,6 +166,13 @@ impl Stored {
                 }
             }
         }
+        let drain = front - pos.front;
+        let append = end - pos.end;
+        // The client publishes each operation separately, even in one frame.
+        // Only a Set can combine a size change with another operation.
+        if header_changed && ranges.len() + usize::from(drain > 0) + usize::from(append > 0) > 1 {
+            return full();
+        }
         // Each separate range also needs a transport header. Prefer
         // one replacement when fragmentation costs more than a snapshot.
         if ranges.len() > 1 {
@@ -195,6 +181,22 @@ impl Stored {
             if (kept - replaced) * unit <= 16 * (ranges.len() - 1) {
                 return full();
             }
+        }
+        let mut content = Vec::new();
+        let wire = if header_changed {
+            headers.change(Some(&self.header))
+        } else {
+            WireHeader::KEEP
+        };
+        let encode = |header: DataHeader| match key {
+            Some(key) => MultiDataHeader::serialize_modify(id, key, header),
+            None => header.serialize(id, false),
+        };
+        if drain > 0 {
+            let message = wire
+                .message(|| encode(DataHeader::Drain(0, drain as u64, wire.update)))
+                .map_err(|_| ())?;
+            content.push((message.into(), false));
         }
         for range in ranges {
             let offset = range.start - front;
@@ -211,10 +213,9 @@ impl Stored {
                 )
                 .map_err(|_| ())?,
             );
-            wire = WireHeader::KEEP;
         }
-        if end > pos.end {
-            let n = (end - pos.end) as u64;
+        if append > 0 {
+            let n = append as u64;
             content.extend(
                 pack_data(
                     id,
@@ -228,7 +229,7 @@ impl Stored {
                 .map_err(|_| ())?,
             );
         } else if content.is_empty()
-            && rev.header > pos.seq
+            && header_changed
             && let Some(bytes) = headers.bytes(&self.header)
         {
             let message = wire

@@ -313,6 +313,16 @@ fn first_frame(heartbeat: Option<Heartbeat>) -> Result<Bytes, ()> {
     Ok(Bytes::from(frame))
 }
 
+/// The reader owns the other half of the socket. Stop it before `Cleanup`
+/// announces the disconnect, including when the writer unwinds.
+struct ReaderTask(tokio::task::JoinHandle<()>);
+
+impl Drop for ReaderTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
     let Passive {
         conn,
@@ -331,12 +341,16 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
     };
     let mark = mark.into_bytes();
     let window = Arc::<Window>::default();
-    let reading = tokio::spawn(read(conn.clone(), reader, signals.clone(), window.clone()));
+    let _reader = ReaderTask(tokio::spawn(read(
+        conn.clone(),
+        reader,
+        signals.clone(),
+        window.clone(),
+    )));
     let mut greeting = true;
     let mut pending = VecDeque::new();
     let Ok(first) = first_frame(heartbeat) else {
         signals.error("failed to serialize the first frame of a passive client");
-        reading.abort();
         return;
     };
     pending.push_back(first);
@@ -512,7 +526,6 @@ async fn serve<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
         let close = conn.take_close();
         let _ = tokio::time::timeout(PASSIVE_CLOSE_TIMEOUT, sink.close(close)).await;
     }
-    reading.abort();
 }
 
 /// Where the bulk turns of a passive connection stand.

@@ -557,7 +557,11 @@ recovering from storage cannot invalidate another viewer's position.
   Blocks grow for large buffers to bound metadata to about 16K entries. Images
   track rectangles in bands of 32 rows. A viewer that missed multiple
   versions of a region gets the current block or band. Adjacent spans
-  merge, and a header change can travel with the patch or on its own.
+  merge. When the header changes, the client must apply it and the
+  corresponding data in one operation. The server combines replacements
+  into one span or image rectangle, including any gaps. It sends a full
+  buffer if a drain or append would require a second operation. A header
+  change can also travel on its own.
 - Keyed images and buffers compare the live keys and their versions with
   the viewer's known keys. Each keyed state caches up to 64 MiB of
   encoded payloads across all viewers. Removing a key needs no tombstone.
@@ -598,9 +602,14 @@ Takes keep an ordered journal per state. It holds up to 16 payloads
 and 64 MiB, retaining at least the newest payload. When a cached take is
 evicted, a sequence number points to the live cache entry until that key
 is superseded or removed. Only viewers that missed it reload the key.
-Uncached events outside the journal are lost. More than 4096 queued
-removals and resets, or a cached operation that raced with the first
-viewer joining before encoding, start a new synchronization from cache.
+Uncached events outside the journal are lost. The limits apply across
+all keys, so a burst can cause loss even on a fast link.
+
+The journal retains up to 4096 removals and resets. When it drops the
+oldest control, only viewers behind that control's sequence number
+restart synchronization from cache. Other viewers continue from their
+own positions. A cached operation that raced with the first viewer
+joining before encoding can also start a new synchronization from cache.
 
 A stop between two frames sends the close frame and drops the connection if
 the frame has not gone out within a second; a stop while a frame is being

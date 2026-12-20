@@ -747,10 +747,11 @@ the same state while copying data under a read lock, particularly during
 initial synchronization of large buffers or images.
 
 Takes represent events. Delivery to viewers is ordered and best effort.
-Each take state retains up to 16 takes and 64 MiB of payloads, always
-keeping the newest take even if it exceeds the byte limit. A slow viewer
-can miss older uncached takes. If an evicted take is still cached, the
-viewer can recover that key from storage. [Passive client
+Each take state retains up to 16 takes and 64 MiB of payloads across all
+its keys, always keeping the newest take even if it exceeds the byte limit.
+Even on a fast link, a viewer can miss older uncached takes if a burst
+exceeds either limit before the viewer reads them. If an evicted take is
+still cached, the viewer can recover that key from storage. [Passive client
 synchronization](docs/architecture.md#passive-clients) covers the limits
 and recovery rules.
 
@@ -780,6 +781,9 @@ def disconnected(client: ClientInfo) -> None:
 
 In Rust the callbacks are `StateServer::on_connect` and `on_disconnect`, taking
 a `Fn(ClientInfo)`, and `disconnect_client` takes an `Option<&ClientInfo>`.
+
+The server queues a viewer's `on_connect` when it admits the viewer.
+Initial synchronization can finish before the callback runs.
 
 The connect and disconnect callbacks of all clients run one at a time, in the
 order the clients came and went, so a client's `on_disconnect` never runs

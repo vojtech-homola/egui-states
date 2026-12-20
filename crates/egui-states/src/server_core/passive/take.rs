@@ -263,24 +263,26 @@ pub(crate) fn take_takes<S>(
         };
         let next_key = {
             let j = lock_slot(&take_slot.journal);
+            // A control may have been evicted while we acquired storage.
+            // Restart before sending any key from the invalidated round.
+            if tc.seq < j.round_seq {
+                return Ok(true);
+            }
             loop {
                 let Some(k) = tc.cached.pop_front() else {
                     break None;
                 };
                 let superseded = j.cached.get(&k).is_some_and(|&seq| seq > tc.cached_seq)
-                    || j.queue.iter().any(|(s, r)| {
-                        *s > tc.cached_seq
-                            && match r {
-                                TakeRecord::Take { key, .. } => *key == k,
-                                TakeRecord::Control {
-                                    control: TakeControl::Remove(key),
-                                    ..
-                                } => *key == k,
-                                TakeRecord::Control {
-                                    control: TakeControl::Reset,
-                                    ..
-                                } => true,
-                            }
+                    || j.after(tc.cached_seq).any(|(_, r)| match r {
+                        TakeRecord::Take { key, .. } => *key == k,
+                        TakeRecord::Control {
+                            control: TakeControl::Remove(key),
+                            ..
+                        } => *key == k,
+                        TakeRecord::Control {
+                            control: TakeControl::Reset,
+                            ..
+                        } => true,
                     });
                 if !superseded {
                     break Some(k);
@@ -312,10 +314,7 @@ pub(crate) fn take_takes<S>(
         let mut last_seq = tc.seq;
         let mut remaining = false;
         let mut took_one = false;
-        for (s, r) in &j.queue {
-            if *s <= tc.seq {
-                continue;
-            }
+        for (s, r) in j.after(tc.seq) {
             if took_one && !all {
                 remaining = true;
                 break;

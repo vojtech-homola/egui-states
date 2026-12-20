@@ -336,6 +336,7 @@ async fn start_gui_client(
                 continue;
             }
             None => {
+                client.end_attempt();
                 client.set_state(ConnectionState::NotConnected);
                 continue;
             }
@@ -346,6 +347,7 @@ async fn start_gui_client(
         // What the UI queued so far belongs to no connection.
         if drain_queue(&mut rx, &client) {
             let _ = client.until_shutdown(socket_send.close()).await;
+            client.end_attempt();
             client.set_state(ConnectionState::NotConnected);
             continue;
         }
@@ -434,6 +436,7 @@ async fn start_gui_client(
         };
 
         vals.disconnected();
+        client.end_attempt();
         match end {
             // The user's own disconnect has no reason to report. A `connect`
             // made after it is not withdrawn: `disconnect` cleared the
@@ -441,15 +444,12 @@ async fn start_gui_client(
             SessionEnd::ClosedByUser => client.disconnected(None, None),
             // A panic is reported even if the user disconnected meanwhile.
             SessionEnd::Panicked(task, message) => {
-                client.end_attempt();
                 client.fail(None, format!("Client {} task panicked: {}", task, message))
             }
             SessionEnd::Closed(..) if client.disconnect_requested() => {
-                client.end_attempt();
                 client.disconnected(None, None)
             }
             SessionEnd::Closed(reason, error) => {
-                client.end_attempt();
                 next = retry.disconnected(&client, reason, error);
             }
         }
@@ -1035,6 +1035,9 @@ struct ClientInner {
     /// whether the client is busy.
     #[cfg(test)]
     connecting: crate::test_support::Pause,
+    /// Pauses a disconnect just before it queues the close.
+    #[cfg(test)]
+    disconnecting: crate::test_support::Pause,
 }
 
 /// How long a shut-down client, or one whose connection ended, keeps writing
@@ -1087,6 +1090,8 @@ impl ClientCore {
             sender,
             #[cfg(test)]
             connecting: Default::default(),
+            #[cfg(test)]
+            disconnecting: Default::default(),
         };
 
         Self(Arc::new(inner))
@@ -1382,15 +1387,15 @@ impl Client {
     /// second on native targets.
     pub fn disconnect(&self) {
         let inner = &self.core().0;
-        {
-            let _requests = inner.requests.lock();
-            inner.disconnects.fetch_add(1, Ordering::AcqRel);
-            // An earlier `connect` that no attempt has taken yet is
-            // withdrawn: left set, it would connect again right after this
-            // disconnect.
-            inner.connect_signal.clear();
-        }
+        // Keep the lock through the close. A newer attempt must drain this
+        // queue entry before starting its send task, or it would close itself.
+        let _requests = inner.requests.lock();
+        inner.disconnects.fetch_add(1, Ordering::AcqRel);
+        // Withdraw an earlier connect that no attempt has taken yet.
+        inner.connect_signal.clear();
         inner.disconnect_signal.set();
+        #[cfg(test)]
+        inner.disconnecting.pause();
         inner.sender.close();
     }
 
@@ -2261,9 +2266,38 @@ mod tests {
         client.disconnect();
         core.0.connecting.release.set();
         connecting.join().unwrap();
-        // The connection closed by the user ends without `end_attempt`.
+        core.end_attempt();
         core.disconnected(None, None);
         assert!(core.0.connect_signal.is_set());
+        assert_eq!(core.asked(), Role::Passive);
+    }
+
+    /// A new attempt must not get past the requests lock and drain the
+    /// queue while an earlier disconnect still owes its close.
+    #[test]
+    fn a_disconnect_queues_its_close_before_another_attempt_can_begin() {
+        let (sender, mut rx) = MessageSender::new();
+        let core = ClientCore::new(egui::Context::default(), sender);
+        let client = Client::new(core.clone());
+        client.connect();
+        core.begin_attempt();
+        core.0.disconnecting.arm();
+        let closing = client.clone();
+        let thread = std::thread::spawn(move || closing.disconnect());
+        core.0.disconnecting.reached.wait();
+        let serialized = core.0.requests.try_lock().is_none();
+        core.0.disconnecting.release.set();
+        thread.join().unwrap();
+        assert!(
+            serialized,
+            "an attempt could start before the close was queued"
+        );
+
+        client.connect_as(Role::Passive);
+        core.end_attempt();
+        assert!(core.0.connect_signal.is_set());
+        core.begin_attempt();
+        assert!(!drain_queue(&mut rx, &core));
         assert_eq!(core.asked(), Role::Passive);
     }
 

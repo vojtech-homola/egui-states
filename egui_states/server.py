@@ -302,13 +302,12 @@ class StateServerBase[T: StatesBase]:
                 callback registered with :meth:`on_connect_request` decides
                 instead.
             max_passive_clients (int, optional): How many passive clients the
-                server admits besides the active one. A passive client
-                watches: it receives every state, and its writes change
-                nothing. Each has a thread of its own, so a slow viewer slows
-                nobody else; it gets every change when its link is fast
-                enough and the newest state otherwise. ``0``, the default,
-                admits none and refuses every client that asks for the
-                passive role as full.
+                server admits besides the active one. Passive clients are
+                read-only and share a dedicated runtime. Even on a fast link
+                a viewer can skip intermediate changes during a burst. Once
+                writes stop, a viewer that keeps reading catches up to the
+                latest stored state. Delivery of take events is best effort.
+                The default, ``0``, refuses every passive client as full.
             connect_request_timeout (float, optional): Seconds the callback
                 registered with :meth:`on_connect_request` may take to decide
                 on a client, counted from the client's handshake. A client
@@ -612,11 +611,11 @@ class StateServerBase[T: StatesBase]:
     def on_connect[F: Callable[[ClientInfo], Any] | None](self, func: F) -> F:
         """Replace the callback invoked when a client connects.
 
-        It runs for the active client and for passive ones. For the active
-        client it runs once its initial synchronization is queued, not when
-        it has arrived; for a passive client once it is admitted, before its
-        first synchronization is sent. The connect and disconnect callbacks
-        run one at a time, in the order the clients came and went, so a
+        The server queues this callback after queuing the active client's
+        initial synchronization or as soon as it admits a passive client.
+        A viewer's initial synchronization can start or even finish before
+        a worker runs the callback. The connect and disconnect callbacks run
+        one at a time, in the order the clients came and went, so a
         client's connect callback has returned before its
         :meth:`on_disconnect` callback starts.
 

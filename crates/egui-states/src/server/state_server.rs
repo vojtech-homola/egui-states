@@ -247,8 +247,11 @@ impl StateServer {
     /// `None` disconnects the active client. `Some(client)` disconnects that
     /// client, active or passive, if it is still connected; a client that has
     /// left already, also one kept from before a [`Self::stop`], or one of
-    /// another server, is ignored. The client reports
-    /// `CloseReason::ClosedByServer`.
+    /// another server, is ignored. The client normally reports
+    /// `CloseReason::ClosedByServer`. If a passive client's frame is still
+    /// being written, the server drops the connection without a close frame.
+    /// The viewer then reports `CloseReason::ConnectionLost` and may reconnect
+    /// automatically if configured to do so.
     pub fn disconnect_client(&self, client: Option<&ClientInfo>) {
         self.inner
             .server
@@ -418,9 +421,10 @@ impl StateServer {
     /// Registers a callback receiving the client that connected, active or
     /// passive.
     ///
-    /// For the active client it runs once the client's initial
-    /// synchronization is queued, not when it has arrived; for a passive
-    /// client once it is admitted, before its first synchronization is sent.
+    /// The server queues this callback after queuing the active client's
+    /// initial synchronization or as soon as it admits a passive client.
+    /// A viewer's initial synchronization can start or even finish before
+    /// a worker runs the callback.
     /// The connect and disconnect callbacks run one at a time, in the order
     /// the clients came and went, also with several callback workers, so a
     /// client's connect callback has returned before its

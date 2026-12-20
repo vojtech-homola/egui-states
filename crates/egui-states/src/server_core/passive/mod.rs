@@ -57,7 +57,7 @@ pub(crate) const TAKE_QUEUE_LEN: usize = 16;
 /// beyond it while always keeping the newest take.
 pub(crate) const TAKE_QUEUE_BYTES: usize = 64 << 20;
 
-/// Removals and resets a take journal can retain before a new round.
+/// Removals and resets a take journal retains for viewers catching up.
 pub(crate) const TAKE_CONTROL_LIMIT: usize = 4096;
 
 /// Error reports of one passive client that may wait in the callback queue.
@@ -498,7 +498,7 @@ impl Mirror {
             return;
         }
         if let Some(slot) = target.hub.slot(target.index) {
-            let (fb, pending) = slot.mark_take(key, take, cached);
+            let (fb, pending) = slot.mark_take(key, take, cached, &target.hub.count);
             target.hub.record_stats(fb, pending);
             target.hub.notify();
         }
@@ -512,7 +512,7 @@ impl Mirror {
             return;
         }
         if let Some(slot) = target.hub.slot(target.index) {
-            let (fb, pending) = slot.mark_take_control(control, message);
+            let (fb, pending) = slot.mark_take_control(control, message, &target.hub.count);
             target.hub.record_stats(fb, pending);
             target.hub.notify();
         }

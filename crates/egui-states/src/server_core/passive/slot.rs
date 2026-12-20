@@ -299,16 +299,26 @@ impl StateSlot {
         seq
     }
 
+    /// The last viewer can leave after the producer checked the count.
+    /// Recheck under the lock that `clear_cache` uses on disconnect.
+    fn journal_for_viewers(&self, viewers: &AtomicUsize) -> Option<SlotGuard<'_, TakeJournal>> {
+        let SlotInner::Takes(t) = &self.inner else {
+            unreachable!("take operation on persistent state");
+        };
+        let journal = lock_slot(&t.journal);
+        (viewers.load(Ordering::Acquire) != 0).then_some(journal)
+    }
+
     pub(crate) fn mark_take(
         &self,
         key: u32,
         take: Option<&Update>,
         cached: bool,
+        viewers: &AtomicUsize,
     ) -> (Option<Fallback>, usize) {
-        let SlotInner::Takes(t) = &self.inner else {
-            unreachable!("take operation on persistent state");
+        let Some(mut j) = self.journal_for_viewers(viewers) else {
+            return (None, 0);
         };
-        let mut j = lock_slot(&t.journal);
         let next = j.seq + 1;
         j.seq = next;
         j.forget_key(key);
@@ -367,11 +377,11 @@ impl StateSlot {
         &self,
         control: TakeControl,
         message: Option<&Update>,
+        viewers: &AtomicUsize,
     ) -> (Option<Fallback>, usize) {
-        let SlotInner::Takes(t) = &self.inner else {
-            unreachable!("take operation on persistent state");
+        let Some(mut j) = self.journal_for_viewers(viewers) else {
+            return (None, 0);
         };
-        let mut j = lock_slot(&t.journal);
         let next = j.seq + 1;
         j.seq = next;
         let Some(message) = message else {
@@ -384,12 +394,10 @@ impl StateSlot {
             TakeControl::Reset => j.clear_queue(),
             TakeControl::Remove(key) => j.forget_key(key),
         }
-        if j.controls == TAKE_CONTROL_LIMIT {
-            j.clear_queue();
-            j.round_seq = next;
-            self.seq.store(next, Ordering::SeqCst);
-            return (Some(Fallback::ControlLimit), 0);
-        }
+        let fallback = (j.controls == TAKE_CONTROL_LIMIT).then(|| {
+            j.evict_oldest_control();
+            Fallback::ControlLimit
+        });
         j.queue.push_back((
             next,
             TakeRecord::Control {
@@ -400,7 +408,7 @@ impl StateSlot {
         j.controls += 1;
         let pending = j.bytes;
         self.seq.store(next, Ordering::SeqCst);
-        (None, pending)
+        (fallback, pending)
     }
 }
 
@@ -451,6 +459,40 @@ pub(crate) struct TakeJournal {
 }
 
 impl TakeJournal {
+    /// Skip the prefix of a full journal that a viewer already received.
+    pub(crate) fn after(&self, seq: u64) -> impl Iterator<Item = &(u64, TakeRecord)> {
+        let start = self.queue.partition_point(|(s, _)| *s <= seq);
+        self.queue.range(start..)
+    }
+
+    /// Only viewers behind the discarded control must reload from storage.
+    /// No viewer can replay earlier takes once this boundary advances.
+    fn evict_oldest_control(&mut self) {
+        loop {
+            let (seq, record) = self.queue.pop_front().expect("counted control");
+            match record {
+                TakeRecord::Take { key, bytes, .. } => {
+                    self.takes -= 1;
+                    self.bytes -= bytes;
+                    if self.cached.get(&key) == Some(&seq) {
+                        self.cached.remove(&key);
+                    }
+                }
+                TakeRecord::Control { .. } => {
+                    self.controls -= 1;
+                    self.round_seq = seq;
+                    break;
+                }
+            }
+        }
+        while let Some((&seq, &key)) = self.recovery.first_key_value()
+            && seq <= self.round_seq
+        {
+            self.recovery.pop_first();
+            self.cached.remove(&key);
+        }
+    }
+
     fn forget_key(&mut self, key: u32) {
         if let Some(seq) = self.cached.remove(&key) {
             self.recovery.remove(&seq);
