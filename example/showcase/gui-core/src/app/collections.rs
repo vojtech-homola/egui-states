@@ -1,7 +1,7 @@
 use super::ViewState;
 
-pub(super) fn show_value_vec(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("vec state", |ui| {
+pub(super) fn show_value_vec(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "vec state", |ui| {
         ui.label("VecState<i32>: root.value_vec.items");
         ui.label(
             "Collection is display-only here. Buttons emit signals and the server mutates the data.",
@@ -31,8 +31,8 @@ pub(super) fn show_value_vec(ui: &mut egui::Ui, state: &mut ViewState) {
     });
 }
 
-pub(super) fn show_value_map(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("map state", |ui| {
+pub(super) fn show_value_map(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "map state", |ui| {
         ui.label("MapState<u16, u32>: root.value_map.items");
         ui.label(
             "Collection is display-only here. Buttons emit signals and the server mutates the data.",

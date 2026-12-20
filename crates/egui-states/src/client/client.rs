@@ -1365,8 +1365,8 @@ impl Client {
     ///
     /// It keeps the last granted role after a connection ends, so a passive
     /// client does not write locally while it is away. On a passive client a
-    /// write changes nothing locally and sends nothing; a UI can check this
-    /// once at its top to disable its widgets.
+    /// write changes nothing locally and sends nothing. Check this once per
+    /// frame to disable editing controls while keeping navigation enabled.
     pub fn role(&self) -> Role {
         self.core().0.sender.role().get()
     }

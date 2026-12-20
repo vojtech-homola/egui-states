@@ -76,9 +76,9 @@ one `#[state(queue)] Signal<Command>`. In Python, each variant is a frozen
 dataclass, created as `Command.Stop()` or `Command.MoveTo(x=1.0, y=2.0)` and
 read with `match`; see [enums with data](docs/architecture.md#enums-with-data).
 
-A large image or buffer delays the states the server sends after it. Mark it
-`#[state(low_priority)]`, or a substate to mark every image and buffer inside
-it, and the server sends it only while no other state waits; see
+To reduce the delay a large image or buffer adds to other updates on the
+active client, mark it `#[state(low_priority)]`. Mark a substate to apply the
+priority to every image and buffer inside it. See
 [send priority](docs/architecture.md#send-priority).
 
 Generate matching server bindings from the same state definition with
@@ -724,12 +724,17 @@ reconnecting asks for the role of the last `connect` or `connect_as` call
 that took effect; to change the role, call `disconnect()` first. On a viewer
 a write changes nothing locally and sends nothing: a `Value` set is dropped,
 a `Request` ends as `Failed(RequestError::Passive)` and an upload as
-`Failed(TransferError::Passive)`. A UI can check the role once at its top and
-disable its widgets:
+`Failed(TransferError::Passive)`. Check the role once per frame and disable
+editing controls. Leave tabs and section headers enabled so viewers can
+navigate the UI.
 
 ```rust
-ui.add_enabled_ui(client.role() == Role::Active, |ui| {
-    // The application's widgets.
+let active = client.role() == Role::Active;
+ui.collapsing("Settings", |ui| {
+    if !active {
+        ui.disable();
+    }
+    // Editing controls go here.
 });
 ```
 
@@ -740,13 +745,26 @@ that keeps reading catches up to the latest state. Each viewer has its own
 position, so a slow connection can pause without making other clients wait
 for it to acknowledge an update.
 
+Changes to different states can reach a viewer out of order, even when
+one thread makes both changes at normal priority. For example, a viewer
+can receive a `done` event while it still has the previous buffer. The
+server's `wait` option waits only for the active client. Put metadata that
+must arrive with a buffer or image in its header.
+
 The server sends the first change after idle promptly. During bursts it
 groups changes and normally waits 4 ms between completed batches. All
 viewers share a dedicated runtime. A viewer can briefly delay a write to
 the same state while copying data under a read lock, particularly during
 initial synchronization of large buffers or images.
 
-Takes represent events. Delivery to viewers is ordered and best effort.
+Takes represent events. Delivery to viewers is best effort, with journal
+entries delivered in order within each take state. A viewer starts following
+each state's journal when the server first synchronizes that state. It can
+miss even a single uncached take sent earlier, including from `on_connect`
+or while other states are synchronizing. Use stored state for information
+every new viewer needs. For `DataTake` and `DataMultiTake`, you can also
+cache the latest transfer.
+
 Each take state retains up to 16 takes and 64 MiB of payloads across all
 its keys, always keeping the newest take even if it exceeds the byte limit.
 Even on a fast link, a viewer can miss older uncached takes if a burst

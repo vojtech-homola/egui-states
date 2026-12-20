@@ -387,6 +387,55 @@ fn headers(frame: &[u8]) -> Vec<ServerHeader> {
     headers
 }
 
+/// The runtime may shut down before a queued task runs even once. A seat
+/// must always be freed, and only an announced client gets a disconnect.
+#[tokio::test]
+async fn dropping_an_unpolled_passive_task_releases_its_seat() {
+    let hub = Hub::new();
+    let signals = SignalsManager::new();
+    signals.set_register(ON_CONNECT_ID, true, false);
+    signals.set_register(ON_DISCONNECT_ID, true, false);
+
+    for announced in [true, false] {
+        let (_client, opened) = memory::pair().await;
+        let info = ClientInfo::new(
+            ClientInfo::next_serial(),
+            opened.peer_addr,
+            Role::Passive,
+            String::new(),
+        );
+        let conn = hub.join(info);
+        let task = serve::serve_task(Passive {
+            conn: conn.clone(),
+            hub: hub.clone(),
+            sink: serve::PassiveSink(opened.sink),
+            reader: SocketReader::new(serve::PassiveSource(opened.source)),
+            heartbeat: None,
+            signals: signals.clone(),
+            faults: Arc::default(),
+        });
+        if announced {
+            signals.on_connect(conn.info());
+            conn.announced.store(true, Ordering::Release);
+            conn.admitted.set();
+        }
+        drop(task);
+
+        assert_eq!(hub.count(), 0);
+        assert!(hub.infos().is_empty());
+        assert!(conn.done.is_set());
+        if announced {
+            assert_eq!(signals.try_claim(None).unwrap().0, ON_CONNECT_ID);
+            assert_eq!(
+                signals.try_claim(Some(ON_CONNECT_ID)).unwrap().0,
+                ON_DISCONNECT_ID
+            );
+            signals.release(ON_DISCONNECT_ID);
+        }
+        assert!(signals.try_claim(None).is_none());
+    }
+}
+
 /// The placement of a client for every row of the plan's table.
 #[test]
 fn placement_follows_the_role_the_policy_and_the_limit() {

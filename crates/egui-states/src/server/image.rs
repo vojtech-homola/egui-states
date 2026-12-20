@@ -127,11 +127,11 @@ impl<H> Clone for Image<H> {
 impl<H: HeaderValue> Image<H> {
     /// Registers an empty image under `name`.
     ///
-    /// With `low_priority`, its transfers use the low-priority lane: they are
-    /// sent only while no other state has a message waiting, and only a
-    /// window of their data is on the way at a time. Small states then do
-    /// not wait behind its transfers, but a change of another state made
-    /// after a change of this one can reach the client first.
+    /// With `low_priority`, the active connection sends this image in a
+    /// separate lane with a limited window, giving normal messages priority.
+    /// A later change of another state can then reach the active client first.
+    /// Viewers can receive changes to different states out of order at
+    /// either priority.
     pub fn new(server: &StateServer, name: impl Into<String>, low_priority: bool) -> Result<Self> {
         let (_, inner) = server.add_image(name.into(), header_type::<H>(), low_priority)?;
         Ok(Self {
@@ -194,13 +194,12 @@ impl<H: HeaderValue> Image<H> {
     /// bytes implied by `size` and `format`, which the server keeps it in.
     /// The client shows the new image only once all of it has arrived.
     ///
-    /// One transfer of this image is sent at a time: the call blocks until
-    /// the previous one has been acknowledged by the client, then queues the
-    /// image and returns. The unsent parts of a split [`update`](Self::update)
-    /// are dropped first, because this image overwrites them. With `wait`,
-    /// the call returns only once the client has acknowledged this image, or
-    /// the connection has ended; it does not tell the two apart, and without
-    /// a client it does not wait.
+    /// The call waits for the active client to acknowledge the previous
+    /// transfer, then queues the image and returns. It drops unsent parts of
+    /// a split [`update`](Self::update) because this image overwrites them.
+    /// With `wait`, it also waits for the active client to acknowledge this
+    /// image or disconnect. With no active client, it skips both waits,
+    /// even when viewers are connected.
     ///
     /// # Errors
     ///
@@ -296,7 +295,7 @@ impl<H: HeaderValue> Image<H> {
     /// `origin` and `size` are `[y, x]` and `[height, width]`. When `format`
     /// has channels the stored image lacks, the server first widens the whole
     /// image to a format that holds both, as described at [`Image`]. Without
-    /// `max_lines`, the client applies the whole rectangle at once. With
+    /// `max_lines`, the active client applies the whole rectangle at once. With
     /// `max_lines`, the rectangle is sent as parts of at most that many rows
     /// from the top; the client applies and shows each part as it arrives.
     ///
@@ -308,9 +307,8 @@ impl<H: HeaderValue> Image<H> {
     /// image waits until the last part has been acknowledged. With `force`,
     /// the call first drops the unsent parts of the previous split update
     /// when this rectangle covers its rectangle; the part being sent always
-    /// completes. With `wait`, the call returns only once the client has
-    /// acknowledged the last part of this update, or the connection has
-    /// ended.
+    /// completes. With `wait`, the call waits for the active client to
+    /// acknowledge the last part of this update or disconnect.
     ///
     /// # Errors
     ///
@@ -526,8 +524,7 @@ impl<H: HeaderValue> ImageMulti<H> {
     /// Each index has its own transfer: this waits for the previous transfer
     /// of `index` only, as [`Image::set`] does. Only unsent parts of a
     /// split update of the same `index` are dropped. With `wait`, the call
-    /// returns only once the client has acknowledged this image, or the
-    /// connection has ended.
+    /// waits for the active client to acknowledge this image or disconnect.
     ///
     /// # Errors
     ///

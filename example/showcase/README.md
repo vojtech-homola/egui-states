@@ -35,13 +35,16 @@ and explore collection and data controls. Both servers use loopback port
 
 ## Viewers
 
-The servers admit up to four viewers next to the operator. Start a second
-GUI and click **Connect as viewer**: it shows everything the operator sees,
-updated as the server changes it, with its widgets disabled, since the server
-drops what a viewer sends. The label next to the buttons tells which role the
-server granted. Both servers print each client that connects or leaves, with
-its role and description. The Rust server takes `--max-passive N` to admit a
-different number of viewers; 0 refuses them all.
+The servers admit up to four viewers alongside the operator. Start a second
+GUI, click **Connect as viewer** and expand any section to inspect the
+synchronized state. Each viewer can open and close sections independently.
+Editing controls are disabled. Only the operator receives queries and file
+transfers.
+
+The label next to the buttons shows the role the server granted. Both
+servers print each client that connects or leaves, with its role and
+description. The Rust server takes `--max-passive N` to admit a different
+number of viewers. Set it to 0 to refuse all viewers.
 
 ## IPython console
 

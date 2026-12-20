@@ -57,8 +57,10 @@ fn showcase_operator_and_viewer() {
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
         42
     );
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_eq!(rx.try_iter().collect::<Vec<_>>(), []);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_millis(200)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    );
     assert_eq!(demo.server.states.values.count.get().unwrap(), 42);
     assert_eq!(
         demo.server.states.value_vec.items.get().unwrap(),

@@ -203,8 +203,9 @@ where
 {
     /// Sends a value to the client.
     ///
-    /// With `blocking`, a subsequent send waits until the client takes and
-    /// acknowledges this value.
+    /// With `blocking`, a subsequent send waits for the active client to
+    /// take this value or disconnect. Viewers receive values on a best-effort
+    /// basis and can miss sends before their first sync of this state.
     pub fn set(&self, value: T, blocking: bool) -> Result<()> {
         let data = serialize_bytes(&value)?;
         self.inner.set(data, blocking).map_err(ServerError::new)

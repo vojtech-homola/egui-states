@@ -163,11 +163,9 @@ impl eframe::App for MainApp {
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            // A viewer's changes would be dropped, so its widgets are
-            // disabled; it scrolls and reads like the operator.
             let active = self.client.role() == Role::Active;
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_enabled_ui(active, |ui| show_content(ui, &mut self.state));
+                show_content(ui, &mut self.state, active);
             });
         });
     }
@@ -212,36 +210,65 @@ fn poll_take_values(state: &mut ViewState) {
     }
 }
 
-fn show_content(ui: &mut egui::Ui, state: &mut ViewState) {
-    sections::show_values(ui, state);
+/// Viewers can open and close each section. Only the controls inside it
+/// require the active role.
+fn section<R>(
+    ui: &mut egui::Ui,
+    active: bool,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::CollapsingResponse<R> {
+    ui.collapsing(title, |ui| {
+        if !active {
+            ui.disable();
+        }
+        contents(ui)
+    })
+}
+
+fn show_content(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    sections::show_values(ui, state, active);
     ui.separator();
-    sections::show_signals(ui, state);
+    sections::show_signals(ui, state, active);
     ui.separator();
-    sections::show_statics(ui, state);
+    sections::show_statics(ui, state, active);
     ui.separator();
-    data::show_value_take(ui, state);
+    data::show_value_take(ui, state, active);
     ui.separator();
-    data::show_data_take(ui, state);
+    data::show_data_take(ui, state, active);
     ui.separator();
-    sections::show_custom_values(ui, state);
+    sections::show_custom_values(ui, state, active);
     ui.separator();
-    collections::show_value_vec(ui, state);
+    collections::show_value_vec(ui, state, active);
     ui.separator();
-    collections::show_value_map(ui, state);
+    collections::show_value_map(ui, state, active);
     ui.separator();
-    data::show_data(ui, state);
+    data::show_data(ui, state, active);
     ui.separator();
-    data::show_multi_data(ui, state);
+    data::show_multi_data(ui, state, active);
     ui.separator();
-    data::show_multi_data_take(ui, state);
+    data::show_multi_data_take(ui, state, active);
     ui.separator();
-    image::show_image_section(ui, state);
+    image::show_image_section(ui, state, active);
     ui.separator();
-    transfers::show_transfers(ui, state);
+    transfers::show_transfers(ui, state, active);
     ui.separator();
-    commands::show_commands(ui, state);
+    commands::show_commands(ui, state, active);
     ui.separator();
-    requests::show_requests(ui, state);
+    requests::show_requests(ui, state, active);
     ui.separator();
-    queries::show_queries(ui, state);
+    queries::show_queries(ui, state, active);
+}
+
+#[test]
+fn viewers_can_open_sections_but_only_operators_can_edit() {
+    egui::__run_test_ui(|ui| {
+        // Inspect both the header and its controls in the same frame.
+        ui.memory_mut(|memory| memory.set_everything_is_visible(true));
+        for (title, active) in [("viewer", false), ("operator", true)] {
+            let response = section(ui, active, title, |ui| ui.button("edit").enabled());
+            assert!(response.header_response.enabled());
+            assert_eq!(response.body_returned, Some(active));
+        }
+    });
 }

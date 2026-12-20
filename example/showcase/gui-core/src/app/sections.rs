@@ -8,8 +8,8 @@ use super::{
     },
 };
 
-pub(super) fn show_values(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("values", |ui| {
+pub(super) fn show_values(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "values", |ui| {
         let values = &state.schema.values;
 
         ui.label("Value<bool>: root.values.bool_value");
@@ -94,8 +94,8 @@ pub(super) fn show_values(ui: &mut egui::Ui, state: &mut ViewState) {
     });
 }
 
-pub(super) fn show_signals(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("signals", |ui| {
+pub(super) fn show_signals(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "signals", |ui| {
         ui.label("Signal<()>, #[state(queue)]: root.signals.empty_signal");
         if ui.button("emit empty signal").clicked() {
             state.schema.signals.empty_signal.emit(());
@@ -146,8 +146,8 @@ pub(super) fn show_signals(ui: &mut egui::Ui, state: &mut ViewState) {
     });
 }
 
-pub(super) fn show_statics(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("static", |ui| {
+pub(super) fn show_statics(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "static", |ui| {
         ui.label("Static<String>: root.statics.status_text");
         ui.label(state.schema.statics.status_text.get());
 
@@ -174,8 +174,8 @@ pub(super) fn show_statics(ui: &mut egui::Ui, state: &mut ViewState) {
     });
 }
 
-pub(super) fn show_custom_values(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("custom values", |ui| {
+pub(super) fn show_custom_values(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "custom values", |ui| {
         ui.label("Value<Point>: root.custom_values.point");
         state.schema.custom_values.point.edit_signal(|point| {
             ui.horizontal(|ui| {

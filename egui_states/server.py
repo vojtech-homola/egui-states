@@ -306,7 +306,9 @@ class StateServerBase[T: StatesBase]:
                 read-only and share a dedicated runtime. Even on a fast link
                 a viewer can skip intermediate changes during a burst. Once
                 writes stop, a viewer that keeps reading catches up to the
-                latest stored state. Delivery of take events is best effort.
+                latest stored state. Changes to different states can arrive
+                out of order. Only the active client participates in ``wait``.
+                Delivery of take events to viewers is best effort.
                 The default, ``0``, refuses every passive client as full.
             connect_request_timeout (float, optional): Seconds the callback
                 registered with :meth:`on_connect_request` may take to decide
@@ -614,10 +616,13 @@ class StateServerBase[T: StatesBase]:
         The server queues this callback after queuing the active client's
         initial synchronization or as soon as it admits a passive client.
         A viewer's initial synchronization can start or even finish before
-        a worker runs the callback. The connect and disconnect callbacks run
-        one at a time, in the order the clients came and went, so a
-        client's connect callback has returned before its
-        :meth:`on_disconnect` callback starts.
+        a worker runs the callback. A viewer can miss an uncached take sent
+        here if it has yet to synchronize that take state. Use stored state
+        for information every new viewer needs.
+
+        Connect and disconnect callbacks run one at a time in the order
+        clients came and went. A client's :meth:`on_disconnect` callback
+        starts only after its connect callback returns.
 
         One stream serves every client, so a callback that takes long holds
         up the connect and disconnect callbacks of all other clients: a slow

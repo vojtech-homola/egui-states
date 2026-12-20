@@ -16,8 +16,8 @@ pub(super) fn poll_offers(state: &mut ViewState) {
     }
 }
 
-pub(super) fn show_transfers(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("transfers", |ui| {
+pub(super) fn show_transfers(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "transfers", |ui| {
         let t = &state.schema.transfers;
         ui.label("Download<SampleInfo>: root.transfers.download");
         ui.horizontal(|ui| {

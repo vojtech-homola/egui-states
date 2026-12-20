@@ -424,7 +424,10 @@ impl StateServer {
     /// The server queues this callback after queuing the active client's
     /// initial synchronization or as soon as it admits a passive client.
     /// A viewer's initial synchronization can start or even finish before
-    /// a worker runs the callback.
+    /// a worker runs the callback. An uncached take sent here can be missed
+    /// if the viewer has yet to synchronize that take state. Use stored
+    /// state for information every new viewer needs.
+    ///
     /// The connect and disconnect callbacks run one at a time, in the order
     /// the clients came and went, also with several callback workers, so a
     /// client's connect callback has returned before its

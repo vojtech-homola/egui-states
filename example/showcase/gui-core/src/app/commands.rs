@@ -32,8 +32,8 @@ impl Default for CommandInputs {
     }
 }
 
-pub(super) fn show_commands(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("enums with data", |ui| {
+pub(super) fn show_commands(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "enums with data", |ui| {
         let c = &state.schema.commands;
         let inputs = &mut state.command_inputs;
 

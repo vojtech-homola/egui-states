@@ -203,19 +203,28 @@ impl Drop for Cleanup {
     }
 }
 
-/// The body of a passive connection's async task on the shared passive runtime.
-///
-/// Waits until the run loop has queued the connection's `on_connect`, so its
-/// `on_disconnect` always comes after it.
-pub(crate) async fn serve_task<K: FrameSink, S: FrameSource>(passive: Passive<K, S>) {
-    passive.conn.admitted.wait_async().await;
-    let _cleanup = Cleanup {
+/// Creates the task with its cleanup guard already in place. Shutdown can
+/// drop the future before its first poll, even after the run loop has
+/// announced the connection.
+pub(crate) fn serve_task<K: FrameSink, S: FrameSource>(
+    passive: Passive<K, S>,
+) -> impl Future<Output = ()> {
+    let cleanup = Cleanup {
         conn: passive.conn.clone(),
         hub: passive.hub.clone(),
         signals: passive.signals.clone(),
         #[cfg(test)]
         faults: passive.faults.clone(),
     };
+    serve_when_admitted(passive, cleanup)
+}
+
+/// Wait for the run loop to queue `on_connect` before serving the viewer.
+async fn serve_when_admitted<K: FrameSink, S: FrameSource>(
+    passive: Passive<K, S>,
+    _cleanup: Cleanup,
+) {
+    passive.conn.admitted.wait_async().await;
     #[cfg(test)]
     if passive.faults.fail_runtime.load(Ordering::Relaxed) {
         passive.signals.error(format_args!(

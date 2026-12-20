@@ -2,8 +2,8 @@ use egui::{Color32, Rect};
 
 use super::ViewState;
 
-pub(super) fn show_image_section(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("image", |ui| {
+pub(super) fn show_image_section(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "image", |ui| {
         ui.label("Image: root.image.image");
         show_image(ui, &state.schema.image.image.get_id());
         if let Some(size) = state.schema.image.image.get_size() {

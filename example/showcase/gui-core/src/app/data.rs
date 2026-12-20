@@ -3,8 +3,8 @@ use super::{
     helpers::{preview_f32_slice, preview_slice, show_multi_data_preview},
 };
 
-pub(super) fn show_value_take(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("value_take", |ui| {
+pub(super) fn show_value_take(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "value_take", |ui| {
         ui.label("ValueTake<String>: root.value_take.take_text");
         ui.label(format!("last received: {}", state.last_take_text));
 
@@ -26,8 +26,8 @@ pub(super) fn show_value_take(ui: &mut egui::Ui, state: &mut ViewState) {
     });
 }
 
-pub(super) fn show_data_take(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("data_take", |ui| {
+pub(super) fn show_data_take(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "data_take", |ui| {
         ui.label("DataTake<u8>: root.data_take.take_buffer");
         let buffer_preview = preview_slice(&state.last_take_buffer);
         ui.label(format!(
@@ -69,8 +69,8 @@ fn describe<T>(data: Option<&[T]>, preview: impl Fn(&[T]) -> String) -> String {
     }
 }
 
-pub(super) fn show_data(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("data", |ui| {
+pub(super) fn show_data(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "data", |ui| {
         let bytes = state
             .schema
             .data
@@ -128,8 +128,8 @@ pub(super) fn show_data(ui: &mut egui::Ui, state: &mut ViewState) {
     });
 }
 
-pub(super) fn show_multi_data(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("multi data", |ui| {
+pub(super) fn show_multi_data(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "multi data", |ui| {
         let mut bytes_items = state.schema.multi_data.bytes.read_all(|data| {
             data.iter()
                 .map(|(index, values)| (*index, values.len(), preview_slice(values)))
@@ -163,8 +163,8 @@ pub(super) fn show_multi_data(ui: &mut egui::Ui, state: &mut ViewState) {
     });
 }
 
-pub(super) fn show_multi_data_take(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("multi_data_take", |ui| {
+pub(super) fn show_multi_data_take(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "multi_data_take", |ui| {
         ui.label("DataMultiTake<u8>: root.data_multi_take.bytes");
         for (index, values) in &state.last_multi_take_bytes {
             let preview = preview_slice(values);

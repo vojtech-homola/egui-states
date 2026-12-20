@@ -88,7 +88,9 @@ pub struct ServerOptions {
     /// Passive clients are read-only and share a dedicated runtime. Even
     /// on a fast link a viewer can skip intermediate changes during a
     /// burst. Once writes stop, a viewer that keeps reading catches up
-    /// to the latest stored state. Delivery of take events is best effort.
+    /// to the latest stored state. Changes to different states can arrive
+    /// out of order. Only the active client participates in `wait`.
+    /// Delivery of take events to viewers is best effort.
     pub max_passive_clients: usize,
     /// How long a connect-request callback may take to decide on a client,
     /// counted from the client's handshake. Default 5 s.
