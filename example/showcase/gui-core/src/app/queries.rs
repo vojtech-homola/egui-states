@@ -39,10 +39,10 @@ fn show_dialog(
     }
 }
 
-pub(super) fn show_queries(ui: &mut egui::Ui, state: &mut ViewState) {
+pub(super) fn show_queries(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
     let q = &state.schema.queries;
     show_dialog(ui.ctx(), &q.dialog);
-    ui.collapsing("queries", |ui| {
+    super::section(ui, active, "queries", |ui| {
         ui.label("Query<Dialog, bool>: root.queries.dialog");
         ui.label("The server asks a question and waits; the GUI shows it as a dialog.");
         ui.horizontal(|ui| {

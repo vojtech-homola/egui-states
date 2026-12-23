@@ -127,17 +127,16 @@ fn data_from_bytes<T: DataElement>(data: &[u8]) -> Result<Vec<T>> {
 /// The methods without a header keep the current one. A header sent with a
 /// change reaches the client together with the buffer.
 ///
-/// The client acknowledges [`Self::set`], [`Self::add`], [`Self::replace`]
-/// and [`Self::remove`], with their `_with_header` forms, and one of these
-/// changes is sent at a time: a call blocks until the client has acknowledged
-/// the previous one, then queues its change and returns. With `wait`, the
-/// call returns only once the client has acknowledged its own change, or the
-/// connection has ended; it does not tell the two apart, and without a client
-/// it does not wait.
+/// The active client acknowledges [`Self::set`], [`Self::add`],
+/// [`Self::replace`] and [`Self::remove`], including their `_with_header`
+/// forms. Each call waits for the previous acknowledgement, then queues
+/// its change and returns. With `wait`, it also waits for the active client
+/// to acknowledge its own change or disconnect. With no active client,
+/// these calls skip both waits, even when viewers are connected.
 /// [`Self::clear`], [`Self::set_header`] and [`Self::reset`] are not
 /// acknowledged and do not wait for the client.
 pub struct Data<T, H = ()> {
-    inner: Arc<CoreData>,
+    pub(crate) inner: Arc<CoreData>,
     _type: PhantomData<fn() -> (T, H)>,
 }
 
@@ -394,15 +393,15 @@ where
 
     /// Sends `data` to the client.
     ///
-    /// Transfers are sent one at a time: the call first waits until the
-    /// client has received the previous transfer, or taken it if it was
-    /// blocking. With no client connected it does not wait, and the data is
-    /// dropped unless `cache` keeps it.
+    /// The call first waits until the active client has received the
+    /// previous transfer, or taken it if it was blocking. Delivery to
+    /// viewers is best effort. They never hold up acknowledgements and can
+    /// miss uncached transfers sent before their first sync of this state.
     ///
-    /// - `blocking`: the client acknowledges this transfer only once the UI
+    /// - `blocking`: the active client acknowledges this transfer once the UI
     ///   takes it, so the next send waits until then.
     /// - `cache`: retains this transfer for a newly connecting client.
-    /// - `wait`: returns only once the client has acknowledged this transfer
+    /// - `wait`: returns once the active client has acknowledged this transfer
     ///   (received it, or with `blocking` taken it), or the connection has
     ///   ended.
     ///

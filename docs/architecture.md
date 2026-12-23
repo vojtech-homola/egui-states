@@ -63,8 +63,8 @@ See [website lifecycle and memory](../README.md#website-lifecycle-and-memory).
 
 ## Admitting a client
 
-The server serves one client at a time. A new connection goes through these
-steps; the first that refuses it closes the connection with a WebSocket close
+The server serves one active client and up to `max_passive_clients` passive
+ones. A new connection goes through these steps; the first that refuses it closes the connection with a WebSocket close
 code from the application range and a readable reason, which the client reports
 as a `CloseReason`.
 
@@ -74,7 +74,13 @@ as a `CloseReason`.
    application version (4001). The token comes before the application version,
    and the reason sent to the client does not say what the server expects, so a
    client without the token learns nothing about the version. The server's log
-   has the details.
+   has the details. In the same frame as its handshake the client sends a
+   `Join` message with the role it asks for, active or passive, and an optional
+   description of at most 128 bytes. The handshake keeps its layout, so a
+   client of another protocol version is still told so (4000). A handshake
+   without `Join` in its frame is dropped at once, and a description that is
+   longer or not UTF-8 is refused with 4004; the client checks its description
+   itself before it connects and reports `InvalidSettings` instead.
 3. If a connect-request callback is registered, the server sends
    `ConnectPending` with the time the decision may take, and the client reports
    `WaitingForApproval` and waits that long. Requests are decided one at a
@@ -84,13 +90,32 @@ as a `CloseReason`.
    the while: one that leaves ends its request, also while it waits for its
    turn, and a later answer is ignored. A waiting client sends nothing until
    the server's first synchronization message; one that does is refused.
-4. Without a callback, `ClientPolicy::Reject` refuses the client with 4003 while
-   another client is connected. The check is made where the run loop publishes
-   connections, so no other client can connect in between.
-5. The connected client, if any, is closed with 4005, and the new one is
-   synchronized.
+4. The role is decided. A client that asks for the passive role becomes
+   passive while the server has room for one more passive client, and is
+   refused with 4008 otherwise, which it reports as `Full`. A client that
+   asks for the active role gets it when no active client is connected or
+   the connect-request callback approved it; otherwise the policy decides:
+   `ClientPolicy::Replace` gives it the active role, `ClientPolicy::Reject`
+   refuses it with 4003, and `ClientPolicy::Passive` makes it passive, or
+   refuses it with 4008 at the limit. An approval means "accepted in the role
+   asked for": it never lifts the limit of passive clients. The decision is
+   made where the run loop publishes connections, so no other client can
+   take the seat in between.
+5. An active client: the connected one, if any, is closed with 4005, and the
+   new one is synchronized. The first message of the accepted connection is
+   `Role`, the role the server granted; the transfer limits, the heartbeat
+   timeout and the synchronization follow. The connection's writer sends the
+   first three in its first frame, before anything of the shared queue, so a
+   producer that still saw the replaced client and queued after the queue
+   was cleared cannot get ahead of them. The client records the granted role
+   before it applies any state message.
+6. A passive client is spawned as an async task on the server's dedicated
+   passive runtime (see "Passive clients"), which sends `Role` and the
+   heartbeat timeout first and then a snapshot of every mirrored state.
+   The run loop announces the viewer after scheduling the task. This can
+   happen before the task first runs.
 
-The server also closes with 4006 when it disconnects the client or fails to
+The server also closes with 4006 when it disconnects a client or fails to
 synchronize a new client, and with 4007 when it stops. A client that stops
 answering is dropped by the heartbeat without a close frame, as it no longer
 reads; the client then reports `ConnectionLost`, as it does when the server
@@ -100,9 +125,11 @@ answer at all fails with `Timeout` after the client's connect timeout.
 A client built with reconnecting starts a new attempt by itself only after
 causes that can pass: an unreachable server, a timeout, a lost connection or a
 stopped server (4007), with a wait that doubles up to a maximum, and a busy
-server (4003), with a wait of its own. A busy server frees its place once the
-heartbeat drops a client that vanished. The client does not retry 4006: the
-server disconnecting it would otherwise be undone at once.
+server (4003) or one that admits no more passive clients (4008), with a wait
+of its own. A busy server frees its place once the heartbeat drops a client
+that vanished. The client does not retry 4006: the server disconnecting it
+would otherwise be undone at once. An automatic attempt asks for the role of
+the last `connect` or `connect_as` call.
 
 ## State directions
 
@@ -365,21 +392,23 @@ frame of up to 256 messages and about 512 KiB, which saves a socket write per
 message. A message larger than 64 KiB, such as a full chunk, is sent as a frame
 of its own: the WebSocket library moves the unsent rest of a message after
 every partial socket write, so large frames cost time quadratic in their size.
-Acknowledgements provide backpressure and release pending server work.
+The transfer acknowledgements and send order described below apply to the
+active client. [Passive clients](#passive-clients) have independent flow
+control and can receive changes to different states out of order.
 
 `Data`, `DataMulti`, `Image`, `ImageMulti`, `DataTake` and `DataMultiTake`
-send one acknowledged transfer at a time, and the multi states one per key: the client
-acknowledges each key on its own (`AckKey`), and the keys do not wait for each
-other. A change waits until the client has acknowledged the previous one of
-its key, then queues its transfer and returns, so the changes one thread makes
-to these states and to any other state reach the client in the order they
-were made, unless the state has [low send priority](#send-priority). Changes
-that different threads make to different keys can overtake each other.
-With `wait`, a change returns only once the client has acknowledged it, or
-the connection has ended; the call does not tell the two apart.
-`is_idle` tells whether nothing is in flight, so a producer can skip a frame
-on a slow link instead of waiting. A change made while no client is
-synchronized is only stored, and none of these calls waits then.
+send one acknowledged transfer at a time to the active client. Multi states
+do this independently per key (`AckKey`). A change waits for the previous
+acknowledgement of its key, queues its transfer and returns. Changes by one
+thread across states reach the active client in order, subject to
+[low send priority](#send-priority) and split image updates described below.
+Changes by different threads to different keys can overtake each other.
+With `wait`, a change returns once the active client acknowledges it or
+disconnects. The call does not distinguish the two outcomes or wait for
+viewers. `is_idle` is true when nothing is in flight to the active client,
+so a producer can skip a frame on a slow link. With no active client
+synchronized, the producer never waits for acknowledgements, even when
+viewers are connected.
 
 When a client connects, every state is synchronized from the server's current
 contents; a change made while the client was away is not replayed. A
@@ -400,10 +429,9 @@ splits its rectangle into parts of at most that many rows from the top. Each
 part is a complete update, chunked like any other, applied and acknowledged on
 its own, and the client repaints after every part. The call queues the
 first part and returns; each further part is sent once the client has
-acknowledged the one before. A split update is therefore the one exception to
-the order above: later changes of other states can reach the client before its
-remaining parts, and the next change of the image waits until its last part
-has been acknowledged.
+acknowledged the one before. Later changes of other states can therefore
+reach the active client before the remaining parts of a split update.
+The next change of the image waits for the last part's acknowledgement.
 
 Parts that are not sent yet can be dropped, and what is in flight never is. A
 set drops them, because it overwrites the whole image. A forced update drops
@@ -444,18 +472,19 @@ before it is dropped, so a write to a dead connection cannot hold up the next
 attempt. Without the heartbeat the server sends neither message and the client
 waits indefinitely.
 
-A numeric take (`DataTake`, `DataMultiTake`) is acknowledged when it arrives,
-so a fast producer on a slow link waits for the client instead of queuing
-transfers the UI never sees; a new one replaces a buffer the UI has not taken.
-With `blocking = true` the client acknowledges the transfer only when the UI
-calls `take`, so the next send waits until then. A remove or reset of a
-`DataMultiTake` key does not wait: the client acknowledges the blocking value
-it drops. A `ValueTake` is not acknowledged unless it is blocking, which works
-the same way. For numeric takes, `cache = true` also retains the last transfer
-for synchronization with a newly connected client. Values the client had not
-taken stay takeable while it is disconnected, and are dropped once a new
-connection is accepted, before the synchronization: a reconnected client holds
-only the cached values.
+The active client acknowledges a numeric take (`DataTake`, `DataMultiTake`)
+when it arrives. This limits how far a fast producer can get ahead on a
+slow link. A new transfer replaces a buffer the UI has yet to take.
+With `blocking = true`, the active client acknowledges the transfer only
+when the UI calls `take`, so the next send waits until then. Removing or
+resetting a `DataMultiTake` key skips that wait. The active client
+acknowledges the blocking value it drops. A `ValueTake` only requires an
+acknowledgement when blocking. Viewers never block the next send.
+
+For numeric takes, `cache = true` also retains the last transfer for
+synchronization with a newly connected client. A client can still take
+pending values while disconnected. It drops them when a new connection
+is accepted, before synchronizing from the cache.
 
 ## Send priority
 
@@ -466,18 +495,19 @@ on its field, on a substate for every bulk state inside it at any depth, or
 bindings pass the priority to the state's constructor; the client behaves the
 same either way, and the priority is not part of the layout hash.
 
-The server sends the messages of these states in a lane of their own, only
-while no message of a normal-priority state waits. Every message of such a
-state uses the lane, so the state keeps its own order. A change of another
-state made after it can reach the client first, though: after
-`image.set(frame); label.set(text)` the client may show the new label before
-the new frame. Where that order matters, `wait` on the bulk change keeps it.
-The same holds for everything else the server sends in the normal lane, such
-as a file transfer offer: it can arrive before a low-priority change made
-earlier, also before the first value of a low-priority state on a new
-connection. The client repaints when the low-priority changes arrive, like
-after any other change, and an explicit repaint request (`server.update`) is
-sent in each lane, so it also follows the low-priority changes made before it.
+For the active client, the server sends low-priority states in a separate
+lane and gives normal messages precedence between frames. All messages for
+a given state use the same lane and keep their order. If a thread sets a
+low-priority image and then changes its label, the active client can show
+the new label before the new frame. To preserve write order on the active
+client, use `wait` on the image change. This does not order updates for viewers.
+
+Other messages in the normal lane, such as a file transfer offer, can also
+arrive before an earlier low-priority change or the first value of a
+low-priority state on a new connection. The client repaints when changes
+arrive on either lane. The server sends an explicit repaint request
+(`server.update`) on both lanes, so the request also follows any earlier
+low-priority changes.
 
 The lane has a window, the file transfer window of the server's profile. The
 server follows every frame of the lane with a small mark, which the client
@@ -497,6 +527,145 @@ After eight frames of normal messages in a row, the server first sends one
 waiting frame of the low-priority lane or one chunk of file data, taking turns
 between the two, so a busy normal lane slows the other lanes down but never
 stops them.
+
+## Passive clients
+
+With `max_passive_clients = 0` the server creates no passive runtime or
+registry and producers skip version tracking. When enabled, the server
+runs passive connections as asynchronous tasks on one dedicated Tokio
+worker. The active connection retains its own scheduler, acknowledgements
+and writer. A viewer never participates in the active client's flow control.
+
+### State versions and cursors
+
+Each state has a slot in the server's `Hub`. A producer marks it under the
+same write lock that protects storage. The first edit since capture advances
+the version and wakes idle viewers. Further edits can reuse that version
+until a reader captures storage under the read lock. A write during
+serialization then gets its own version. Readers register before checking
+for changes again to avoid sleeping through a notification.
+
+Each viewer records its own position in each state. A shared encoding is
+reusable for the exact source position and target version. A complete
+replacement published directly by a producer can serve any source position.
+An older encoding cannot overwrite a newer publication. A slow viewer
+recovering from storage cannot invalidate another viewer's position.
+
+- Values and small collections use snapshots.
+- Lists and maps larger than 256 items or 8 KiB of content log their latest
+  item changes with the version of each. The log is part of the storage and
+  refers to the stored values, so logging copies none. A viewer gets the
+  changes since its version, of which it needs only the last one per map
+  key, and per list item until an insert or a removal moves items. The log
+  takes up to about four times the memory of the collection, but at most 64
+  MiB and 65,536 changes, and drops the oldest ones. A viewer that missed a
+  dropped change, or a replacement of the whole collection, takes a
+  snapshot. That copies references to every item under the read lock, which
+  for large collections delays a writer much longer than a change does.
+- Numeric buffers track logical front and end positions. A viewer can
+  discard a prefix and append a suffix in one batch. Structural edits that
+  invalidate those positions require a fresh snapshot.
+- Numeric buffers also track modified spans in blocks starting at 256
+  elements. Blocks grow for large buffers to bound metadata to about 16K
+  entries. Images track rectangles in bands of 32 rows. A viewer that missed
+  multiple versions of a region gets the current block or band. Adjacent
+  spans merge. When the header changes, the client must apply it and the
+  corresponding data in one operation. The server combines replacements into
+  one span or image rectangle, including any gaps. It sends a full buffer if
+  a drain or append would require a second operation. A header change can
+  also travel on its own.
+- Keyed images and buffers log which keys changed or were removed, up to the
+  number of live keys but at least 64 and at most 65,536. A viewer visits
+  only those, each once. One that missed a dropped entry compares the live
+  keys and their versions with the keys it knows, which also finds the
+  removed ones. Each keyed state caches up to 64 MiB of encoded payloads
+  across all viewers. Recreating a key invalidates its old baseline. A
+  viewer finishes the keys it found before looking for more, so a hot key
+  cannot monopolize the connection.
+- Complete data and image sets can share encoded bytes with the active
+  writer. The hub releases its cached encodings and the logs on last
+  disconnect, and producers log nothing until a viewer joins. A log whose
+  storage is being read or written at that moment stays until the next
+  change of that state, however late that is. Per-viewer storage includes
+  cursors, known keys and the current batch. The shared metadata scales with
+  the live state and its modified regions.
+
+A viewer tries each storage lock without waiting. After one prompt retry,
+continued contention schedules that state for retry after 5 ms. Producers
+acquire storage before the slot cache or event journal. Viewers never
+acquire storage while holding a slot lock and never hold either lock during
+socket I/O. Encoding a large buffer or image from storage can delay a
+writer of that state for the copy.
+
+### Delivery and recovery
+
+A turn collects dirty small states, a batch of bulk units in round-robin
+order, and the shortest pending repaint delay. Low-priority bulk states
+get periodic turns. The task stops adding bulk units once it reaches
+64 KiB or 256 messages, or after 256 attempts. One unit may be larger.
+Small bulk messages can share a WebSocket frame. A completed turn is
+followed by a 4 ms pause during bursts. A viewer with work left can
+continue immediately. An idle viewer sleeps until notified.
+
+The order of writes across states does not determine the order a viewer
+sees them. If one thread sets a `Data` buffer and then sends a `ValueTake`
+event, the next turn can send the event first because it visits small
+states before bulk states. This can happen even at normal priority and
+with `wait`. A header on the buffer keeps its metadata and data together.
+
+After each update frame the writer sends `LaneMark`. The client returns
+`LaneAck` after processing the preceding messages. Each connection allows
+up to three outstanding frames and 2 MiB of payload. A larger indivisible
+frame can travel alone. This bounds unacknowledged traffic. A task may
+also hold the rest of its current encoded batch, which can include a
+complete large transfer. It finishes that batch in order before capturing
+new state. A paused viewer still handles heartbeats and shutdown.
+
+Each take state has its own ordered journal. The first time a viewer
+visits that state, it reads the cache and starts following the journal
+at its current sequence number. Earlier uncached takes are skipped even
+if they are still in the journal. This includes takes sent from `on_connect`
+or after the client reports `Connected` but before that first visit.
+
+The journal holds up to 16 payloads and 64 MiB, retaining at least the
+newest payload. When a cached take is evicted, a sequence number points to
+the live cache entry until that key is superseded or removed. Only viewers
+that missed it reload the key.
+Uncached events outside the journal are lost. The limits apply across
+all keys, so a burst can cause loss even on a fast link.
+
+The journal retains up to 4096 removals and resets. When it drops the
+oldest control, only viewers behind that control's sequence number
+restart synchronization from cache. Other viewers continue from their
+own positions. A cached operation that raced with the first viewer
+joining before encoding can also start a new synchronization from cache.
+
+A stop between two frames sends the close frame and drops the connection if
+the frame has not gone out within a second; a stop while a frame is being
+written drops the connection at once, without a close frame, because closing
+would first flush the partial frame onto the same full socket. Either way a
+viewer that does not read cannot hold up `disconnect_client` or `stop`.
+The run loop queues `on_connect` when it admits a viewer. The task owns a
+cleanup guard from the moment it is created. The guard releases the seat
+and queues `on_disconnect` if the run loop announced the viewer, even if
+the task panics or the runtime drops it before its first poll.
+The callback workers deliver connect and disconnect events for all clients
+one at a time in queue order. A client's `on_disconnect` runs only after
+its `on_connect` returns. The guard queues `on_disconnect` while it
+holds `Hub::conns`'s write lock, in the step that removes the connection, and
+the run loop needs that lock to admit a passive client: a viewer admitted
+into the room another one left is announced after that one's `on_disconnect`,
+so the callbacks never show more viewers than the limit allows. The run loop
+keeps only each task's `JoinHandle` and its end event.
+
+Besides frame acknowledgements, a passive client can send error reports to
+`on_client_message`. The callback queue allows 16 reports and 256 KiB per
+connection, with a combined limit of 64 reports and 1 MiB across viewers.
+Reports waiting after a disconnect still count toward the combined limit.
+The server drops excess reports and unauthorized messages. It warns once
+per kind and reports additional drops when the connection ends. A viewer
+cannot write active state, complete requests, or acknowledge active work.
+Disconnecting it leaves the active session intact.
 
 ## File transfers
 
@@ -523,8 +692,8 @@ filling memory. The window also caps throughput at about one window per round
 trip, which matters only over long round trips.
 
 **Profiles.** The window and the chunk size come from the server's transfer
-profile, which the server announces as the first message of every connection,
-so both peers use the same:
+profile, which the server announces right after the granted role, before any
+transfer frame, so both peers use the same:
 
 | Profile | Window | Chunk | For |
 | --- | --- | --- | --- |

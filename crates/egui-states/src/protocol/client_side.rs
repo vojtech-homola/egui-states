@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::collections::{MapHeader, VecHeader};
 use crate::protocol::data::{DataMultiTakeHeader, MultiDataHeader};
 use crate::protocol::fastvec::FastVec;
-use crate::protocol::header::{ClientHeader, ServerHeader};
+use crate::protocol::header::{ClientHeader, ServerHeader, handshake_frame};
 use crate::protocol::image::ImageMultiHeader;
+use crate::protocol::role::Role;
 
 impl ServerHeader {
     /// Bytes of payload that follow this header in the frame.
@@ -37,7 +38,8 @@ impl ServerHeader {
             | Self::ConnectPending(_)
             | Self::Heartbeat(_)
             | Self::KeepAlive
-            | Self::QueryWithdraw(..) => 0,
+            | Self::QueryWithdraw(..)
+            | Self::Role(_) => 0,
         }
     }
 
@@ -93,7 +95,8 @@ impl ServerHeader {
             | Self::LaneMark
             | Self::ConnectPending(_)
             | Self::Heartbeat(_)
-            | Self::KeepAlive => false,
+            | Self::KeepAlive
+            | Self::Role(_) => false,
         }
     }
 
@@ -119,6 +122,7 @@ impl ServerHeader {
             Self::RequestFailed(..) => "Incomplete data for RequestFailed message",
             Self::Query(..) => "Incomplete data for Query message",
             Self::QueryWithdraw(..) => "Incomplete QueryWithdraw message",
+            Self::Role(_) => "Incomplete Role message",
         }
     }
 
@@ -134,14 +138,16 @@ impl ServerHeader {
 pub type MessageData = FastVec<32>;
 
 impl ClientHeader {
+    /// The client's first frame: its handshake, then the role it asks for
+    /// and its description.
     pub fn serialize_handshake(
         protocol: u16,
         version: Option<u64>,
         token: Option<String>,
+        role: Role,
+        description: &str,
     ) -> FastVec<64> {
-        let header = ClientHeader::Handshake(protocol, version, token);
-        let data = postcard::to_stdvec(&header).expect("Failed to serialize handshake");
-        FastVec::Heap(data)
+        FastVec::Heap(handshake_frame(protocol, version, token, role, description))
     }
 }
 

@@ -182,6 +182,9 @@ struct Shared<V> {
     type_id: u32,
     value: V,
     sender: MessageSender,
+    /// Pauses a write right before it takes the value's lock.
+    #[cfg(test)]
+    gap: crate::test_support::Pause,
 }
 
 impl<V> Shared<V> {
@@ -192,6 +195,8 @@ impl<V> Shared<V> {
             type_id,
             value,
             sender,
+            #[cfg(test)]
+            gap: Default::default(),
         })
     }
 }
@@ -216,6 +221,12 @@ impl<V> Shared<V> {
 /// oversized in-place [`Self::write`] keeps the local edit but cannot send it,
 /// so the peers remain out of sync until a later successful write or server
 /// update.
+///
+/// On a passive client ([`Client::role`](crate::Client::role)) a write
+/// changes nothing locally and sends nothing: [`Self::set`] and
+/// [`Self::set_signal`] have no effect, and [`Self::edit`] and
+/// [`Self::write`] run their closure on a copy and drop the change, so a
+/// dragged slider snaps back.
 pub struct Value<T> {
     shared: Arc<Shared<RwLock<T>>>,
 }
@@ -271,7 +282,21 @@ where
     }
 
     fn write_with<R: Changed>(&self, f: impl FnOnce(&mut T) -> R, signal: bool) -> R {
+        if self.shared.sender.is_passive() {
+            return f(&mut self.get());
+        }
+        #[cfg(test)]
+        self.shared.gap.pause();
         let mut w = self.shared.value.write();
+        // Checked again under the lock: the connection task records a
+        // passive grant before it stores the server's value under this
+        // lock, so a write that gets the lock after that store sees the
+        // grant, and one that got it before is overwritten by the store.
+        if self.shared.sender.is_passive() {
+            let mut copy = w.clone();
+            drop(w);
+            return f(&mut copy);
+        }
         let result = f(&mut w);
         if result.changed() {
             self.write_inner(&*w, signal);
@@ -327,6 +352,11 @@ where
 
     #[inline]
     fn set_inner(&self, value: T, signal: bool) {
+        // A passive client keeps the server's value, which nothing would
+        // correct otherwise.
+        if self.shared.sender.is_passive() {
+            return;
+        }
         let data = to_message(&value);
 
         if let Err(e) = check_value_size(&self.shared.name, data.len()) {
@@ -334,7 +364,13 @@ where
             return;
         }
 
+        #[cfg(test)]
+        self.shared.gap.pause();
         let mut w = self.shared.value.write();
+        // Checked again under the lock; see `Self::write_with`.
+        if self.shared.sender.is_passive() {
+            return;
+        }
         self.shared.sender.send(ChannelMessage::Value(
             self.shared.id,
             self.shared.type_id,
@@ -441,7 +477,8 @@ impl<T> Clone for Value<T> {
 /// bits.
 ///
 /// Concurrent writes and `#[state(queue)]` follow the same rules as
-/// [`Value`]: the server wins.
+/// [`Value`]: the server wins. On a passive client a write changes nothing,
+/// as for a [`Value`].
 pub struct ValueAtomic<T: Atomic> {
     shared: Arc<Shared<UpdateLock<T>>>,
 }
@@ -468,6 +505,10 @@ where
     }
 
     fn set_inner(&self, value: T, signal: bool) {
+        // A passive client keeps the server's value; see `Value::set_inner`.
+        if self.shared.sender.is_passive() {
+            return;
+        }
         let data = to_message(value);
 
         // the built in atomic types are always small, but `Atomic` is public and
@@ -478,9 +519,17 @@ where
         }
 
         let message = ChannelMessage::Value(self.shared.id, self.shared.type_id, signal, data);
-        self.shared
-            .value
-            .update(value, || self.shared.sender.send(message));
+        #[cfg(test)]
+        self.shared.gap.pause();
+        // The role is checked again under the update's lock, which orders
+        // this write against the server's values; see `Value::write_with`.
+        self.shared.value.update_if(value, || {
+            let active = !self.shared.sender.is_passive();
+            if active {
+                self.shared.sender.send(message);
+            }
+            active
+        });
     }
 
     /// Atomically replaces the value and sends it without signaling.
@@ -686,7 +735,12 @@ impl<T: Serialize + Clone> Signal<T> {
     ///
     /// The `Into<T>` parameter accepts values that can be converted to the
     /// signal's payload type, such as `&str` for a `Signal<String>`.
+    ///
+    /// On a passive client the signal is dropped.
     pub fn emit(&self, value: impl Into<T>) {
+        if self.shared.sender.is_passive() {
+            return;
+        }
         let message = to_message(value.into());
 
         if let Err(e) = check_value_size(&self.shared.name, message.len()) {
@@ -738,9 +792,10 @@ struct Pending<T> {
 /// once to the server as an error, until the queue was below its capacity
 /// again.
 ///
-/// Taking a blocking value sends the acknowledgement that releases the
-/// server's next send. Untaken values stay takeable while the client is
-/// disconnected, and are dropped once a new connection is accepted.
+/// On the active client, taking or clearing a blocking value releases
+/// the server's next send. The server never waits for a viewer to take
+/// a value. Untaken values stay takeable while the client is disconnected
+/// and are dropped once a new connection is accepted.
 pub struct ValueTake<T> {
     shared: Arc<Shared<RwLock<Pending<T>>>>,
 }
@@ -767,9 +822,9 @@ impl<T> ValueTake<T> {
 
     /// Removes and returns the oldest untaken value, if one has arrived.
     ///
-    /// Each value can be taken once. Taking a blocking value also acknowledges
-    /// it, allowing the server to send the next pending value. A queued value
-    /// is drained in arrival order:
+    /// Each value can be taken once. Only the active client acknowledges
+    /// a blocking value when taking it. Queued values are taken in arrival
+    /// order.
     ///
     /// ```no_run
     /// # fn ui(events: &egui_states::ValueTake<String>, log: &mut Vec<String>) {
@@ -782,12 +837,8 @@ impl<T> ValueTake<T> {
         let (value, blocking) = {
             let mut pending = self.shared.value.write();
             let taken = pending.values.pop_front()?;
-            if pending
-                .capacity
-                .is_some_and(|capacity| pending.values.len() < capacity)
-            {
-                pending.overflowed = false;
-            }
+            // A successful pop always leaves room for the next value.
+            pending.overflowed = false;
             taken
         };
         if blocking {
@@ -812,8 +863,8 @@ impl<T> ValueTake<T> {
         self.shared.value.read().values.is_empty()
     }
 
-    /// Drops every value waiting to be taken. A blocking one is
-    /// acknowledged, as taking it would.
+    /// Drops every pending value. The active client acknowledges a
+    /// blocking value as if it had taken it.
     pub fn clear(&self) {
         let blocking = {
             let mut pending = self.shared.value.write();
@@ -835,6 +886,7 @@ where
     T: for<'a> Deserialize<'a> + Send + Sync,
 {
     fn update_take(&self, type_id: u32, data: &[u8], blocking: bool) -> Result<(), String> {
+        let blocking = self.shared.sender.ack_on_take(blocking);
         if type_id != self.shared.type_id {
             if blocking {
                 self.shared.sender.send(ChannelMessage::Ack(self.shared.id));
@@ -855,8 +907,8 @@ where
         let (dropped, report) = {
             let mut pending = self.shared.value.write();
             let Some(capacity) = pending.capacity else {
-                // The server sends no value while a blocking one is untaken,
-                // so a replaced value never waits for an acknowledgement.
+                // Only a viewer can receive a new value while a blocking
+                // one is untaken, and it owes no acknowledgement.
                 pending.values.clear();
                 pending.values.push_back((value, blocking));
                 return Ok(());
@@ -1130,6 +1182,25 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[test]
+    fn a_viewers_values_never_acknowledge_a_later_active_send() {
+        use crate::protocol::Role;
+
+        let (sender, mut rx) = MessageSender::new();
+        sender.role().grant(Role::Passive);
+        let value = ValueTake::<u8>::new("take".into(), 33, 4, None, sender.clone());
+        let queued = ValueTake::<u8>::new("queue".into(), 34, 4, Some(2), sender.clone());
+        value.update_take(4, &[5], true).unwrap();
+        queued.update_take(4, &[6], true).unwrap();
+
+        // Change just the role, as seen by a UI thread that already
+        // removed the values before disconnect cleared pending duties.
+        sender.role().grant(Role::Active);
+        assert_eq!(value.take(), Some(5));
+        queued.clear();
+        assert!(rx.try_recv().is_err());
+    }
+
     fn acks(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Option<ChannelMessage>>) -> usize {
         let mut count = 0;
         while let Ok(Some(ChannelMessage::Ack(35))) = rx.try_recv() {
@@ -1210,6 +1281,121 @@ mod tests {
         value.connected();
         assert_eq!(value.take(), None);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// On a passive client no write stores or sends anything; `edit` and
+    /// `write` still return what their closure returned.
+    #[test]
+    fn writes_on_a_passive_client_change_nothing_and_send_nothing() {
+        let (sender, mut rx) = MessageSender::new();
+        sender.role().grant(crate::protocol::Role::Passive);
+        let value: Value<i32> = Value::new("value".into(), 31, 7, 3, sender.clone());
+        let atomic = ValueAtomic::new("atomic".into(), 32, 9, 1.5f64, sender.clone());
+        let signal: Signal<i32> = Signal::new("signal".into(), 33, 7, sender);
+
+        value.set(4);
+        value.set_signal(5);
+        assert_eq!(
+            value.edit(|v| {
+                *v = 6;
+                "edited"
+            }),
+            "edited"
+        );
+        assert_eq!(
+            value.edit_signal(|v| {
+                *v = 7;
+                1
+            }),
+            1
+        );
+        assert!(value.write(|v| {
+            *v = 8;
+            true
+        }));
+        assert!(value.write_signal(|v| {
+            *v = 9;
+            true
+        }));
+        let mut diff = Diff::new(&value);
+        diff.v = 10;
+        diff.set();
+        let mut diff = Diff::new(&value);
+        diff.v = 11;
+        diff.set_signal();
+        assert_eq!(value.get(), 3);
+
+        atomic.set(2.0);
+        atomic.set_signal(2.5);
+        assert_eq!(
+            atomic.edit(|v| {
+                *v = 3.0;
+                'a'
+            }),
+            'a'
+        );
+        assert_eq!(
+            atomic.edit_signal(|v| {
+                *v = 3.5;
+                'b'
+            }),
+            'b'
+        );
+        let mut diff = DiffAtomic::new(&atomic);
+        diff.v = 4.0;
+        diff.set();
+        let mut diff = DiffAtomic::new(&atomic);
+        diff.v = 4.5;
+        diff.set_signal();
+        assert_eq!(atomic.get(), 1.5);
+
+        signal.emit(12);
+        assert!(rx.try_recv().is_err(), "a passive client queued a message");
+    }
+
+    /// A write that started while the client still asked for the active
+    /// role must not land after the passive grant and the server's value:
+    /// the viewer would show a value the server never had.
+    #[test]
+    fn a_write_racing_the_passive_grant_changes_nothing() {
+        type Write = fn(&Value<i32>, &ValueAtomic<i32>);
+        let writes: [(&str, Write); 4] = [
+            ("set", |value, _| value.set(5)),
+            ("write", |value, _| {
+                value.write(|v| {
+                    *v = 5;
+                    true
+                });
+            }),
+            ("edit", |value, _| {
+                value.edit(|v| *v = 5);
+            }),
+            ("atomic set", |_, atomic| atomic.set(5)),
+        ];
+        for (name, write) in writes {
+            let (sender, _rx) = MessageSender::new();
+            let value: Value<i32> = Value::new("value".into(), 31, 7, 0, sender.clone());
+            let atomic = ValueAtomic::new("atomic".into(), 32, 7, 0i32, sender.clone());
+            let gap = match name {
+                "atomic set" => &atomic.shared.gap,
+                _ => &value.shared.gap,
+            };
+            gap.arm();
+            let writer = {
+                let (value, atomic) = (value.clone(), atomic.clone());
+                std::thread::spawn(move || write(&value, &atomic))
+            };
+            gap.reached.wait();
+            // The grant, then the synchronization, as the receive task
+            // applies them.
+            sender.role().grant(crate::protocol::Role::Passive);
+            let synced = postcard::to_stdvec(&1i32).unwrap();
+            value.update_value(7, &synced).unwrap();
+            atomic.update_value(7, &synced).unwrap();
+            gap.release.set();
+            writer.join().unwrap();
+            assert_eq!((value.get(), atomic.get()), (1, 1), "{name}");
+        }
     }
 }
 

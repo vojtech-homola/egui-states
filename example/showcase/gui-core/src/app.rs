@@ -3,7 +3,7 @@ use std::error::Error;
 
 use eframe::{App, CreationContext};
 use egui::{Color32, ColorImage};
-use egui_states::{Client, ClientBuilder, ConnectionState, Reconnect, Tls};
+use egui_states::{Client, ClientBuilder, ConnectionState, Reconnect, Role, Tls};
 
 mod collections;
 mod commands;
@@ -62,20 +62,25 @@ impl ViewState {
 pub struct MainApp {
     state: ViewState,
     client: Client,
+    /// Retry the user's choice even if the server granted a different role.
+    requested_role: Role,
 }
 
 impl MainApp {
     /// Creates the app, connecting to `host` (the default without one) on
-    /// `port`, with TLS when `tls` is set.
+    /// `port`, with TLS when `tls` is set. The server lists the client with
+    /// `description`.
     pub fn create(
         cc: &CreationContext,
         port: u16,
         host: Option<String>,
         tls: Option<Tls>,
+        description: &str,
     ) -> Result<Box<dyn App>, Box<dyn Error + Send + Sync>> {
         // After the first connect, the client connects again by itself when
         // the server restarts or the connection drops.
         let mut builder = ClientBuilder::<ShowcaseState>::new(cc.egui_ctx.clone(), port)
+            .description(description)
             .reconnect(Reconnect::default());
         if let Some(host) = host {
             builder = builder.host(host);
@@ -92,6 +97,7 @@ impl MainApp {
         Ok(Box::new(Self {
             state: ViewState::new(state),
             client,
+            requested_role: Role::Active,
         }))
     }
 }
@@ -135,7 +141,28 @@ impl eframe::App for MainApp {
                         None => response,
                     };
                     if response.clicked() {
-                        self.client.connect();
+                        self.client.connect_as(self.requested_role);
+                    }
+                    // Only the explicit role switch changes what we ask for.
+                    let connected = state == ConnectionState::Connected;
+                    if !connected {
+                        let (label, role) = match self.requested_role {
+                            Role::Active => ("Connect as viewer", Role::Passive),
+                            Role::Passive => ("Connect as operator", Role::Active),
+                        };
+                        if ui
+                            .add_enabled(!attempting, egui::Button::new(label))
+                            .clicked()
+                        {
+                            self.requested_role = role;
+                            self.client.connect_as(role);
+                        }
+                    }
+                    if connected {
+                        ui.label(match self.client.role() {
+                            Role::Active => "operator",
+                            Role::Passive => "viewer: read only",
+                        });
                     }
                     if let Some(reason) = self.client.last_reason() {
                         ui.label(reason.to_string());
@@ -144,8 +171,9 @@ impl eframe::App for MainApp {
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            let active = self.client.role() == Role::Active;
             egui::ScrollArea::vertical().show(ui, |ui| {
-                show_content(ui, &mut self.state);
+                show_content(ui, &mut self.state, active);
             });
         });
     }
@@ -190,36 +218,65 @@ fn poll_take_values(state: &mut ViewState) {
     }
 }
 
-fn show_content(ui: &mut egui::Ui, state: &mut ViewState) {
-    sections::show_values(ui, state);
+/// Viewers can open and close each section. Only the controls inside it
+/// require the active role.
+fn section<R>(
+    ui: &mut egui::Ui,
+    active: bool,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::CollapsingResponse<R> {
+    ui.collapsing(title, |ui| {
+        if !active {
+            ui.disable();
+        }
+        contents(ui)
+    })
+}
+
+fn show_content(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    sections::show_values(ui, state, active);
     ui.separator();
-    sections::show_signals(ui, state);
+    sections::show_signals(ui, state, active);
     ui.separator();
-    sections::show_statics(ui, state);
+    sections::show_statics(ui, state, active);
     ui.separator();
-    data::show_value_take(ui, state);
+    data::show_value_take(ui, state, active);
     ui.separator();
-    data::show_data_take(ui, state);
+    data::show_data_take(ui, state, active);
     ui.separator();
-    sections::show_custom_values(ui, state);
+    sections::show_custom_values(ui, state, active);
     ui.separator();
-    collections::show_value_vec(ui, state);
+    collections::show_value_vec(ui, state, active);
     ui.separator();
-    collections::show_value_map(ui, state);
+    collections::show_value_map(ui, state, active);
     ui.separator();
-    data::show_data(ui, state);
+    data::show_data(ui, state, active);
     ui.separator();
-    data::show_multi_data(ui, state);
+    data::show_multi_data(ui, state, active);
     ui.separator();
-    data::show_multi_data_take(ui, state);
+    data::show_multi_data_take(ui, state, active);
     ui.separator();
-    image::show_image_section(ui, state);
+    image::show_image_section(ui, state, active);
     ui.separator();
-    transfers::show_transfers(ui, state);
+    transfers::show_transfers(ui, state, active);
     ui.separator();
-    commands::show_commands(ui, state);
+    commands::show_commands(ui, state, active);
     ui.separator();
-    requests::show_requests(ui, state);
+    requests::show_requests(ui, state, active);
     ui.separator();
-    queries::show_queries(ui, state);
+    queries::show_queries(ui, state, active);
+}
+
+#[test]
+fn viewers_can_open_sections_but_only_operators_can_edit() {
+    egui::__run_test_ui(|ui| {
+        // Inspect both the header and its controls in the same frame.
+        ui.memory_mut(|memory| memory.set_everything_is_visible(true));
+        for (title, active) in [("viewer", false), ("operator", true)] {
+            let response = section(ui, active, title, |ui| ui.button("edit").enabled());
+            assert!(response.header_response.enabled());
+            assert_eq!(response.body_returned, Some(active));
+        }
+    });
 }

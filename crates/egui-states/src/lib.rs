@@ -170,6 +170,7 @@ pub trait State {
 pub use egui_states_macros::typed;
 #[cfg(feature = "client")]
 pub use egui_states_macros::{Atomic, InitialValue, State};
+pub use protocol::role::Role;
 /// Serde re-export used by [`typed`] and generated implementations.
 ///
 /// Generated derives refer to this module, so applications using [`typed`] do
@@ -179,7 +180,7 @@ pub use typed::{ObjectType, RustDerive, Typed, TypedGuard, VariantFields};
 
 // Wire protocol version advertised during the WebSocket handshake. A mismatch
 // rejects the connection; bump this only for an incompatible message change.
-pub(crate) const PROTOCOL_VERSION: u16 = 8;
+pub(crate) const PROTOCOL_VERSION: u16 = 9;
 
 /// The `log` target of everything the library logs, on the server and the
 /// client, so an application filters all of it by one name.

@@ -222,7 +222,9 @@ class ValueTake[T](_StaticBase):
     """One-shot value sent to and consumed once by the client.
 
     Unlike :class:`Value`, this is not readable as persistent server state. It
-    is the server-to-client counterpart of :class:`Signal`.
+    is the server-to-client counterpart of :class:`Signal`. Viewers can miss
+    events sent before their first synchronization of this state, including
+    events sent from the server's connect callback.
     """
 
     def __init__(self, obj_id: int) -> None:
@@ -238,7 +240,7 @@ class ValueTake[T](_StaticBase):
         Args:
             value (T): The value to set.
             blocking (bool, optional): Whether the next send waits until the
-                client consumes this value. Defaults to False.
+                active client consumes this value. Defaults to False.
         """
         self._server.value_take_set(self._value_id, value, blocking)
 
@@ -254,7 +256,7 @@ class ValueTakeEmpty(_StaticBase):
 
         Args:
             blocking (bool, optional): Whether the next send waits until the
-                client consumes this value. Defaults to False.
+                active client consumes this value. Defaults to False.
         """
         self._server.value_take_set(self._value_id, (), blocking)
 
@@ -865,12 +867,10 @@ class Image(_StaticBase):
     copy if another thread may write to it.
 
     Args:
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     _header_id: int | None = None
@@ -887,9 +887,9 @@ class Image(_StaticBase):
     def set(self, image: Buffer, wait: bool = False) -> None:
         """Set the image in the UI image.
 
-        The client shows the image once all of it has arrived. One transfer
-        of this image is sent at a time: the call blocks until the client has
-        acknowledged the previous one, then queues the image and returns.
+        The client shows the image once all of it has arrived. The call
+        waits for the active client to acknowledge the previous transfer,
+        then queues the image and returns. It never waits for viewers.
         Parts of a split :meth:`update` that are not sent yet are dropped
         first, because this image overwrites them.
 
@@ -897,7 +897,7 @@ class Image(_StaticBase):
             image (Buffer): The image to set, shaped as ``(height, width)``
                 for gray or ``(height, width, channels)`` with 2, 3 or 4
                 channels. The server keeps it in this format.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this image, or the connection has ended.
                 Defaults to False.
         """
@@ -913,12 +913,12 @@ class Image(_StaticBase):
     ) -> None:
         """Update a rectangular part of the image.
 
-        Like :meth:`set`, the call blocks until the client has acknowledged
+        Like :meth:`set`, the call waits for the active client to acknowledge
         the previous transfer, then queues the update and returns. With
-        ``max_lines``, only the first part is queued; each further part is
-        sent once the client has acknowledged the one before, so later
-        changes of other states can reach the client first, and the next call
-        on this image waits until the last part has been acknowledged.
+        ``max_lines``, the server queues only the first part and sends each
+        subsequent part after the active client acknowledges the previous
+        one. Later changes to other states can arrive between parts. The
+        next call on this image waits for the last acknowledgement.
 
         When the rectangle has channels the stored image lacks, the server
         first widens the whole image to a format that holds both.
@@ -933,7 +933,7 @@ class Image(_StaticBase):
             max_lines (int | None, optional): Send the rectangle as parts of at
                 most this many rows, each applied by the client as it arrives.
                 ``None`` applies the whole rectangle at once. Defaults to None.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged the last part of this update, or the connection
                 has ended. Defaults to False.
 
@@ -960,7 +960,7 @@ class Image(_StaticBase):
                 component must be in ``0..255``. The image is stored in the
                 format of the color: an integer stores gray, and a tuple of
                 2, 3 or 4 components gray-alpha, RGB or RGBA.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this image, or the connection has ended.
                 Defaults to False.
         """
@@ -1056,7 +1056,7 @@ class ImageWithHeader[H](Image):
 
         Args:
             image (Buffer): The image to set, as for :meth:`Image.set`.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this image, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header. Defaults to
@@ -1113,7 +1113,7 @@ class ImageWithHeader[H](Image):
             shape (list[int] | tuple[int, int]): Image shape as ``(height,
                 width)``.
             color (ImageColor): As for :meth:`Image.set_all`.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this image, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header. Defaults to
@@ -1178,7 +1178,7 @@ class SingleImage:
         Args:
             image (Buffer): Image data shaped as ``(height, width)`` or
                 ``(height, width, channels)``.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this image, or the connection has ended.
                 Defaults to False.
         """
@@ -1208,7 +1208,7 @@ class SingleImage:
             max_lines (int | None, optional): Send the rectangle as parts of at
                 most this many rows, each applied by the client as it arrives.
                 ``None`` applies the whole rectangle at once. Defaults to None.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged the last part of this update, or the connection
                 has ended. Defaults to False.
 
@@ -1233,7 +1233,7 @@ class SingleImage:
                 width)``.
             color (ImageColor): Gray, gray-alpha, RGB, or RGBA color. The
                 image is stored in its format, as in :meth:`Image.set_all`.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this image, or the connection has ended.
                 Defaults to False.
         """
@@ -1295,7 +1295,7 @@ class SingleImageWithHeader[H](SingleImage):
         Args:
             image (Buffer): Image data shaped as ``(height, width)`` or
                 ``(height, width, channels)``.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this image, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header. Defaults to
@@ -1349,7 +1349,7 @@ class SingleImageWithHeader[H](SingleImage):
             shape (list[int] | tuple[int, int]): Image shape as ``(height,
                 width)``.
             color (ImageColor): As for :meth:`Image.set_all`.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this image, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header. Defaults to
@@ -1386,12 +1386,10 @@ class ImageMulti(_StaticBase):
     and memory limits may be smaller.
 
     Args:
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     _header_id: int | None = None
@@ -1794,13 +1792,12 @@ class Data[T: np.generic](_StaticBase):
     from no data. Every other change needs data that is set and raises
     ``ValueError`` otherwise; :meth:`reset` returns the data to "not set".
 
-    The client acknowledges :meth:`set`, :meth:`add`, :meth:`replace` and
-    :meth:`remove`, and one of these changes is sent at a time: a call blocks
-    until the client has acknowledged the previous one, then queues its change
-    and returns. With ``wait``, the call returns only once the client has
-    acknowledged its own change, or the connection has ended; without a
-    client it does not wait. :meth:`clear` and :meth:`reset` are not
-    acknowledged and do not wait for the client.
+    The active client acknowledges :meth:`set`, :meth:`add`, :meth:`replace`
+    and :meth:`remove`. Each call waits for the previous acknowledgement,
+    then queues its change and returns. With ``wait``, it also waits for
+    the active client to acknowledge its own change or disconnect. These
+    calls never wait for viewers. :meth:`clear` and :meth:`reset` do not
+    require an acknowledgement.
 
     Methods that take a buffer read it until they return, while other Python
     threads keep running. Do not modify the buffer from another thread during
@@ -1811,12 +1808,10 @@ class Data[T: np.generic](_StaticBase):
         dtype (type[T]): One of ``numpy.uint8`` through ``numpy.uint64``,
             ``numpy.int8`` through ``numpy.int64``, ``numpy.float32``, or
             ``numpy.float64``.
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     _header_id: int | None = None
@@ -1865,7 +1860,7 @@ class Data[T: np.generic](_StaticBase):
         Args:
             data (Buffer): Data to set. NumPy arrays and other buffer-protocol
                 objects are accepted.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
         """
@@ -1877,7 +1872,7 @@ class Data[T: np.generic](_StaticBase):
         Args:
             data (Buffer): Data to append. NumPy arrays and other
                 buffer-protocol objects are accepted.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
         """
@@ -1890,7 +1885,7 @@ class Data[T: np.generic](_StaticBase):
             data (Buffer): Replacement data. NumPy arrays and other
                 buffer-protocol objects are accepted.
             index (int): Index at which replacement starts.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
         """
@@ -1902,7 +1897,7 @@ class Data[T: np.generic](_StaticBase):
         Args:
             index (int): Index at which removal starts.
             count (int): Number of items to remove.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
         """
@@ -1934,12 +1929,10 @@ class DataWithHeader[T: np.generic, H](Data[T]):
             :class:`Data`.
         header_id (int): Index of the header's protocol type in the generated
             type list.
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     def __init__(self, dtype: type[T], header_id: int, low_priority: bool = False) -> None:
@@ -1976,7 +1969,7 @@ class DataWithHeader[T: np.generic, H](Data[T]):
 
         Args:
             data (Buffer): Data to set.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header; :data:`UNSET` keeps the
@@ -1992,7 +1985,7 @@ class DataWithHeader[T: np.generic, H](Data[T]):
 
         Args:
             data (Buffer): Data to append.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header; :data:`UNSET` keeps the
@@ -2006,7 +1999,7 @@ class DataWithHeader[T: np.generic, H](Data[T]):
         Args:
             data (Buffer): Replacement data.
             index (int): Index at which replacement starts.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header; :data:`UNSET` keeps the
@@ -2020,7 +2013,7 @@ class DataWithHeader[T: np.generic, H](Data[T]):
         Args:
             index (int): Index at which removal starts.
             count (int): Number of items to remove.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header; :data:`UNSET` keeps the
@@ -2066,12 +2059,10 @@ class DataTake[T: np.generic](_StaticBase):
     Args:
         dtype (type[T]): One of the integer or floating-point NumPy scalar
             types supported by :class:`Data`.
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     _header_id: int | None = None
@@ -2093,24 +2084,20 @@ class DataTake[T: np.generic](_StaticBase):
     ) -> None:
         """Set the data in the UI DataTake.
 
-        DataTake does not have a get method because the data is not stored in
-        the server. It is an alternative to Signal with the opposite transport
-        direction.
-
-        Transfers are sent one at a time: the call first waits until the
-        client has received the previous transfer, or taken it if it
-        was blocking. With no client connected it does not wait, and the data
-        is dropped unless ``cache`` keeps it for the next client.
+        The call first waits for the active client to receive the previous
+        transfer, or take it if it was blocking. Delivery to viewers is
+        best effort. A new viewer can miss an uncached transfer sent before
+        its first synchronization of this state.
 
         Args:
             data (Buffer): Data to send. NumPy arrays and other buffer-protocol
                 objects are accepted.
-            blocking (bool, optional): Whether the client acknowledges this
+            blocking (bool, optional): Whether the active client acknowledges this
                 data only once the UI takes it, so the next send waits until
                 then. Defaults to False.
             cache (bool, optional): Whether to cache the last sent data so a
                 newly initialized client receives it. Defaults to False.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this data, by receiving it or, with ``blocking``,
                 taking it, or the connection has ended. Defaults to False.
         """
@@ -2138,12 +2125,10 @@ class DataTakeWithHeader[T: np.generic, H](DataTake[T]):
             :class:`Data`.
         header_id (int): Index of the header's protocol type in the generated
             type list.
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     def __init__(self, dtype: type[T], header_id: int, low_priority: bool = False) -> None:
@@ -2162,12 +2147,12 @@ class DataTakeWithHeader[T: np.generic, H](DataTake[T]):
 
         Args:
             data (Buffer): Data to send.
-            blocking (bool, optional): Whether the client acknowledges this
+            blocking (bool, optional): Whether the active client acknowledges this
                 data only once the UI takes it, so the next send waits until
                 then. Defaults to False.
             cache (bool, optional): Whether to cache the last sent data and
                 header for a newly initialized client. Defaults to False.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this data, by receiving it or, with ``blocking``,
                 taking it, or the connection has ended. Defaults to False.
             header (H | _Unset, optional): Header sent with the data; it is
@@ -2225,7 +2210,7 @@ class SingleData[T: np.generic]:
         Args:
             data (Buffer): Data to set. NumPy arrays and other buffer-protocol
                 objects are accepted.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
         """
@@ -2237,7 +2222,7 @@ class SingleData[T: np.generic]:
         Args:
             data (Buffer): Data to append. NumPy arrays and other
                 buffer-protocol objects are accepted.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
         """
@@ -2250,7 +2235,7 @@ class SingleData[T: np.generic]:
             data (Buffer): Replacement data. NumPy arrays and other
                 buffer-protocol objects are accepted.
             index (int): Index at which replacement starts within this buffer.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
         """
@@ -2262,7 +2247,7 @@ class SingleData[T: np.generic]:
         Args:
             index (int): Index at which removal starts within this buffer.
             count (int): Number of items to remove.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
         """
@@ -2311,7 +2296,7 @@ class SingleDataWithHeader[T: np.generic, H](SingleData[T]):
 
         Args:
             data (Buffer): Data to set.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header; :data:`UNSET` keeps the
@@ -2327,7 +2312,7 @@ class SingleDataWithHeader[T: np.generic, H](SingleData[T]):
 
         Args:
             data (Buffer): Data to append.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header; :data:`UNSET` keeps the
@@ -2341,7 +2326,7 @@ class SingleDataWithHeader[T: np.generic, H](SingleData[T]):
         Args:
             data (Buffer): Replacement data.
             index (int): Index at which replacement starts within this buffer.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header; :data:`UNSET` keeps the
@@ -2355,7 +2340,7 @@ class SingleDataWithHeader[T: np.generic, H](SingleData[T]):
         Args:
             index (int): Index at which removal starts within this buffer.
             count (int): Number of items to remove.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this change, or the connection has ended.
                 Defaults to False.
             header (H | _Unset, optional): New header; :data:`UNSET` keeps the
@@ -2404,12 +2389,10 @@ class DataMulti[T: np.generic](_StaticBase):
     Args:
         dtype (type[T]): One of the integer or floating-point NumPy scalar
             types supported by :class:`Data`.
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     _header_id: int | None = None
@@ -2514,12 +2497,10 @@ class DataMultiWithHeader[T: np.generic, H](DataMulti[T]):
             :class:`Data`.
         header_id (int): Index of the header's protocol type in the generated
             type list.
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     def __init__(self, dtype: type[T], header_id: int, low_priority: bool = False) -> None:
@@ -2583,21 +2564,21 @@ class SingleDataTake[T: np.generic]:
     def set(self, data: Buffer, blocking: bool = False, cache: bool = False, wait: bool = False) -> None:
         """Set the data in the UI DataMultiTake at this index.
 
-        Transfers are sent one at a time: the call first waits until the
-        client has received the previous transfer of this index, or taken it if it
-        was blocking. With no client connected it does not wait, and the data
-        is dropped unless ``cache`` keeps it for the next client.
+        The call first waits for the active client to receive the previous
+        transfer of this index, or take it if it was blocking. Delivery to
+        viewers is best effort. A new viewer can miss an uncached transfer
+        sent before its first synchronization of this state.
 
         Args:
             data (Buffer): Data to send. NumPy arrays and other buffer-protocol
                 objects are accepted.
-            blocking (bool, optional): Whether the client acknowledges this
+            blocking (bool, optional): Whether the active client acknowledges this
                 data only once the UI takes it, so the next send waits until
                 then. Defaults to False.
             cache (bool, optional): Whether to cache the last sent data for a
                 newly initialized client, which holds only cached indices.
                 Defaults to False.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this data, by receiving it or, with ``blocking``,
                 taking it, or the connection has ended. Defaults to False.
         """
@@ -2635,13 +2616,13 @@ class SingleDataTakeWithHeader[T: np.generic, H](SingleDataTake[T]):
 
         Args:
             data (Buffer): Data to send.
-            blocking (bool, optional): Whether the client acknowledges this
+            blocking (bool, optional): Whether the active client acknowledges this
                 data only once the UI takes it, so the next send waits until
                 then. Defaults to False.
             cache (bool, optional): Whether to cache the last sent data and
                 header for a newly initialized client, which holds only cached
                 indices. Defaults to False.
-            wait (bool, optional): Whether to return only once the client has
+            wait (bool, optional): Whether to wait until the active client has
                 acknowledged this data, by receiving it or, with ``blocking``,
                 taking it, or the connection has ended. Defaults to False.
             header (H | _Unset, optional): Header sent with the data; it is
@@ -2671,12 +2652,10 @@ class DataMultiTake[T: np.generic](_StaticBase):
     Args:
         dtype (type[T]): One of the integer or floating-point NumPy scalar
             types supported by :class:`Data`.
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     _header_id: int | None = None
@@ -2752,12 +2731,10 @@ class DataMultiTakeWithHeader[T: np.generic, H](DataMultiTake[T]):
             :class:`Data`.
         header_id (int): Index of the header's protocol type in the generated
             type list.
-        low_priority (bool, optional): Whether the server sends its transfers
-            in the low-priority lane: only while no other state has a message
-            waiting, and a window of their data at a time, so small states do
-            not wait behind them. A change of another state made after a
-            change of this one can then reach the client first. Defaults to
-            False.
+        low_priority (bool, optional): Whether to use the active client's
+            low-priority lane. Its limited window lets later updates to
+            other states arrive first. Viewers can receive changes across
+            states out of order at either priority. Defaults to False.
     """
 
     def __init__(self, dtype: type[T], header_id: int, low_priority: bool = False) -> None:

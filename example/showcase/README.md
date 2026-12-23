@@ -33,6 +33,21 @@ and explore collection and data controls. Both servers use loopback port
 **8091**; run only one at a time. Stop the server with Ctrl+C; the GUI shows
 **Reconnecting…** and connects again by itself once a server runs again.
 
+## Viewers
+
+The servers admit up to four viewers alongside the operator. Start a second
+GUI, click **Connect as viewer** and expand any section to inspect the
+synchronized state. Each viewer can open and close sections independently.
+Editing controls are disabled. Only the operator receives queries and file
+transfers. Clicking **Reconnecting…** retries immediately with the same
+requested role. To switch from viewer to operator while disconnected, click
+**Connect as operator**.
+
+The label next to the buttons shows the role the server granted. Both
+servers print each client that connects or leaves, with its role and
+description. The Rust server takes `--max-passive N` to admit a different
+number of viewers. Set it to 0 to refuse all viewers.
+
 ## IPython console
 
 After building the Python bindings, start IPython from the repository root:

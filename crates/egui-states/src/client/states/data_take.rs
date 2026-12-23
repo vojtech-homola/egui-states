@@ -1,5 +1,6 @@
 //! One-shot client handles for numeric buffers sent by the server.
 
+use std::fmt::Arguments;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -24,7 +25,7 @@ fn take_header<'a, H: HeaderValue>(
     type_id: Option<u32>,
     header: Option<HeaderBytes>,
     payload: &'a [u8],
-    name: &str,
+    name: Arguments<'_>,
 ) -> Result<(H, &'a [u8]), String> {
     match header {
         None => Ok((created_header(type_id, None, name)?, payload)),
@@ -52,9 +53,8 @@ enum TakeBatch<T> {
 
 /// What a take state checks a transfer against.
 struct TakeSpec<'a> {
-    /// The state and key, for errors: `DataTake: name` or
-    /// `DataMultiTake: name key 3`.
-    label: &'a str,
+    /// Format the state name and key only if a message fails.
+    label: Arguments<'a>,
     data_type: DataType,
     element_size: usize,
     header_type: Option<u32>,
@@ -181,10 +181,11 @@ pub(crate) trait UpdateDataTake: Sync + Send {
 /// optional typed header `H`.
 ///
 /// A transfer becomes available only after every batch has arrived, and a
-/// new one replaces a buffer that was not taken. The client acknowledges a
-/// transfer when it arrives, so the server sends the next one; a blocking
-/// transfer only once it is taken. An untaken buffer stays takeable while the
-/// client is disconnected, and is dropped once a new connection is accepted.
+/// new one replaces a buffer that was not taken. The active client
+/// acknowledges a transfer on arrival, or when the UI takes or clears it
+/// for a blocking transfer. The server never waits for a viewer to take
+/// a buffer. An untaken buffer stays takeable while the client is
+/// disconnected and is dropped once a new connection is accepted.
 /// Every transfer of a state with a header type comes with its header.
 pub struct DataTake<T, H = ()> {
     name: Arc<String>,
@@ -218,8 +219,8 @@ where
 
     /// Removes and returns the completed pending buffer, if one has arrived.
     ///
-    /// Each buffer can be taken once. Taking a blocking transfer acknowledges
-    /// it and allows the server to send the next pending transfer.
+    /// Each buffer can be taken once. On the active client, taking a
+    /// blocking transfer releases the server's next send.
     pub fn take(&self) -> Option<Vec<T>> {
         self.take_with_header().map(|(value, _)| value)
     }
@@ -240,8 +241,8 @@ where
         self.inner.read().is_some()
     }
 
-    /// Drops the buffer waiting to be taken, if any. A blocking one is
-    /// acknowledged, as taking it would.
+    /// Drops the pending buffer, if any. The active client acknowledges
+    /// a blocking transfer as if it had taken it.
     pub fn clear(&self) {
         if let Some((_, _, true)) = self.inner.write().take() {
             self.sender.send_ack(self.id);
@@ -271,20 +272,20 @@ where
     H: HeaderValue,
 {
     fn update(&self, message: DataTakeMessage, blocking: bool) -> Result<(), String> {
-        let label = format!("DataTake: {}", self.name);
         let spec = TakeSpec {
-            label: &label,
+            label: format_args!("DataTake: {}", self.name),
             data_type: self.data_type,
             element_size: self.element_size,
             header_type: self.header_type,
         };
         let completed = receive::<T, H>(&spec, &mut self.batch.lock(), message, blocking);
-        // Every transfer is acknowledged once: a failed one and a
-        // non-blocking one now, a blocking one when it is taken.
+        // The active client acknowledges failed and non-blocking transfers
+        // now and a successful blocking transfer when it is taken.
         match completed {
             None => Ok(()),
             Some(Ok((buffer, header))) => {
-                *self.inner.write() = Some((buffer, header, blocking));
+                let ack = self.sender.ack_on_take(blocking);
+                *self.inner.write() = Some((buffer, header, ack));
                 if !blocking {
                     self.sender.send_ack(self.id);
                 }
@@ -358,8 +359,9 @@ impl<T, H> MultiPending<T, H> {
 
 /// Keyed one-shot numeric buffers sent from the server to the client.
 ///
-/// Each `u32` key has an independent pending transfer, acknowledged as for
-/// [`DataTake`]; taking one key does not consume or acknowledge any other key.
+/// Each `u32` key has an independent pending transfer. As for [`DataTake`],
+/// only the active client acknowledges transfers. Taking one key does
+/// not consume or acknowledge any other key.
 pub struct DataMultiTake<T, H = ()> {
     name: Arc<String>,
     id: u64,
@@ -395,8 +397,8 @@ where
 
     /// Removes and returns the completed pending buffer at `key`, if present.
     ///
-    /// Taking a blocking transfer acknowledges it and allows the server to send
-    /// the next transfer for that key.
+    /// On the active client, taking a blocking transfer releases the
+    /// server's next send for that key.
     pub fn take(&self, key: u32) -> Option<Vec<T>> {
         self.take_with_header(key).map(|(value, _)| value)
     }
@@ -424,8 +426,7 @@ where
     ///
     /// A key's place is that of the first buffer that arrived since it was
     /// last taken; a newer buffer of the key replaces that one and keeps
-    /// the place. Taking a blocking transfer acknowledges it, as
-    /// [`Self::take`] does.
+    /// the place. Acknowledgements follow [`Self::take`].
     pub fn take_next(&self) -> Option<(u32, Vec<T>)> {
         self.take_next_with_header()
             .map(|(key, value, _)| (key, value))
@@ -459,8 +460,8 @@ where
         self.inner.read().values.is_empty()
     }
 
-    /// Drops every buffer waiting to be taken. Blocking ones are
-    /// acknowledged, as taking them would.
+    /// Drops every pending buffer. The active client acknowledges
+    /// blocking transfers as if it had taken them.
     pub fn clear(&self) {
         for key in self.drain_blocking() {
             self.sender.send_ack_key(self.id, key);
@@ -501,9 +502,8 @@ where
     H: HeaderValue,
 {
     fn update(&self, key: u32, message: DataTakeMessage, blocking: bool) -> Result<(), String> {
-        let label = format!("DataMultiTake: {} key {}", self.name, key);
         let spec = TakeSpec {
-            label: &label,
+            label: format_args!("DataMultiTake: {} key {}", self.name, key),
             data_type: self.data_type,
             element_size: self.element_size,
             header_type: self.header_type,
@@ -521,7 +521,8 @@ where
         match completed {
             None => Ok(()),
             Some(Ok((buffer, header))) => {
-                self.inner.write().insert(key, (buffer, header, blocking));
+                let ack = self.sender.ack_on_take(blocking);
+                self.inner.write().insert(key, (buffer, header, ack));
                 if !blocking {
                     self.sender.send_ack_key(self.id, key);
                 }
@@ -583,6 +584,33 @@ mod tests {
 
     fn assert_no_message(receiver: &mut UnboundedReceiver<Option<ChannelMessage>>) {
         assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn a_viewers_buffers_never_acknowledge_a_later_active_send() {
+        use crate::protocol::Role;
+
+        let (sender, mut rx) = MessageSender::new();
+        sender.role().grant(Role::Passive);
+        let take = DataTake::<u8>::new("take".into(), 61, sender.clone());
+        let multi = DataMultiTake::<u8>::new("multi".into(), 62, sender.clone());
+        let message = || {
+            (
+                DataTakeHeader::All(DataType::U8, 1, 0, None),
+                Bytes::from_static(&[5]),
+            )
+        };
+        take.update(message(), true).unwrap();
+        multi.update(4, message(), true).unwrap();
+        multi.update(9, message(), true).unwrap();
+
+        // Simulate the role at the time the UI sends the acknowledgement,
+        // after removing the old buffer and releasing its lock.
+        sender.role().grant(Role::Active);
+        assert_eq!(take.take(), Some(vec![5]));
+        assert_eq!(multi.take_next(), Some((4, vec![5])));
+        multi.clear();
+        assert_no_message(&mut rx);
     }
 
     #[test]

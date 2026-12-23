@@ -40,8 +40,8 @@ fn show_status(ui: &mut egui::Ui, status: RequestStatus) {
     }
 }
 
-pub(super) fn show_requests(ui: &mut egui::Ui, state: &mut ViewState) {
-    ui.collapsing("requests", |ui| {
+pub(super) fn show_requests(ui: &mut egui::Ui, state: &mut ViewState, active: bool) {
+    super::section(ui, active, "requests", |ui| {
         let r = &state.schema.requests;
         let inputs = &mut state.request_inputs;
 

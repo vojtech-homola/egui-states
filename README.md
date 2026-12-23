@@ -76,9 +76,9 @@ one `#[state(queue)] Signal<Command>`. In Python, each variant is a frozen
 dataclass, created as `Command.Stop()` or `Command.MoveTo(x=1.0, y=2.0)` and
 read with `match`; see [enums with data](docs/architecture.md#enums-with-data).
 
-A large image or buffer delays the states the server sends after it. Mark it
-`#[state(low_priority)]`, or a substate to mark every image and buffer inside
-it, and the server sends it only while no other state waits; see
+To reduce the delay a large image or buffer adds to other updates on the
+active client, mark it `#[state(low_priority)]`. Mark a substate to apply the
+priority to every image and buffer inside it. See
 [send priority](docs/architecture.md#send-priority).
 
 Generate matching server bindings from the same state definition with
@@ -662,6 +662,13 @@ expected network. `None`
 disables the heartbeat on both sides, for example while a debugger holds the
 client or the Rust server at a breakpoint.
 
+Viewers have the same heartbeat. A ping waits behind the frame being sent, so
+on a slow link a viewer whose frames take longer than the timeout is dropped
+as silent, as the active client would be. A viewer that the server
+disconnects or stops while one of its frames is still being written is
+dropped without a close frame and reports `ConnectionLost` instead of
+`ClosedByServer` or `ServerStopped`; with `Reconnect` it then tries again.
+
 By default a client connects only when `client.connect()` is called, also
 after a connection ended. Build it with `.reconnect(Reconnect::default())` to
 have it connect again by itself, for example while the Python server
@@ -674,27 +681,139 @@ let (state, client) = ClientBuilder::<AppState>::new(ctx, 8091)
 client.connect();
 ```
 
-After the first `connect()`, a client that cannot reach the server, loses the
-connection or sees the server stop tries again after 0.5 s, waiting twice as
-long after each failed attempt up to 5 s. A client refused as `Busy` tries
-every 5 s. Other causes, such as a version mismatch, a refusal, or another
-client taking over, wait for `connect()` as before. Between attempts
-`get_state()` reports `Reconnecting`; `connect()` tries at once and
-`disconnect()` stops. The waits can be set in `Reconnect`; each is at least
-100 ms. Each connection synchronizes every state from the
-server, so what the UI changed while disconnected is replaced. A request that
-was pending when the connection ended fails with `Disconnected`; requests are
-never carried over to a new connection.
+After the first `connect()` or `connect_as()`, a client that cannot reach the
+server, loses the connection or sees the server stop tries again after 0.5 s.
+The wait doubles after each failed attempt up to 5 s. A client refused as
+`Busy` or `Full` retries every 5 s. Other causes, such as a version mismatch,
+an explicit refusal or another client taking over, require a manual retry.
+You can set the waits in `Reconnect`. Each wait is at least 100 ms.
 
-## One client at a time
+Between attempts `get_state()` reports `Reconnecting`. Automatic retries
+keep the last requested role. To retry immediately as a viewer, call
+`connect_as(Role::Passive)`. Calling `connect()` requests the active role.
+Use `disconnect()` to stop retrying.
 
-The server serves one client. By default a client that connects takes over and
-the connected one is closed. With `client_policy=ClientPolicy.Reject` in the
-Python server's constructor (`client_policy` in the Rust `ServerOptions`) the
-connected client stays and newcomers are refused as busy. A client that
-vanished without closing its connection, such as a sleeping laptop, then keeps
-its place until the heartbeat drops it, 20 s by default; with the heartbeat
-disabled, call `disconnect_client` to free the place.
+Each connection synchronizes every state from the server, replacing changes
+the UI made while disconnected. A pending request fails with `Disconnected`
+when the connection ends and never carries over to a new connection.
+
+## Clients and viewers
+
+The server serves one active client, which changes states, sends signals,
+requests and transfers, and answers the server's questions. Next to it the
+server can admit passive clients, viewers that watch the same states without
+changing them. Viewers are off by default: `max_passive_clients` in the Python
+server's constructor (the same field in the Rust `ServerOptions`) sets how
+many the server admits.
+
+A client asks for a role when it connects: `client.connect()` asks for
+`Role::Active`, `client.connect_as(Role::Passive)` for a viewer's role. The
+server grants one by its `client_policy` (the same name in Python and Rust):
+
+| Policy | Asks for the active role while one is connected | Asks for the passive role |
+|---|---|---|
+| `Replace` (default) | takes over; the connected one is closed as `Replaced` | becomes a viewer, or is refused as `Full` at the limit |
+| `Reject` | is refused as `Busy` | the same |
+| `Passive` | becomes a viewer, or is refused as `Full` at the limit | the same |
+
+`Passive` needs `max_passive_clients` above 0; creating the server fails
+otherwise. A client that vanished without closing its connection, such as a
+sleeping laptop, keeps its place until the heartbeat drops it, 20 s by
+default; with the heartbeat disabled, call `disconnect_client` to free the
+place.
+
+`client.role()` returns the granted role, or before any grant the one asked
+for. A viewer keeps its role after its connection ends, and automatic
+reconnecting asks for the role of the last `connect` or `connect_as` call
+that took effect; to change the role, call `disconnect()` first. On a viewer
+a write changes nothing locally and sends nothing: a `Value` set is dropped,
+a `Request` ends as `Failed(RequestError::Passive)` and an upload as
+`Failed(TransferError::Passive)`. Check the role once per frame and disable
+editing controls. Leave tabs and section headers enabled so viewers can
+navigate the UI.
+
+```rust
+let active = client.role() == Role::Active;
+ui.collapsing("Settings", |ui| {
+    if !active {
+        ui.disable();
+    }
+    // Editing controls go here.
+});
+```
+
+Viewers receive values, collections, data, images, takes and repaint
+requests. They receive no queries or file transfers. A viewer can skip
+intermediate changes to stored state. Once writes stop, a connected viewer
+that keeps reading catches up to the latest state. Each viewer has its own
+position, so a slow connection can pause without making other clients wait
+for it to acknowledge an update.
+
+Changes to different states can reach a viewer out of order, even when
+one thread makes both changes at normal priority. For example, a viewer
+can receive a `done` event while it still has the previous buffer. The
+server's `wait` option waits only for the active client. Put metadata that
+must arrive with a buffer or image in its header.
+
+The server sends the first change after idle promptly. During bursts it
+groups changes and normally waits 4 ms between completed batches. All
+viewers share a dedicated runtime. A viewer can briefly delay a write to
+the same state while copying data under a read lock, particularly during
+initial synchronization of large buffers or images.
+
+Takes represent events. Delivery to viewers is best effort, with journal
+entries delivered in order within each take state. A viewer starts following
+each state's journal when the server first synchronizes that state. It can
+miss even a single uncached take sent earlier, including from `on_connect`
+or while other states are synchronizing. Use stored state for information
+every new viewer needs. For `DataTake` and `DataMultiTake`, you can also
+cache the latest transfer.
+
+Each take state retains up to 16 takes and 64 MiB of payloads across all
+its keys, always keeping the newest take even if it exceeds the byte limit.
+Even on a fast link, a viewer can miss older uncached takes if a burst
+exceeds either limit before the viewer reads them. If an evicted take is
+still cached, the viewer can recover that key from storage. [Passive client
+synchronization](docs/architecture.md#passive-clients) covers the limits
+and recovery rules.
+
+The server describes each client with a `ClientInfo`: its `address`
+(`ip:port`), the `role` it was granted and the `description` it gave. The
+connect and disconnect callbacks receive it for active and passive clients
+alike, `clients()` lists the active client first and then the viewers in the
+order they joined, and `disconnect_client(client)` disconnects that client if
+it is still connected; without an argument it disconnects the active client.
+`is_connected()` tells whether an active client is connected: a server with
+only viewers waits for nobody. Two infos are equal when they describe the
+same connection:
+
+```python
+from egui_states import ClientInfo
+
+
+@server.on_connect
+def connected(client: ClientInfo) -> None:
+    print("connected:", client.address, client.role, client.description)
+
+
+@server.on_disconnect
+def disconnected(client: ClientInfo) -> None:
+    print("left:", client.address)
+```
+
+In Rust the callbacks are `StateServer::on_connect` and `on_disconnect`, taking
+a `Fn(ClientInfo)`, and `disconnect_client` takes an `Option<&ClientInfo>`.
+
+The server queues a viewer's `on_connect` when it admits the viewer.
+Initial synchronization can finish before the callback runs.
+
+The connect and disconnect callbacks of all clients run one at a time, in the
+order the clients came and went, so a client's `on_disconnect` never runs
+before its `on_connect` has returned. The price is that a slow callback holds
+up every other client's: a viewer's `on_connect` that takes seconds delays the
+active client's `on_disconnect` by as much, which is where an application
+usually stops work when the operator leaves. Keep these callbacks short, and
+hand long work to another thread.
 
 To decide per client, register a connect-request callback. The server then asks
 it for every client that passed the handshake, instead of applying the policy:
@@ -710,6 +829,9 @@ def decide(request: ConnectRequest) -> bool:
 server.on_connect_request(decide)
 ```
 
+The request also tells the `role` the client asks for and its
+`description`.
+
 The callback may block, for example while the user of the connected client
 answers a prompt, for up to `connect_request_timeout` (5 s by default); a
 client not decided by then is refused. Check `request.is_pending()` to stop
@@ -717,16 +839,27 @@ waiting when the client leaves or the time runs out. Requests are decided one
 at a time, and the connected client is unaffected meanwhile. A waiting client
 sends nothing, and what its UI changes meanwhile is dropped, as while
 disconnected. In Rust the callback is `StateServer::on_connect_request`.
+Requests of viewers are decided in the same line, so many reconnecting viewers
+can delay the operator's request; a viewer refused as `Full` waits its
+`busy_delay` before it tries again.
 
 On the client, `get_state()` reports `Connecting` during an attempt,
 `WaitingForApproval` while the server's callback decides, then `Connected`.
 After `Failed`, `Disconnected` or `Reconnecting`, `last_reason()` returns why
 as a `CloseReason`, such as `Unreachable`, `Timeout`, `VersionMismatch`,
 `TokenRejected`, `Busy`, `Refused`, `Replaced`, `ClosedByServer`,
-`ServerStopped`, or `ConnectionLost`, and `last_error()` describes it in words.
-An attempt the server does not answer fails after the client builder's
-`connect_timeout` (10 s by default). The server sends its reasons in the
-WebSocket close frame, so browser clients receive them too.
+`ServerStopped`, `ConnectionLost`, `Full` or `InvalidSettings`, and
+`last_error()` describes it in words. An attempt the server does not answer
+fails after the client builder's `connect_timeout` (10 s by default). The
+server sends its reasons in the WebSocket close frame, so browser clients
+receive them too.
+
+A client can describe itself with `ClientBuilder::description`, a label of at
+most 128 bytes sent with every handshake; a longer one fails every attempt
+with `InvalidSettings` before a connection is opened. The error reports a
+viewer sends reach `on_client_message` like those of the active client, but
+at most 16 of one viewer wait for the callback, or for the log without one;
+the server drops the rest and logs how many.
 
 ## Logging
 
@@ -773,8 +906,10 @@ attempts of a reconnecting client are debug messages. `last_error()` holds the
 same description for the UI.
 
 The client also reports its own errors to the server, such as a value it
-could not send. They arrive through `on_client_message`, or are logged as
-warnings, cut to 300 characters, when no callback is registered.
+could not send. They arrive through `on_client_message`, whose callback
+receives the client's `ClientInfo` and the text, or are logged as warnings
+that name the client's address and role, cut to 300 characters, when no
+callback is registered.
 
 ## Examples
 

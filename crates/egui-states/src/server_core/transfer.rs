@@ -7,10 +7,11 @@
 use std::ops::Range;
 
 use crate::protocol::FastVec;
+use crate::server_core::net::sender::SenderData;
 
 /// Messages of one transfer, each with whether it must go out in a frame of
 /// its own (`true`) or may be merged with the messages queued after it.
-pub(crate) type Messages = Vec<(FastVec<32>, bool)>;
+pub(crate) type Messages = Vec<(SenderData, bool)>;
 
 /// Position of one message in a chunked transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,18 +40,18 @@ pub(crate) fn chunk_transfer(
     mut write: impl FnMut(Chunk, Range<usize>) -> Result<FastVec<32>, String>,
 ) -> Result<Messages, String> {
     if total <= chunk_limit {
-        return Ok(vec![(write(Chunk::All, 0..total)?, true)]);
+        return Ok(vec![(write(Chunk::All, 0..total)?.into(), true)]);
     }
 
     let chunk = (chunk_limit / unit * unit).max(unit);
     let mut messages = Vec::with_capacity(total.div_ceil(chunk));
-    messages.push((write(Chunk::Start, 0..chunk)?, true));
+    messages.push((write(Chunk::Start, 0..chunk)?.into(), true));
     let mut start = chunk;
     while total - start > chunk {
-        messages.push((write(Chunk::Batch, start..start + chunk)?, true));
+        messages.push((write(Chunk::Batch, start..start + chunk)?.into(), true));
         start += chunk;
     }
-    messages.push((write(Chunk::End, start..total)?, false));
+    messages.push((write(Chunk::End, start..total)?.into(), false));
     Ok(messages)
 }
 

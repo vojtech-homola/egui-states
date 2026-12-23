@@ -1,7 +1,9 @@
 # ruff: noqa: PLC0415
 """Native worker regressions run outside pytest so leaked threads cannot accumulate."""
 
+import gc
 import sys
+import weakref
 from typing import Any, cast
 
 import pytest
@@ -48,9 +50,12 @@ def test_client_policies_are_validated():
     from egui_states_test_bindings import StatesServer  # ty: ignore[import-not-found]
 
     for policy in ClientPolicy:
-        StatesServer(signals_workers=1, client_policy=policy)
+        StatesServer(signals_workers=1, client_policy=policy, max_passive_clients=1)
+    # Admitting new active clients as passive ones needs room for them.
+    with pytest.raises(ValueError, match="max_passive_clients"):
+        StatesServer(signals_workers=1, client_policy=ClientPolicy.Passive)
     # Values an untyped caller might pass.
-    for policy in ["reject", "Reject", 2, -1]:
+    for policy in ["reject", "Reject", 3, -1]:
         with pytest.raises(ValueError, match="ClientPolicy"):
             StatesServer(signals_workers=1, client_policy=cast(Any, policy))
 
@@ -90,6 +95,33 @@ def test_replacing_the_connect_request_callback_keeps_it_registered(monkeypatch)
     assert len(manager._callbacks[request_id]) == 1
 
 
+@pytest.mark.parametrize("unregister", [True, False])
+def test_connect_request_releases_the_old_callback_outside_the_lock(unregister):
+    """A callback owner can unregister another callback during finalization."""
+    from egui_states_test_bindings import StatesServer  # ty: ignore[import-not-found]
+
+    class Listener:
+        def __call__(self, _request):
+            return True
+
+    server = StatesServer(signals_workers=1)
+    locked = []
+
+    def cleanup():
+        # Record the regression without deadlocking the test runner.
+        locked.append(server._callbacks_lock.locked())
+        if not locked[-1]:
+            server.on_disconnect(None)
+
+    listener = Listener()
+    weakref.finalize(listener, cleanup)
+    server.on_connect_request(listener)
+    del listener
+    server.on_connect_request(None if unregister else lambda _request: False)
+    gc.collect()
+    assert locked == [False]
+
+
 def test_connect_request_callback_is_not_asked_about_an_ended_request():
     """Skip a request that ended, and answer a pending one with the result."""
     from types import SimpleNamespace
@@ -100,10 +132,18 @@ def test_connect_request_callback_is_not_asked_about_an_ended_request():
         def __init__(self, pending, address):
             self.pending = pending
             self.name = address
+            self.asked_role = 1
+            self.label = "a viewer"
             self.answers = []
 
         def address(self):
             return self.name
+
+        def role(self):
+            return self.asked_role
+
+        def description(self):
+            return self.label
 
         def is_pending(self):
             return self.pending
@@ -115,6 +155,10 @@ def test_connect_request_callback_is_not_asked_about_an_ended_request():
     asked = []
 
     def decide(request):
+        from egui_states import Role
+
+        assert request.role is Role.Passive
+        assert request.description == "a viewer"
         asked.append(request.address)
         return True
 

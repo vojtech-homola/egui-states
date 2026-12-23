@@ -22,7 +22,15 @@ from showcase_bindings.structs import (
     Summary,
     Validation,
 )
-from egui_states import QueryError, RequestRejected, TransferError, TransferHandle, TransferOffer, TransferStatus
+from egui_states import (
+    ClientInfo,
+    QueryError,
+    RequestRejected,
+    TransferError,
+    TransferHandle,
+    TransferOffer,
+    TransferStatus,
+)
 
 PORT = 8091
 WEB_PATH = Path(__file__).resolve().parents[1] / "gui" / "web"
@@ -38,6 +46,17 @@ def register_callbacks(server: StatesServer) -> None:  # noqa: PLR0915
         server (StatesServer): Server whose state handles receive callbacks.
     """
     states = server.states
+
+    # The operator and every viewer are reported the same way; the role
+    # tells them apart.
+    def on_connect(client: ClientInfo) -> None:
+        print(f"{client.role.name} client connected: {client.description} from {client.address}")
+
+    def on_disconnect(client: ClientInfo) -> None:
+        print(f"{client.role.name} client disconnected: {client.description}")
+
+    server.on_connect(on_connect)
+    server.on_disconnect(on_disconnect)
 
     def on_ratio(value: float) -> None:
         print(f"ratio changed: {value:.3f}")
@@ -319,7 +338,8 @@ def setup_server(*, error_handler: Callable[[Exception], None] | None = None, tl
     Returns:
         StatesServer: Configured server; call start to listen for a client.
     """
-    server = StatesServer(error_handler=error_handler, web_path=WEB_PATH, tls=tls)
+    # Viewers watch the operator's session without changing anything.
+    server = StatesServer(error_handler=error_handler, web_path=WEB_PATH, tls=tls, max_passive_clients=4)
     register_callbacks(server)
     populate_initial_data(server.states)
     return server

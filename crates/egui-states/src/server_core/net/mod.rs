@@ -4,6 +4,9 @@
 pub(crate) mod heartbeat;
 pub(super) mod sender;
 pub(crate) mod session;
-mod socket_reader;
+pub(crate) mod socket_reader;
 pub(crate) mod stream;
 pub(crate) mod transport;
+
+#[cfg(test)]
+mod other_runtime_tests;

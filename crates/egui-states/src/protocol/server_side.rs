@@ -135,7 +135,8 @@ impl ClientHeader {
             | Self::Transfer(.., size)
             | Self::Request(.., size)
             | Self::QueryAnswer(.., size)
-            | Self::QueryFailed(.., size) => *size,
+            | Self::QueryFailed(.., size)
+            | Self::Join(_, size) => *size,
             Self::Ack(_)
             | Self::AckKey(..)
             | Self::Handshake(..)
@@ -161,9 +162,10 @@ impl<const N: usize> FastVec<N> {
         match self {
             Self::Heap(vec) => vec.reserve_exact(additional),
             Self::Stack(stack_vec) => {
-                if stack_vec.1 + additional > N {
-                    let mut new_vec = Vec::with_capacity(stack_vec.1 + additional);
-                    new_vec.extend_from_slice(&stack_vec.0[..stack_vec.1]);
+                let len = stack_vec.len();
+                if len + additional > N {
+                    let mut new_vec = Vec::with_capacity(len + additional);
+                    new_vec.extend_from_slice(&stack_vec.0[..len]);
                     *self = Self::Heap(new_vec);
                 }
             }
@@ -176,12 +178,13 @@ impl<const N: usize> FastVec<N> {
                 vec.extend_from_slice(data);
             }
             Self::Stack(stack_vec) => {
-                if stack_vec.1 + data.len() <= N {
-                    stack_vec.0[stack_vec.1..stack_vec.1 + data.len()].copy_from_slice(data);
-                    stack_vec.1 += data.len();
+                let len = stack_vec.len();
+                if len + data.len() <= N {
+                    stack_vec.0[len..len + data.len()].copy_from_slice(data);
+                    stack_vec.1 = (len + data.len()) as u8;
                 } else {
-                    let mut new_vec = Vec::with_capacity(stack_vec.1 + data.len());
-                    new_vec.extend_from_slice(&stack_vec.0[..stack_vec.1]);
+                    let mut new_vec = Vec::with_capacity(len + data.len());
+                    new_vec.extend_from_slice(&stack_vec.0[..len]);
                     new_vec.extend_from_slice(data);
                     *self = Self::Heap(new_vec);
                 }

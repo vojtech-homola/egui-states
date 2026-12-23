@@ -74,11 +74,24 @@ pub struct ServerOptions {
     /// a transfer can go. Default [`TransferProfile::Balanced`]. The client
     /// uses the server's profile.
     pub transfer_profile: TransferProfile,
-    /// What the server does with a client that connects while another one
-    /// is connected. Default [`ClientPolicy::Replace`]. A callback registered
-    /// with [`StateServer::on_connect_request`](super::StateServer::on_connect_request)
-    /// decides instead.
+    /// What the server does with a client that asks for the active role
+    /// while an active client is connected. Default [`ClientPolicy::Replace`].
+    /// A callback registered with
+    /// [`StateServer::on_connect_request`](super::StateServer::on_connect_request)
+    /// decides instead. [`ClientPolicy::Passive`] needs
+    /// [`Self::max_passive_clients`] above 0.
     pub client_policy: ClientPolicy,
+    /// How many passive clients the server admits besides the active one.
+    /// Default 0: the server serves one client, and refuses every client
+    /// that asks for the passive role as `CloseReason::Full`.
+    ///
+    /// Passive clients are read-only and share a dedicated runtime. Even
+    /// on a fast link a viewer can skip intermediate changes during a
+    /// burst. Once writes stop, a viewer that keeps reading catches up
+    /// to the latest stored state. Changes to different states can arrive
+    /// out of order. Only the active client participates in `wait`.
+    /// Delivery of take events to viewers is best effort.
+    pub max_passive_clients: usize,
     /// How long a connect-request callback may take to decide on a client,
     /// counted from the client's handshake. Default 5 s.
     ///
@@ -125,8 +138,9 @@ impl ServerOptions {
     /// without any response, and has no web page. Browser pages may connect
     /// only when the server serves them on an IP address or local name. File
     /// transfers use [`TransferProfile::Balanced`], and a new client replaces
-    /// the connected one ([`ClientPolicy::Replace`]). A connect-request
-    /// callback may take 5 s. Connections are not encrypted.
+    /// the connected one ([`ClientPolicy::Replace`]). No passive client is
+    /// admitted. A connect-request callback may take 5 s. Connections are
+    /// not encrypted.
     pub fn new() -> Self {
         Self::default()
     }
@@ -143,6 +157,7 @@ impl Default for ServerOptions {
             allowed_origins: Vec::new(),
             transfer_profile: TransferProfile::default(),
             client_policy: ClientPolicy::default(),
+            max_passive_clients: 0,
             connect_request_timeout: DEFAULT_CONNECT_REQUEST_TIMEOUT,
             tls: false,
             tls_cert: None,
