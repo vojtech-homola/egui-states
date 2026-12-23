@@ -10,10 +10,11 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
+use crate::hashing::NoHashSet;
 use crate::server_core::passive::slot::{
     Cursor, Patch, Position, SlotInner, StateSlot, TakeRecord, assert_no_slot_lock, lock_slot,
 };
-use crate::server_core::passive::{TakeControl, Update, share};
+use crate::server_core::passive::{Log, TakeControl, Update, share};
 use crate::server_core::transfer::Messages;
 
 /// The messages of one turn of a passive connection.
@@ -72,6 +73,14 @@ impl<T> Capture<T> {
             full: true,
             front: 0,
             end: 0,
+        }
+    }
+
+    /// Changes on top of the viewer's version.
+    pub fn changes(content: T) -> Self {
+        Self {
+            full: false,
+            ..Self::snapshot(content)
         }
     }
 
@@ -137,13 +146,15 @@ pub(crate) fn take_whole_captured<G, C>(
     Ok(false)
 }
 
-/// Compare live keys with this viewer's own baselines. No deletion history
-/// or global recovery operation is needed. A recreated key has a new base.
+/// Serves the keys that changed since the viewer's version, one per call. A
+/// viewer that cannot follow the log compares all keys with its own baselines,
+/// so no removal is ever lost. A recreated key has a new base.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn take_keyed<G>(
     slot: &StateSlot,
     cursor: &mut Cursor,
     lock: impl FnOnce() -> Option<G>,
+    changes: impl FnOnce(&G) -> &Log<u32>,
     keys: impl FnOnce(&G) -> Vec<u32>,
     version: impl Fn(&G, u32) -> Option<u64>,
     reset: impl FnOnce() -> Result<Messages, ()>,
@@ -169,17 +180,25 @@ pub(crate) fn take_keyed<G>(
         return Ok(!k.pending.is_empty());
     }
     if k.pending.is_empty() {
-        k.pending.extend(
-            k.known
-                .keys()
-                .copied()
-                .filter(|&key| version(&storage, key).is_none()),
-        );
-        k.pending.extend(keys(&storage).into_iter().filter(|&key| {
-            k.known
-                .get(&key)
-                .is_none_or(|pos| Some(pos.seq) != version(&storage, key))
-        }));
+        if let Some(changed) = changes(&storage).after(k.seq) {
+            // Each key once: one that changes all the time would otherwise
+            // take the turns of the others again and again.
+            let mut seen = NoHashSet::default();
+            k.pending
+                .extend(changed.copied().filter(|&key| seen.insert(key)));
+        } else {
+            k.pending.extend(
+                k.known
+                    .keys()
+                    .copied()
+                    .filter(|&key| version(&storage, key).is_none()),
+            );
+            k.pending.extend(keys(&storage).into_iter().filter(|&key| {
+                k.known
+                    .get(&key)
+                    .is_none_or(|pos| Some(pos.seq) != version(&storage, key))
+            }));
+        }
         k.seq = head;
     }
     while let Some(key) = k.pending.pop_front() {
@@ -191,6 +210,10 @@ pub(crate) fn take_keyed<G>(
             out.update(&share(capture(&storage, key, pos)?.content));
             break;
         };
+        // Taken since the change that put it here.
+        if pos.seq == seq {
+            continue;
+        }
         if let Some(patch) = lock_slot(&state.cache)
             .entries
             .get(&key)

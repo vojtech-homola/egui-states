@@ -551,31 +551,44 @@ replacement published directly by a producer can serve any source position.
 An older encoding cannot overwrite a newer publication. A slow viewer
 recovering from storage cannot invalidate another viewer's position.
 
-- Values and small collections use snapshots. Lists and maps larger than
-  256 items or 8 KiB of content track changes by item or key. Crossing
-  either way between representations starts a fresh baseline.
-- Lists and numeric buffers track logical front and end positions. A
-  viewer can discard a prefix and append a suffix in one batch. Structural
-  edits that invalidate those positions require a fresh snapshot.
-- Numeric buffers track modified spans in blocks starting at 256 elements.
-  Blocks grow for large buffers to bound metadata to about 16K entries. Images
-  track rectangles in bands of 32 rows. A viewer that missed multiple
-  versions of a region gets the current block or band. Adjacent spans
-  merge. When the header changes, the client must apply it and the
-  corresponding data in one operation. The server combines replacements
-  into one span or image rectangle, including any gaps. It sends a full
-  buffer if a drain or append would require a second operation. A header
-  change can also travel on its own.
-- Keyed images and buffers compare the live keys and their versions with
-  the viewer's known keys. Each keyed state caches up to 64 MiB of
-  encoded payloads across all viewers. Removing a key needs no tombstone.
-  Recreating a key invalidates its old baseline. A viewer finishes its
-  sweep before starting another, so a hot key cannot monopolize the
-  connection.
+- Values and small collections use snapshots.
+- Lists and maps larger than 256 items or 8 KiB of content log their latest
+  item changes with the version of each. The log is part of the storage and
+  refers to the stored values, so logging copies none. A viewer gets the
+  changes since its version, of which it needs only the last one per map
+  key, and per list item until an insert or a removal moves items. The log
+  takes up to about four times the memory of the collection, but at most 64
+  MiB and 65,536 changes, and drops the oldest ones. A viewer that missed a
+  dropped change, or a replacement of the whole collection, takes a
+  snapshot. That copies references to every item under the read lock, which
+  for large collections delays a writer much longer than a change does.
+- Numeric buffers track logical front and end positions. A viewer can
+  discard a prefix and append a suffix in one batch. Structural edits that
+  invalidate those positions require a fresh snapshot.
+- Numeric buffers also track modified spans in blocks starting at 256
+  elements. Blocks grow for large buffers to bound metadata to about 16K
+  entries. Images track rectangles in bands of 32 rows. A viewer that missed
+  multiple versions of a region gets the current block or band. Adjacent
+  spans merge. When the header changes, the client must apply it and the
+  corresponding data in one operation. The server combines replacements into
+  one span or image rectangle, including any gaps. It sends a full buffer if
+  a drain or append would require a second operation. A header change can
+  also travel on its own.
+- Keyed images and buffers log which keys changed or were removed, up to the
+  number of live keys but at least 64 and at most 65,536. A viewer visits
+  only those, each once. One that missed a dropped entry compares the live
+  keys and their versions with the keys it knows, which also finds the
+  removed ones. Each keyed state caches up to 64 MiB of encoded payloads
+  across all viewers. Recreating a key invalidates its old baseline. A
+  viewer finishes the keys it found before looking for more, so a hot key
+  cannot monopolize the connection.
 - Complete data and image sets can share encoded bytes with the active
-  writer. The hub releases its cached encodings on last disconnect.
-  Per-viewer storage includes cursors, known keys and the current batch.
-  The shared metadata scales with the live state and its modified regions.
+  writer. The hub releases its cached encodings and the logs on last
+  disconnect, and producers log nothing until a viewer joins. A log whose
+  storage is being read or written at that moment stays until the next
+  change of that state, however late that is. Per-viewer storage includes
+  cursors, known keys and the current batch. The shared metadata scales with
+  the live state and its modified regions.
 
 A viewer tries each storage lock without waiting. After one prompt retry,
 continued contention schedules that state for retry after 5 ms. Producers

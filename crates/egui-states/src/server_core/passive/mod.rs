@@ -10,6 +10,11 @@
 //! cached in the state's slot so sibling viewers reuse the same encoded
 //! [`Update`] (`Arc<[(Bytes, bool)]>`) without touching storage or re-encoding.
 //!
+//! What a viewer with an earlier version gets depends on the state. A list, a
+//! map and the keys of a keyed state have a [`Log`] of their latest changes in
+//! their storage. A buffer and an image stamp their regions with versions.
+//! Everything else, and a viewer too far behind, gets the state as it is.
+//!
 //! # Lock order
 //!
 //! ```text
@@ -26,6 +31,7 @@
 //!   worker thread or delays other states.
 
 pub(crate) mod frames;
+pub(crate) mod log;
 pub(crate) mod serve;
 pub(crate) mod slot;
 #[cfg(any(test, feature = "bench"))]
@@ -47,6 +53,7 @@ use crate::server_core::net::sender::SenderData;
 use crate::server_core::signals::{Hold, Outstanding};
 use crate::server_core::transfer::Messages;
 
+pub(crate) use log::{Change, Log};
 pub(crate) use slot::{Cursor, Fallback, Kind, Position, StateSlot, TakeControl};
 pub(crate) use take::{Capture, Turn, take_keyed, take_takes, take_whole_captured};
 
@@ -145,6 +152,12 @@ pub(crate) trait PassiveSync: Send + Sync {
     /// Takes one unit of what `cursor` is owed from `slot` (or storage) and
     /// appends its messages to `out`. Returns whether more units remain.
     fn take(&self, slot: &StateSlot, cursor: &mut Cursor, out: &mut Turn) -> Result<bool, ()>;
+
+    /// Frees what the storage keeps only for viewers, the last of which left.
+    /// Must not wait for the storage lock, which a producer or a reader may
+    /// hold. In that case the next change frees the same, as it finds no
+    /// viewer. Harmless if a viewer has joined since.
+    fn release(&self, _slot: &StateSlot) {}
 }
 
 /// One passive connection's control block.
@@ -403,10 +416,18 @@ impl Hub {
         let len = conns.len();
         self.count.store(len, Ordering::Release);
         then();
+        if len != 0 {
+            return;
+        }
         // Finish cache eviction before a new viewer can be admitted.
-        if len == 0 {
-            for state in self.states() {
-                state.slot.clear_cache();
+        for installed in self.states() {
+            installed.slot.clear_cache();
+        }
+        drop(conns);
+        // A log may take a moment to free, which must not delay `join`.
+        for installed in self.states() {
+            if let Some(state) = installed.state() {
+                state.release(&installed.slot);
             }
         }
     }

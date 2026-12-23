@@ -17,7 +17,7 @@ pub(crate) enum MapHeader {
     End(u64),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum VecHeader {
     All(u64),
     Set(u64),

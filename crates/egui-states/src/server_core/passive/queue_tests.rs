@@ -816,7 +816,7 @@ fn the_encoding_gap_of_take_controls_is_closed_by_the_flag() {
 }
 
 /// Applies a message of a list of one-byte items as a client does.
-fn apply_vec(list: &mut Vec<u8>, message: &[u8]) {
+pub(super) fn apply_vec(list: &mut Vec<u8>, message: &[u8]) {
     use crate::protocol::collections::VecHeader;
     let (header, rest) = postcard::take_from_bytes::<ServerHeader>(message).unwrap();
     let ServerHeader::ValueVec(_, _, header, size) = header else {
@@ -1113,6 +1113,289 @@ fn rolling_lists_and_map_replacements_invalidate_only_incompatible_baselines() {
             assert_eq!(applied.len(), 1024);
         }
     }
+}
+
+/// Applies the messages of a map of two-byte keys and values as a client does.
+pub(super) fn apply_map(map: &mut HashMap<Bytes, Bytes>, frames: &Frames) {
+    use crate::protocol::collections::MapHeader;
+    for (message, _) in frames {
+        let (header, rest) = postcard::take_from_bytes::<ServerHeader>(message).unwrap();
+        let bytes = Bytes::copy_from_slice;
+        match header {
+            ServerHeader::ValueMap(_, _, MapHeader::All(_), _) => {
+                *map = rest
+                    .chunks(4)
+                    .map(|item| (bytes(&item[..2]), bytes(&item[2..])))
+                    .collect();
+            }
+            ServerHeader::ValueMap(_, _, MapHeader::Set, _) => {
+                map.insert(bytes(&rest[..2]), bytes(&rest[2..]));
+            }
+            ServerHeader::ValueMap(_, _, MapHeader::Remove, _) => {
+                map.remove(rest);
+            }
+            _ => panic!("not a whole map message"),
+        }
+    }
+}
+
+/// The states of a server with a list and a map of 1000 items, and a viewer
+/// that has them.
+fn large_collections() -> (States, TestViewer, Vec<u8>, HashMap<Bytes, Bytes>) {
+    let states = States::new();
+    let mut viewer = states.join();
+    let items = (0..1000).map(|i| (two_bytes(i), two_bytes(i))).collect();
+    states.map.set(items).unwrap();
+    let items = (0..1000).map(|i| Bytes::from(vec![i as u8])).collect();
+    states.list.set(items).unwrap();
+    let (mut list, mut map) = (Vec::new(), HashMap::new());
+    for (message, _) in states.take(&mut viewer, LIST).0 {
+        apply_vec(&mut list, &message);
+    }
+    apply_map(&mut map, &states.take(&mut viewer, MAP).0);
+    (states, viewer, list, map)
+}
+
+fn stored_list(states: &States) -> Vec<u8> {
+    states.list.get().iter().map(|item| item[0]).collect()
+}
+
+#[test]
+fn removals_and_inserts_anywhere_reach_a_viewer_as_changes() {
+    let (states, mut viewer, mut list, mut map) = large_collections();
+    for i in 0..20u16 {
+        states
+            .list
+            .insert_item(500usize, Bytes::from(vec![i as u8]))
+            .unwrap();
+        states.list.remove_item(300usize).unwrap();
+        states
+            .map
+            .set_item(two_bytes(2000 + i), two_bytes(i))
+            .unwrap();
+        states.map.remove_item(&two_bytes(100 + i)).unwrap();
+        if i % 5 == 4 {
+            let (out, _) = states.take_turn(&mut viewer, LIST);
+            assert_eq!((out.snapshots, out.messages.len()), (0, 10));
+            for (message, _) in &out.messages {
+                apply_vec(&mut list, message);
+            }
+            assert_eq!(list, stored_list(&states));
+            let (out, _) = states.take_turn(&mut viewer, MAP);
+            assert_eq!((out.snapshots, out.messages.len()), (0, 10));
+            apply_map(&mut map, &out.messages);
+            assert_eq!(map, states.map.get());
+        }
+    }
+}
+
+#[test]
+fn a_viewer_gets_only_the_last_of_repeated_changes() {
+    let (states, mut viewer, mut list, mut map) = large_collections();
+    for i in 0..100u8 {
+        for index in 0..3usize {
+            states
+                .list
+                .set_item_py(index, Bytes::from(vec![i]))
+                .unwrap();
+        }
+        states
+            .map
+            .set_item(two_bytes(1), two_bytes(i.into()))
+            .unwrap();
+        states
+            .map
+            .set_item(two_bytes(5000), two_bytes(i.into()))
+            .unwrap();
+        states.map.remove_item(&two_bytes(5000)).unwrap();
+    }
+    // An item that moves separates the sets before it from the ones after.
+    states.list.remove_item(1usize).unwrap();
+    states
+        .list
+        .set_item_py(1usize, Bytes::from_static(&[7]))
+        .unwrap();
+    states.list.append_item(Bytes::from_static(&[8])).unwrap();
+    states
+        .list
+        .set_item_py(1usize, Bytes::from_static(&[9]))
+        .unwrap();
+    // A set needs the insert it follows.
+    states
+        .list
+        .insert_item(4usize, Bytes::from_static(&[5]))
+        .unwrap();
+    states
+        .list
+        .set_item_py(4usize, Bytes::from_static(&[6]))
+        .unwrap();
+    let (out, _) = states.take_turn(&mut viewer, LIST);
+    assert_eq!((out.snapshots, out.messages.len()), (0, 8));
+    for (message, _) in &out.messages {
+        apply_vec(&mut list, message);
+    }
+    assert_eq!(list, stored_list(&states));
+    let (out, _) = states.take_turn(&mut viewer, MAP);
+    assert_eq!((out.snapshots, out.messages.len()), (0, 2));
+    apply_map(&mut map, &out.messages);
+    assert_eq!(map, states.map.get());
+}
+
+/// A log is bounded, so a viewer that stalls takes the state as it is. One
+/// that keeps up does not notice.
+#[test]
+fn a_stalled_viewer_takes_a_snapshot_while_a_current_one_follows() {
+    let (states, mut stalled, mut list, mut map) = large_collections();
+    let mut current = states.join();
+    states.catch_up(&mut current);
+    for i in 0..2000u16 {
+        states
+            .list
+            .insert_item(500usize, Bytes::from(vec![i as u8]))
+            .unwrap();
+        states.list.remove_item(300usize).unwrap();
+        states
+            .map
+            .set_item(two_bytes(2000 + i), two_bytes(i))
+            .unwrap();
+        states.map.remove_item(&two_bytes(2000 + i)).unwrap();
+        if i % 100 == 0 {
+            for index in [LIST, MAP] {
+                assert_eq!(states.take_turn(&mut current, index).0.snapshots, 0);
+            }
+        }
+    }
+    let (out, _) = states.take_turn(&mut stalled, LIST);
+    assert_eq!((out.snapshots, out.messages.len()), (1, 1));
+    apply_vec(&mut list, &out.messages[0].0);
+    assert_eq!(list, stored_list(&states));
+    let (out, _) = states.take_turn(&mut stalled, MAP);
+    assert_eq!((out.snapshots, out.messages.len()), (1, 1));
+    apply_map(&mut map, &out.messages);
+    assert_eq!(map, states.map.get());
+}
+
+/// A viewer that missed more changes than the log of a keyed state holds finds
+/// every changed and removed key by comparing them all.
+#[test]
+fn a_stalled_viewer_of_keyed_states_misses_no_key() {
+    let states = States::new();
+    for key in 0..100 {
+        states.multi.set(key, u16_slice(&[1]), false).unwrap();
+        states.images.set_image(key, image(1), None, false).unwrap();
+    }
+    let mut viewer = states.join();
+    let mut replicas = [MULTI, IMAGES].map(|index| {
+        let mut replica = HashMap::new();
+        apply_keyed(&mut replica, &states.drain(&mut viewer, index));
+        replica
+    });
+    for key in 0..50 {
+        states.multi.remove_index(key).unwrap();
+        states.images.remove_index(key).unwrap();
+    }
+    for _ in 0..5 {
+        for key in 60..100 {
+            states.multi.set(key, u16_slice(&[2]), false).unwrap();
+            states.images.set_image(key, image(2), None, false).unwrap();
+        }
+    }
+    for (replica, index) in replicas.iter_mut().zip([MULTI, IMAGES]) {
+        let units = states.drain(&mut viewer, index);
+        assert_eq!(units.len(), 90, "50 removals and 40 sets, each once");
+        apply_keyed(replica, &units);
+        let mut expected = HashMap::new();
+        apply_keyed(&mut expected, &states.drain(&mut states.join(), index));
+        assert_eq!(*replica, expected);
+    }
+}
+
+/// Two keys that change after every delivery take one turn each, not the turns
+/// of all the changes they had.
+#[test]
+fn keys_that_change_all_the_time_do_not_delay_the_others() {
+    let states = States::new();
+    let set = |key, value: u16| {
+        states.multi.set(key, u16_slice(&[value]), false).unwrap();
+        let pixels = image(value as u8);
+        states.images.set_image(key, pixels, None, false).unwrap();
+    };
+    (0..3).for_each(|key| set(key, 0));
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
+    for value in 1..=30 {
+        set(0, value);
+        set(1, value);
+    }
+    set(2, 1);
+    for index in [MULTI, IMAGES] {
+        for expected in [0, 1, 2] {
+            let (out, _) = states.take(&mut viewer, index);
+            let key = key_of(&out[0].0).unwrap();
+            assert_eq!(key, expected, "state {index}");
+            set(key, 100);
+        }
+    }
+}
+
+#[test]
+fn the_logs_keep_nothing_alive_once_the_last_viewer_left() {
+    let (states, viewer, ..) = large_collections();
+    let second = states.join();
+    // Values the collections have no longer, only their logs.
+    let change = || {
+        let [listed, mapped] = [1, 2].map(|v| Bytes::from(vec![v, v]));
+        states.list.set_item_py(5usize, listed.clone()).unwrap();
+        states.list.set_item_py(6usize, two_bytes(0)).unwrap();
+        states.list.set_item_py(5usize, two_bytes(0)).unwrap();
+        states.map.set_item(two_bytes(5), mapped.clone()).unwrap();
+        states.map.set_item(two_bytes(6), two_bytes(0)).unwrap();
+        states.map.set_item(two_bytes(5), two_bytes(0)).unwrap();
+        states.multi.set(5, u16_slice(&[1]), false).unwrap();
+        states.images.set_image(5, image(1), None, false).unwrap();
+        [listed, mapped]
+    };
+    let logged = |values: &[Bytes; 2]| {
+        let [list, map] = values.each_ref().map(|value| !value.is_unique());
+        let keys = [states.multi.logged(), states.images.logged()];
+        [list, map, keys[0] > 0, keys[1] > 0]
+    };
+    let values = change();
+    assert_eq!(logged(&values), [true; 4]);
+    states.leave(&viewer);
+    assert_eq!(logged(&values), [true; 4]);
+    states.leave(&second);
+    assert_eq!(logged(&values), [false; 4]);
+    let values = change();
+    assert_eq!(logged(&values), [false; 4], "nobody follows the changes");
+}
+
+/// The hub does not wait for a storage in use to free its log. The next change
+/// does it instead, although the version stays as it is without viewers.
+#[test]
+fn a_log_in_use_as_the_last_viewer_leaves_is_freed_by_the_next_change() {
+    let states = States::new();
+    let change = |value| {
+        states.multi.add(5, u16_slice(&[value]), false).unwrap();
+        let pixels = image(value as u8);
+        states
+            .images
+            .update_image(5, &[0, 0], pixels, None, false, None, false)
+            .unwrap();
+    };
+    let logged = || [states.multi.logged(), states.images.logged()];
+    states.multi.set(5, u16_slice(&[1]), false).unwrap();
+    states.images.set_image(5, image(1), None, false).unwrap();
+    let mut viewer = states.join();
+    states.catch_up(&mut viewer);
+    change(2);
+    assert_eq!(logged(), [1, 1]);
+    states.multi.get(5, |_| {
+        states.images.get_image(5, |_| states.leave(&viewer));
+    });
+    assert_eq!(logged(), [1, 1], "both were in use");
+    change(3);
+    assert_eq!(logged(), [0, 0]);
 }
 
 #[test]

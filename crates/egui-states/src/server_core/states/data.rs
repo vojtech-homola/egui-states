@@ -11,8 +11,8 @@ use crate::server_core::net::sender::MessageSender;
 #[cfg(test)]
 use crate::server_core::passive::GapHook;
 use crate::server_core::passive::{
-    Capture, Cursor, Kind, Mirror, PassiveSync, Position, StateSlot, Turn, active_messages, share,
-    take_keyed, take_whole_captured,
+    Capture, Cursor, Kind, Log, Mirror, PassiveSync, Position, StateSlot, Turn, Update,
+    active_messages, share, take_keyed, take_whole_captured,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
@@ -796,6 +796,42 @@ impl Data {
 // DataMulti --------------------------------------------------
 struct MultiStorage {
     values: NoHashMap<u32, Stored>,
+    /// The latest changed and removed keys, for the viewers.
+    changes: Log<u32>,
+}
+
+impl MultiStorage {
+    /// The buffer of `key`, which a change without a new base is made to.
+    fn value(&mut self, key: u32) -> Result<&mut Stored, CoreError> {
+        self.values.get_mut(&key).ok_or_else(|| missing_key(key))
+    }
+
+    /// Like [`Stored::changed`] for the buffer of `key`, which must exist.
+    fn changed(&mut self, mirror: &Mirror, key: u32, header: bool) -> Option<&mut Revision> {
+        if !mirror.exists() {
+            return None;
+        }
+        let live = self.values.len();
+        let value = self.values.get_mut(&key)?;
+        let previous = value.version();
+        let rev = value.changed(mirror, header)?;
+        self.changes
+            .key_changed(mirror, key, previous, rev.seq, live);
+        Some(rev)
+    }
+
+    /// Notes a set or a removal of `key`, which no viewer can add to.
+    fn replaced(&mut self, mirror: &Mirror, key: u32, set: Option<&Update>, end: usize) {
+        let seq = mirror.replace(Some(key), set, end);
+        if seq == 0 {
+            return;
+        }
+        let live = self.values.len();
+        self.changes.key_changed(mirror, key, 0, seq, live);
+        if let Some(value) = self.values.get_mut(&key) {
+            value.replace_base(seq);
+        }
+    }
 }
 
 fn missing_key(index: u32) -> CoreError {
@@ -858,6 +894,7 @@ impl DataMulti {
             header_type: HeaderType::new("Data", header_type),
             storage: RwLock::new(MultiStorage {
                 values: NoHashMap::default(),
+                changes: Log::default(),
             }),
             scheduler: Scheduler::new(id, sender, connected),
             mirror,
@@ -870,7 +907,7 @@ impl DataMulti {
         let mut w = self.storage.write();
         let removed = w.values.remove(&index).is_some();
         if removed {
-            self.mirror.replace(Some(index), None, 0);
+            w.replaced(&self.mirror, index, None, 0);
         }
         if removed && let Some(generation) = self.scheduler.sendable() {
             drop(w);
@@ -889,7 +926,7 @@ impl DataMulti {
         let mut w = self.storage.write();
         if !w.values.is_empty() {
             w.values.clear();
-            self.mirror.replace(None, None, 0);
+            w.changes.clear(self.mirror.replace(None, None, 0));
             if let Some(generation) = self.scheduler.sendable() {
                 drop(w);
                 let message = MultiDataHeader::Reset
@@ -942,8 +979,7 @@ impl DataMulti {
                 }
             }
             if tracked {
-                let seq = self.mirror.replace(Some(index), shared.as_ref(), elements);
-                w.values.get_mut(&index).unwrap().replace_base(seq);
+                w.replaced(&self.mirror, index, shared.as_ref(), elements);
             }
             self.scheduler.sendable()
         };
@@ -967,11 +1003,11 @@ impl DataMulti {
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
-            let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+            let value = w.value(index)?;
             value.bytes.extend_from_slice(slice);
             value.count += elements;
             value.store_header(header);
-            value.changed(&self.mirror, header.is_some());
+            w.changed(&self.mirror, index, header.is_some());
             self.scheduler.sendable()
         };
         let Some(generation) = generation else {
@@ -1006,7 +1042,7 @@ impl DataMulti {
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
-            let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+            let value = w.value(index)?;
             if data_index
                 .checked_add(elements)
                 .is_none_or(|end| end > value.count)
@@ -1020,7 +1056,7 @@ impl DataMulti {
             value.bytes[byte_index..byte_index + slice.len()].copy_from_slice(slice);
             value.store_header(header);
             let total = value.count;
-            if let Some(rev) = value.changed(&self.mirror, header.is_some()) {
+            if let Some(rev) = w.changed(&self.mirror, index, header.is_some()) {
                 rev.replace(data_index, elements, total);
             }
             self.scheduler.sendable()
@@ -1060,7 +1096,7 @@ impl DataMulti {
         let lock = self.scheduler.lock(index);
         let generation = {
             let mut w = self.storage.write();
-            let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+            let value = w.value(index)?;
             if data_index
                 .checked_add(size)
                 .is_none_or(|end| end > value.count)
@@ -1076,7 +1112,7 @@ impl DataMulti {
                 .drain(byte_index..byte_index + size * self.item_size);
             value.count -= size;
             value.store_header(header);
-            if let Some(rev) = value.changed(&self.mirror, header.is_some()) {
+            if let Some(rev) = w.changed(&self.mirror, index, header.is_some()) {
                 rev.remove(data_index, size);
             }
             self.scheduler.sendable()
@@ -1101,11 +1137,11 @@ impl DataMulti {
         let header = self.header_type.check(&self.name, header)?;
         let lock = self.scheduler.lock(index);
         let mut w = self.storage.write();
-        let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
+        let value = w.value(index)?;
         value.bytes.clear();
         value.count = 0;
         value.store_header(header);
-        value.replace_base(self.mirror.replace(Some(index), None, 0));
+        w.replaced(&self.mirror, index, None, 0);
 
         // Not acknowledged by the client: queued at once.
         if let Some(generation) = self.scheduler.sendable() {
@@ -1126,9 +1162,8 @@ impl DataMulti {
         self.header_type.check(&self.name, Some(header))?;
         let lock = self.scheduler.lock(index);
         let mut w = self.storage.write();
-        let value = w.values.get_mut(&index).ok_or_else(|| missing_key(index))?;
-        value.store_header(Some(header));
-        value.changed(&self.mirror, true);
+        w.value(index)?.store_header(Some(header));
+        w.changed(&self.mirror, index, true);
 
         if let Some(generation) = self.scheduler.sendable()
             && let Some(bytes) = self.header_type.bytes(header)
@@ -1156,6 +1191,12 @@ impl DataMulti {
 
     pub(crate) fn contains(&self, key: u32) -> bool {
         self.storage.read().values.contains_key(&key)
+    }
+
+    /// The changed keys kept for the viewers.
+    #[cfg(test)]
+    pub(crate) fn logged(&self) -> usize {
+        self.storage.read().changes.len()
     }
 
     pub(crate) fn indices(&self) -> Vec<u32> {
@@ -1236,6 +1277,7 @@ impl PassiveSync for DataMulti {
             slot,
             cursor,
             || self.storage.try_read(),
+            |w| &w.changes,
             |w| w.values.keys().copied().collect(),
             |w, k| w.values.get(&k).map(Stored::version),
             || self.reset_messages(),
@@ -1251,6 +1293,12 @@ impl PassiveSync for DataMulti {
             },
             out,
         )
+    }
+
+    fn release(&self, slot: &StateSlot) {
+        if let Some(mut w) = self.storage.try_write() {
+            w.changes.clear(slot.seq());
+        }
     }
 }
 

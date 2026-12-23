@@ -13,7 +13,7 @@ use crate::protocol::image::{
 use crate::server_core::error::CoreError;
 use crate::server_core::net::sender::MessageSender;
 use crate::server_core::passive::{
-    Capture, Cursor, Kind, Mirror, PassiveSync, StateSlot, Turn, active_messages, take_keyed,
+    Capture, Cursor, Kind, Log, Mirror, PassiveSync, StateSlot, Turn, active_messages, take_keyed,
 };
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::states::header::{HeaderType, WireHeader};
@@ -27,6 +27,8 @@ use crate::server_core::transfer::Messages;
 
 struct ImageMultiInner {
     images: NoHashMap<u32, StoredImage>,
+    /// The latest changed and removed indices, for the viewers.
+    changes: Log<u32>,
 }
 
 pub(crate) struct ImageMulti {
@@ -64,6 +66,7 @@ impl ImageMulti {
             name,
             inner: RwLock::new(ImageMultiInner {
                 images: NoHashMap::default(),
+                changes: Log::default(),
             }),
             header_type: HeaderType::new("ImageMulti", header_type),
             transfer: Scheduler::new(id, sender, connected),
@@ -77,6 +80,12 @@ impl ImageMulti {
 
     pub(crate) fn contains(&self, index: u32) -> bool {
         self.inner.read().images.contains_key(&index)
+    }
+
+    /// The changed indices kept for the viewers.
+    #[cfg(test)]
+    pub(crate) fn logged(&self) -> usize {
+        self.inner.read().changes.len()
     }
 
     pub(crate) fn indices(&self) -> Vec<u32> {
@@ -141,7 +150,9 @@ impl ImageMulti {
         let (shared, to_send) = shared_set(wants, to_send);
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        let stored = match inner.images.entry(index) {
+        let ImageMultiInner { images, changes } = &mut *inner;
+        let live = images.len();
+        let stored = match images.entry(index) {
             hash_map::Entry::Occupied(entry) => entry.into_mut(),
             hash_map::Entry::Vacant(entry) => {
                 self.require_header(index, header)?;
@@ -150,7 +161,9 @@ impl ImageMulti {
         };
         stored.set(&image);
         stored.store_header(header);
-        stored.replace_base(self.mirror.replace(Some(index), shared.as_ref(), 0));
+        let seq = self.mirror.replace(Some(index), shared.as_ref(), 0);
+        stored.replace_base(seq);
+        changes.key_changed(&self.mirror, index, 0, seq, live);
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
@@ -200,7 +213,9 @@ impl ImageMulti {
         let (shared, to_send) = shared_set(wants, to_send);
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        let stored = match inner.images.entry(index) {
+        let ImageMultiInner { images, changes } = &mut *inner;
+        let live = images.len();
+        let stored = match images.entry(index) {
             hash_map::Entry::Occupied(entry) => entry.into_mut(),
             hash_map::Entry::Vacant(entry) => {
                 self.require_header(index, header)?;
@@ -209,7 +224,9 @@ impl ImageMulti {
         };
         stored.fill(size, fill);
         stored.store_header(header);
-        stored.replace_base(self.mirror.replace(Some(index), shared.as_ref(), 0));
+        let seq = self.mirror.replace(Some(index), shared.as_ref(), 0);
+        stored.replace_base(seq);
+        changes.key_changed(&self.mirror, index, 0, seq, live);
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
@@ -261,8 +278,9 @@ impl ImageMulti {
         };
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        let stored = inner
-            .images
+        let ImageMultiInner { images, changes } = &mut *inner;
+        let live = images.len();
+        let stored = images
             .get_mut(&index)
             .ok_or_else(|| CoreError::from("ImageMulti index not found."))?;
         if !stored.contains(origin, image.size) {
@@ -271,7 +289,9 @@ impl ImageMulti {
         // Widens the stored image first when the update has more channels.
         stored.update(&image, origin);
         stored.store_header(header);
-        stored.changed_pixels(self.mirror.changed(), *origin, image.size, header.is_some());
+        let (previous, seq) = (stored.version(), self.mirror.changed());
+        stored.changed_pixels(seq, *origin, image.size, header.is_some());
+        changes.key_changed(&self.mirror, index, previous, seq, live);
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
@@ -311,12 +331,15 @@ impl ImageMulti {
         };
         let lock = self.transfer.lock(index);
         let mut inner = self.inner.write();
-        let stored = inner
-            .images
+        let ImageMultiInner { images, changes } = &mut *inner;
+        let live = images.len();
+        let stored = images
             .get_mut(&index)
             .ok_or_else(|| CoreError::from("ImageMulti index not found."))?;
         stored.store_header(Some(header));
-        stored.changed_header(self.mirror.changed());
+        let (previous, seq) = (stored.version(), self.mirror.changed());
+        stored.changed_header(seq);
+        changes.key_changed(&self.mirror, index, previous, seq, live);
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
@@ -331,7 +354,9 @@ impl ImageMulti {
         if inner.images.remove(&index).is_none() {
             return Ok(());
         }
-        self.mirror.replace(Some(index), None, 0);
+        let seq = self.mirror.replace(Some(index), None, 0);
+        let live = inner.images.len();
+        inner.changes.key_changed(&self.mirror, index, 0, seq, live);
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
@@ -350,7 +375,7 @@ impl ImageMulti {
             return Ok(());
         }
         inner.images.clear();
-        self.mirror.replace(None, None, 0);
+        inner.changes.clear(self.mirror.replace(None, None, 0));
         let Some(generation) = self.transfer.sendable() else {
             return Ok(());
         };
@@ -392,6 +417,7 @@ impl PassiveSync for ImageMulti {
             slot,
             cursor,
             || self.inner.try_read(),
+            |inner| &inner.changes,
             |inner| {
                 let mut keys = inner.images.keys().copied().collect::<Vec<_>>();
                 keys.sort_unstable();
@@ -419,6 +445,12 @@ impl PassiveSync for ImageMulti {
             },
             out,
         )
+    }
+
+    fn release(&self, slot: &StateSlot) {
+        if let Some(mut inner) = self.inner.try_write() {
+            inner.changes.clear(slot.seq());
+        }
     }
 }
 

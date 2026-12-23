@@ -1,5 +1,6 @@
 //! State versions, immutable encodings and private progress for each viewer.
-//! Only event streams retain a queue. Persistent state is read from storage.
+//! Only event streams retain a queue here. Persistent state is read from
+//! storage, which may keep a [`Log`](super::Log) of its latest changes.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -24,8 +25,8 @@ pub(crate) enum Kind {
     Takes,
 }
 
-/// A position refers to a complete version. For a rolling vector or buffer,
-/// the surviving elements have logical indices in `front..end`.
+/// A position refers to a complete version. For a numeric buffer, which can
+/// roll, the surviving elements have logical indices in `front..end`.
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) struct Position {
     pub seq: u64,

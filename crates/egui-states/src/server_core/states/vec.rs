@@ -4,11 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 
+use crate::hashing::NoHashMap;
 use crate::protocol::collections::{VecHeader, serialize_replacement};
 use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
 use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::log::{collection_limit, entry_cost};
 use crate::server_core::passive::{
-    Capture, Cursor, Kind, Mirror, PassiveSync, Position, StateSlot, Turn, take_whole_captured,
+    Capture, Change, Cursor, Kind, Log, Mirror, PassiveSync, Position, StateSlot, Turn,
+    take_whole_captured,
 };
 use crate::server_core::server::SyncTrait;
 
@@ -61,81 +64,69 @@ fn from_end(index: isize, len: usize) -> Option<usize> {
 #[derive(Default)]
 struct List {
     values: Vec<Bytes>,
+    /// Bytes of all values, kept only for a server that admits viewers.
     bytes: usize,
-    base: u64,
-    front: usize,
-    versions: std::collections::VecDeque<u64>,
+    log: Log<ListChange>,
 }
 
-enum ListChange {
+/// A change of one item, with the new value when there is one.
+#[derive(Clone)]
+struct ListChange(VecHeader, Bytes);
+
+impl Change for ListChange {
+    fn cost(&self) -> usize {
+        entry_cost(&[&self.1])
+    }
+
+    fn replaces(&self, previous: &Self) -> bool {
+        matches!((self.0, previous.0), (VecHeader::Set(a), VecHeader::Set(b)) if a == b)
+    }
+}
+
+/// What a viewer needs to get the current list.
+enum ListUpdate {
     All(Vec<Bytes>),
-    Items {
-        remove: usize,
-        append: Vec<Bytes>,
-        edits: Vec<(usize, Bytes)>,
-    },
+    Changes(Vec<ListChange>),
 }
 
 impl List {
-    /// Small lists are cheaper to snapshot. Changing representation invalidates
-    /// every earlier baseline, including edits made before this same append.
-    fn track(&mut self, seq: u64, reset: bool) {
-        let large = self.values.len() > 256 || self.bytes > 8192;
-        if reset || self.front > isize::MAX as usize || large == self.versions.is_empty() {
-            self.base = seq;
-            self.front = 0;
-            self.versions.clear();
+    /// Tells the viewers of a change of one item. Called under the write lock,
+    /// once `bytes` includes the change.
+    fn changed(&mut self, mirror: &Mirror, header: VecHeader, value: &Bytes) {
+        let seq = mirror.changed();
+        // A small list costs no more than its changes.
+        if mirror.wants_encoding() && (self.values.len() > 256 || self.bytes > 8192) {
+            let limit = collection_limit(self.bytes, self.values.len());
+            self.log.push(seq, ListChange(header, value.clone()), limit);
+        } else {
+            self.log.clear(seq);
         }
-        self.versions
-            .resize(if large { self.values.len() } else { 0 }, 0);
     }
 
-    fn capture(&self, pos: Position) -> Capture<ListChange> {
-        let front = self.front;
-        let end = front + self.values.len();
-        let snapshot = || Capture {
-            full: true,
-            front,
-            end,
-            content: ListChange::All(self.values.clone()),
-        };
-        if pos.seq == 0
-            || pos.seq < self.base
-            || self.versions.is_empty()
-            || pos.front > front
-            || pos.end <= front
-            || pos.end > end
-        {
-            return snapshot();
-        }
-        let remove = front - pos.front;
-        let kept = pos.end - front;
-        let mut cost = (remove + (end - pos.end)) * 16;
-        cost += self.values[kept..].iter().map(Bytes::len).sum::<usize>();
-        let mut edits = Vec::new();
-        for (i, &version) in self.versions.iter().take(kept).enumerate() {
-            if version > pos.seq {
-                cost += 16 + self.values[i].len();
-                if cost >= self.bytes {
-                    return snapshot();
-                }
-                edits.push((i, self.values[i].clone()));
-            }
-        }
-        if cost >= self.bytes || remove > 512 {
-            return snapshot();
-        }
-        Capture {
-            full: false,
-            front,
-            end,
-            content: ListChange::Items {
-                remove,
-                append: self.values[kept..].to_vec(),
-                edits,
-            },
+    fn capture(&self, pos: Position) -> Capture<ListUpdate> {
+        match self.log.after(pos.seq) {
+            Some(changes) => Capture::changes(ListUpdate::Changes(changes.cloned().collect())),
+            None => Capture::snapshot(ListUpdate::All(self.values.clone())),
         }
     }
+}
+
+/// Drops the values that a later set overwrites before the item moves.
+fn without_overwritten(changes: Vec<ListChange>) -> Vec<ListChange> {
+    // The run of changes that move no item in which an index was last set.
+    let mut set = NoHashMap::default();
+    let mut run = 0;
+    let mut kept = Vec::with_capacity(changes.len());
+    for change in changes.into_iter().rev() {
+        match change.0 {
+            VecHeader::Set(index) if set.insert(index, run) == Some(run) => continue,
+            VecHeader::Set(_) | VecHeader::Add => {}
+            _ => run += 1,
+        }
+        kept.push(change);
+    }
+    kept.reverse();
+    kept
 }
 
 pub(crate) struct ValueList {
@@ -214,7 +205,7 @@ impl ValueList {
         w.values = list;
         if self.mirror.exists() {
             w.bytes = w.values.iter().map(Bytes::len).sum();
-            w.track(self.mirror.changed(), true);
+            w.log.clear(self.mirror.changed());
         }
         Ok(())
     }
@@ -244,15 +235,8 @@ impl ValueList {
         }
 
         if self.mirror.exists() {
-            let seq = self.mirror.changed();
-            let previous = w.values[idx].len();
-            if previous != value.len() {
-                w.bytes = w.bytes - previous + value.len();
-                w.track(seq, false);
-            }
-            if let Some(tag) = w.versions.get_mut(idx) {
-                *tag = seq;
-            }
+            w.bytes = w.bytes - w.values[idx].len() + value.len();
+            w.changed(&self.mirror, VecHeader::Set(idx as u64), &value);
         }
         w.values[idx] = value;
         Ok(())
@@ -278,11 +262,8 @@ impl ValueList {
         let value = w.values.remove(idx);
         if self.mirror.exists() {
             w.bytes -= value.len();
-            if idx == 0 {
-                w.front += 1;
-                w.versions.pop_front();
-            }
-            w.track(self.mirror.changed(), idx != 0);
+            let header = VecHeader::Remove(idx as u64);
+            w.changed(&self.mirror, header, &Bytes::new());
         }
 
         if self.connected.load(Ordering::Acquire) {
@@ -314,12 +295,11 @@ impl ValueList {
             message.extend_from_slice(&value);
             self.sender.send(message);
         }
-        w.values.insert(idx, value);
         if self.mirror.exists() {
-            w.bytes += w.values[idx].len();
-            let middle = idx + 1 != w.values.len();
-            w.track(self.mirror.changed(), middle);
+            w.bytes += value.len();
+            w.changed(&self.mirror, VecHeader::Insert(idx as u64), &value);
         }
+        w.values.insert(idx, value);
         Ok(())
     }
 
@@ -334,11 +314,11 @@ impl ValueList {
             message.extend_from_slice(&value);
             self.sender.send(message);
         }
-        w.values.push(value);
         if self.mirror.exists() {
-            w.bytes += w.values.last().unwrap().len();
-            w.track(self.mirror.changed(), false);
+            w.bytes += value.len();
+            w.changed(&self.mirror, VecHeader::Add, &value);
         }
+        w.values.push(value);
         Ok(())
     }
 }
@@ -353,46 +333,33 @@ impl PassiveSync for ValueList {
             cursor,
             || self.list.try_read(),
             |r, pos| Ok(r.capture(pos)),
-            |change| {
-                let mut messages = Vec::new();
-                match change {
-                    ListChange::All(values) => {
-                        for message in self.serialize_all(&values).map_err(|_| ())? {
-                            messages.push((message.into(), false));
-                        }
-                    }
-                    ListChange::Items {
-                        remove,
-                        append,
-                        edits,
-                    } => {
-                        let mut emit = |kind, bytes: &[u8]| -> Result<(), ()> {
-                            let header = ServerHeader::ValueVec(
-                                self.id,
-                                self.type_id,
-                                kind,
-                                bytes.len() as u32,
-                            );
-                            let mut message = serialize::<_, 32>(&header)?;
-                            message.extend_from_slice(bytes);
-                            messages.push((message.into(), false));
-                            Ok(())
-                        };
-                        for _ in 0..remove {
-                            emit(VecHeader::Remove(0), &[])?;
-                        }
-                        for value in append {
-                            emit(VecHeader::Add, &value)?;
-                        }
-                        for (i, value) in edits {
-                            emit(VecHeader::Set(i as u64), &value)?;
-                        }
-                    }
-                }
-                Ok(messages)
+            |update| match update {
+                ListUpdate::All(values) => Ok(self
+                    .serialize_all(&values)
+                    .map_err(|_| ())?
+                    .into_iter()
+                    .map(|message| (message.into(), false))
+                    .collect()),
+                ListUpdate::Changes(changes) => without_overwritten(changes)
+                    .into_iter()
+                    .map(|ListChange(header, value)| {
+                        let size = value.len() as u32;
+                        let header = ServerHeader::ValueVec(self.id, self.type_id, header, size);
+                        let mut message: FastVec<32> = serialize(&header)?;
+                        message.extend_from_slice(&value);
+                        Ok((message.into(), false))
+                    })
+                    .collect(),
             },
             out,
         )
+    }
+
+    fn release(&self, slot: &StateSlot) {
+        let list = self.list.try_write();
+        let log = list.map(|mut list| list.log.retire(slot.seq()));
+        // Freed without the lock.
+        drop(log);
     }
 }
 

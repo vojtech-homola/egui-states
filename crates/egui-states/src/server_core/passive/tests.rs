@@ -247,6 +247,10 @@ fn image(value: u8) -> ImageData<'static> {
     ImageData::packed(pixels, [2, 2], ImageType::Gray)
 }
 
+fn two_bytes(value: u16) -> Bytes {
+    Bytes::copy_from_slice(&value.to_le_bytes())
+}
+
 /// The bytes of every message of `units`.
 fn bytes(units: &[Frames]) -> Vec<Vec<u8>> {
     units
@@ -560,7 +564,7 @@ fn producers_never_wait_for_hub_conns_or_snapshot_cache() {
 }
 
 /// A change of one key delivers only that key; a removed key is sent as its
-/// removal.
+/// removal. They come in the order they changed.
 #[test]
 fn keyed_states_flag_only_the_changed_key() {
     let states = States::new();
@@ -584,11 +588,11 @@ fn keyed_states_flag_only_the_changed_key() {
     let units = states.drain(&mut viewer, MULTI);
     assert_eq!(units.len(), 2);
     assert!(matches!(
-        header(&units[1][0].0),
+        header(&units[0][0].0),
         ServerHeader::MultiData(18, MultiDataHeader::Modify(2, _))
     ));
     assert!(matches!(
-        header(&units[0][0].0),
+        header(&units[1][0].0),
         ServerHeader::MultiData(18, MultiDataHeader::Remove(3))
     ));
     let units = states.drain(&mut viewer, IMAGES);
@@ -816,6 +820,8 @@ enum Applied {
     Whole(Vec<Vec<u8>>),
     Keyed(HashMap<u32, Vec<u8>>),
     Data(Vec<u8>),
+    List(Vec<u8>),
+    Map(HashMap<Bytes, Bytes>),
 }
 
 /// Applies the elements of a small `Data` message as a client does: a set
@@ -854,7 +860,25 @@ pub(super) fn apply_data(data: &mut Vec<u8>, message: &[u8]) {
 
 /// Applies one unit of `index` to `applied`.
 fn apply(applied: &mut Applied, index: usize, unit: &Frames) {
-    if index == DATA {
+    if index == LIST {
+        if !matches!(applied, Applied::List(_)) {
+            *applied = Applied::List(Vec::new());
+        }
+        let Applied::List(list) = applied else {
+            unreachable!()
+        };
+        for (message, _) in unit {
+            queues::apply_vec(list, message);
+        }
+    } else if index == MAP {
+        if !matches!(applied, Applied::Map(_)) {
+            *applied = Applied::Map(HashMap::new());
+        }
+        let Applied::Map(map) = applied else {
+            unreachable!()
+        };
+        queues::apply_map(map, unit);
+    } else if index == DATA {
         if !matches!(applied, Applied::Data(_)) {
             *applied = Applied::Data(Vec::new());
         }
@@ -877,10 +901,10 @@ fn apply(applied: &mut Applied, index: usize, unit: &Frames) {
     }
 }
 
-/// Producers change Data, Image, ImageMulti and Value from eight threads while
-/// passive connections join, take what they are owed and leave in a loop.
-/// Nothing deadlocks, and every connection that stays ends with what the server
-/// holds.
+/// Producers change Data, DataMulti, Image, ImageMulti, Value, a list and a map
+/// from eight threads while passive connections join, take what they are owed
+/// and leave in a loop. Nothing deadlocks, and every connection that stays ends
+/// with what the server holds.
 #[test]
 fn producers_and_passives_never_deadlock_and_passives_converge() {
     let (done, finished) = std::sync::mpsc::channel();
@@ -897,8 +921,35 @@ fn producers_and_passives_never_deadlock_and_passives_converge() {
     }
 }
 
+/// Changes one item of the list and one of the map, which stay large enough to
+/// be followed by their changes. Another thread may remove an item first.
+fn change_collections(states: &States, random: &mut Random) {
+    let value = |random: &mut Random| Bytes::from(vec![random.next(250) as u8]);
+    let len = states.list.len();
+    let index = random.next(len as u64) as usize;
+    let _ = match random.next(6) {
+        0 if len < 900 => states.list.insert_item(index, value(random)),
+        1 if len < 900 => states.list.append_item(value(random)),
+        2 | 3 if len > 600 => {
+            let removed = states.list.remove_item(index);
+            removed.map(drop).map_err(Into::into)
+        }
+        _ => states.list.set_item_py(index, value(random)),
+    };
+    let key = two_bytes(random.next(900) as u16);
+    if random.next(3) == 0 && states.map.len() > 600 {
+        let _ = states.map.remove_item(&key);
+    } else {
+        let _ = states.map.set_item(key, two_bytes(random.next(250) as u16));
+    }
+}
+
 fn stress() {
     let states = Arc::new(States::new());
+    let items = (0..700).map(|i| Bytes::from(vec![i as u8])).collect();
+    states.list.set(items).unwrap();
+    let items = (0..700).map(|i| (two_bytes(i), two_bytes(i))).collect();
+    states.map.set(items).unwrap();
     let running = Arc::new(AtomicBool::new(true));
     let mut producers = Vec::new();
     for thread in 0..8u64 {
@@ -911,6 +962,12 @@ fn stress() {
                     0 => {
                         let _ = states.data.set(u16_slice(&[v.into(), 1]), false);
                         let _ = states.data.add(u16_slice(&[v.into()]), false);
+                        let key = random.next(100) as u32;
+                        if random.next(4) == 0 {
+                            let _ = states.multi.remove_index(key);
+                        } else {
+                            let _ = states.multi.set(key, u16_slice(&[v.into()]), false);
+                        }
                     }
                     1 => {
                         let _ = states.image.set_image(image(v), None, false);
@@ -935,22 +992,22 @@ fn stress() {
                     }
                     _ => {
                         let _ = states.value.set(Bytes::from(vec![v]), false);
+                        change_collections(&states, &mut random);
                     }
                 }
             }
         }));
     }
 
-    let indices = [VALUE, IMAGE, IMAGES, DATA];
+    let indices = [VALUE, IMAGE, IMAGES, DATA, MULTI, LIST, MAP];
     let mut passives = Vec::new();
     for thread in 0..3u64 {
         let (states, running) = (states.clone(), running.clone());
         passives.push(std::thread::spawn(move || {
             let mut random = Random(0x1234_5678 ^ (thread + 1));
-            let mut kept = None;
-            while running.load(Ordering::Acquire) {
+            loop {
                 let mut viewer = states.join();
-                let mut applied: [Applied; 4] = Default::default();
+                let mut applied: [Applied; 7] = Default::default();
                 let turns = random.next(50) + 1;
                 for _ in 0..turns {
                     for (slot_idx, &index) in indices.iter().enumerate() {
@@ -962,13 +1019,11 @@ fn stress() {
                         }
                     }
                 }
-                if random.next(3) == 0 || !running.load(Ordering::Acquire) {
-                    kept = Some((viewer, applied));
-                    break;
+                if !running.load(Ordering::Acquire) {
+                    break (viewer, applied);
                 }
                 states.leave(&viewer);
             }
-            kept
         }));
     }
 
@@ -979,9 +1034,7 @@ fn stress() {
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     for passive in passives {
-        let Some((mut viewer, mut applied)) = passive.join().unwrap() else {
-            continue;
-        };
+        let (mut viewer, mut applied) = passive.join().unwrap();
         // The connection takes what it is still owed, as its task would.
         for (slot_idx, &index) in indices.iter().enumerate() {
             while viewer.is_dirty(&states, index) {
@@ -1253,3 +1306,6 @@ fn sender_data_stays_compact() {
 
 #[path = "queue_tests.rs"]
 mod queues;
+
+#[path = "model_tests.rs"]
+mod model;

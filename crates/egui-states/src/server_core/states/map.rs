@@ -8,55 +8,79 @@ use bytes::Bytes;
 use crate::protocol::collections::{MapHeader, serialize_replacement};
 use crate::protocol::{FastVec, ServerHeader, check_value_size, serialize};
 use crate::server_core::net::sender::MessageSender;
+use crate::server_core::passive::log::{collection_limit, entry_cost};
 use crate::server_core::passive::{
-    Capture, Cursor, Kind, Mirror, PassiveSync, Position, StateSlot, Turn, take_whole_captured,
+    Capture, Change, Cursor, Kind, Log, Mirror, PassiveSync, Position, StateSlot, Turn,
+    take_whole_captured,
 };
 use crate::server_core::server::SyncTrait;
 
 #[derive(Default)]
 struct Map {
     values: HashMap<Bytes, Bytes>,
+    /// Bytes of all keys and values, kept only for a server that admits
+    /// viewers.
     bytes: usize,
-    base: u64,
-    // At most one version per live key. Removing keys starts a fresh base.
-    versions: HashMap<Bytes, u64>,
+    log: Log<MapChange>,
 }
 
-enum MapChange {
+/// A key with its new value, `None` when it was removed.
+#[derive(Clone)]
+struct MapChange(Bytes, Option<Bytes>);
+
+impl Change for MapChange {
+    fn cost(&self) -> usize {
+        match &self.1 {
+            Some(value) => entry_cost(&[&self.0, value]),
+            None => entry_cost(&[&self.0]),
+        }
+    }
+
+    fn replaces(&self, previous: &Self) -> bool {
+        self.0 == previous.0
+    }
+}
+
+/// What a viewer needs to get the current map.
+enum MapUpdate {
     All(HashMap<Bytes, Bytes>),
-    Items(Vec<(Bytes, Bytes)>),
+    Changes(Vec<MapChange>),
 }
 
 impl Map {
-    fn large(&self) -> bool {
-        self.values.len() > 256 || self.bytes > 8192
+    /// Whether to log a change: a viewer is there, and the map is not so small
+    /// that it costs no more than its changes.
+    fn logs(&self, mirror: &Mirror) -> bool {
+        mirror.wants_encoding() && (self.values.len() > 256 || self.bytes > 8192)
     }
 
-    fn capture(&self, pos: Position) -> Capture<MapChange> {
-        if pos.seq != 0 && pos.seq >= self.base && self.large() {
-            let mut cost = 0;
-            let mut items = Vec::new();
-            for (key, &seq) in &self.versions {
-                if seq > pos.seq {
-                    let value = &self.values[key];
-                    cost += 16 + key.len() + value.len();
-                    if cost >= self.bytes {
-                        break;
-                    }
-                    items.push((key.clone(), value.clone()));
-                }
+    /// Tells the viewers of a change of one key, `None` when it is not logged.
+    /// Called under the write lock, once `bytes` includes the change.
+    fn changed(&mut self, mirror: &Mirror, change: Option<MapChange>) {
+        let seq = mirror.changed();
+        match change {
+            Some(change) => {
+                let limit = collection_limit(self.bytes, self.values.len());
+                self.log.push(seq, change, limit);
             }
-            if cost < self.bytes {
-                return Capture {
-                    full: false,
-                    front: 0,
-                    end: 0,
-                    content: MapChange::Items(items),
-                };
-            }
+            None => self.log.clear(seq),
         }
-        Capture::snapshot(MapChange::All(self.values.clone()))
     }
+
+    fn capture(&self, pos: Position) -> Capture<MapUpdate> {
+        match self.log.after(pos.seq) {
+            Some(changes) => Capture::changes(MapUpdate::Changes(changes.cloned().collect())),
+            None => Capture::snapshot(MapUpdate::All(self.values.clone())),
+        }
+    }
+}
+
+/// The last change of each key, the only one that counts.
+fn latest(changes: Vec<MapChange>) -> HashMap<Bytes, Option<Bytes>> {
+    changes
+        .into_iter()
+        .map(|MapChange(key, value)| (key, value))
+        .collect()
 }
 
 pub(crate) struct ValueMap {
@@ -127,8 +151,7 @@ impl ValueMap {
         w.values = map;
         if self.mirror.exists() {
             w.bytes = w.values.iter().map(|(k, v)| k.len() + v.len()).sum();
-            w.versions = HashMap::new();
-            w.base = self.mirror.changed();
+            w.log.clear(self.mirror.changed());
         }
         Ok(())
     }
@@ -156,20 +179,15 @@ impl ValueMap {
         }
 
         if self.mirror.exists() {
-            let seq = self.mirror.changed();
-            let large = w.large();
-            let (klen, vlen) = (key.len(), value.len());
-            let old = w.values.insert(key.clone(), value);
-            w.bytes += klen + vlen;
-            if let Some(old) = old {
-                w.bytes -= klen + old.len();
+            let change = w
+                .logs(&self.mirror)
+                .then(|| MapChange(key.clone(), Some(value.clone())));
+            let key_len = key.len();
+            w.bytes += key_len + value.len();
+            if let Some(old) = w.values.insert(key, value) {
+                w.bytes -= key_len + old.len();
             }
-            if large != w.large() {
-                w.versions = HashMap::new();
-                w.base = seq;
-            } else if large {
-                w.versions.insert(key, seq);
-            }
+            w.changed(&self.mirror, change);
         } else {
             w.values.insert(key, value);
         }
@@ -197,8 +215,8 @@ impl ValueMap {
 
         if self.mirror.exists() {
             w.bytes -= key.len() + old.len();
-            w.base = self.mirror.changed();
-            w.versions.clear();
+            let change = w.logs(&self.mirror).then(|| MapChange(key.clone(), None));
+            w.changed(&self.mirror, change);
         }
         drop(w);
         Ok(Some(old))
@@ -219,33 +237,38 @@ impl PassiveSync for ValueMap {
             cursor,
             || self.map.try_read(),
             |r, pos| Ok(r.capture(pos)),
-            |change| {
-                let mut messages = Vec::new();
-                match change {
-                    MapChange::All(values) => {
-                        for message in self.serialize_all(&values).map_err(|_| ())? {
-                            messages.push((message.into(), false));
-                        }
-                    }
-                    MapChange::Items(items) => {
-                        for (key, value) in items {
-                            let header = ServerHeader::ValueMap(
-                                self.id,
-                                self.type_id,
-                                MapHeader::Set,
-                                (key.len() + value.len()) as u32,
-                            );
-                            let mut message = serialize::<_, 32>(&header)?;
-                            message.extend_from_slice(&key);
-                            message.extend_from_slice(&value);
-                            messages.push((message.into(), false));
-                        }
-                    }
-                }
-                Ok(messages)
+            |update| match update {
+                MapUpdate::All(values) => Ok(self
+                    .serialize_all(&values)
+                    .map_err(|_| ())?
+                    .into_iter()
+                    .map(|message| (message.into(), false))
+                    .collect()),
+                MapUpdate::Changes(changes) => latest(changes)
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let (kind, value) = match value {
+                            Some(value) => (MapHeader::Set, value),
+                            None => (MapHeader::Remove, Bytes::new()),
+                        };
+                        let size = (key.len() + value.len()) as u32;
+                        let header = ServerHeader::ValueMap(self.id, self.type_id, kind, size);
+                        let mut message: FastVec<32> = serialize(&header)?;
+                        message.extend_from_slice(&key);
+                        message.extend_from_slice(&value);
+                        Ok((message.into(), false))
+                    })
+                    .collect(),
             },
             out,
         )
+    }
+
+    fn release(&self, slot: &StateSlot) {
+        let map = self.map.try_write();
+        let log = map.map(|mut map| map.log.retire(slot.seq()));
+        // Freed without the lock.
+        drop(log);
     }
 }
 
