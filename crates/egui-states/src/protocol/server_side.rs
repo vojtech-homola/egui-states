@@ -136,7 +136,8 @@ impl ClientHeader {
             | Self::Request(.., size)
             | Self::QueryAnswer(.., size)
             | Self::QueryFailed(.., size) => *size,
-            Self::Ack(_)
+            Self::SyncImage(_)
+            | Self::Ack(_)
             | Self::AckKey(..)
             | Self::Handshake(..)
             | Self::LaneAck

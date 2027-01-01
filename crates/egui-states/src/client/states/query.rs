@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::client::contexts::Contexts;
 use crate::client::messages::{ChannelMessage, MessageSender};
 use crate::protocol::query::QueryFailure;
 use crate::protocol::{check_value_size, deserialize, to_message};
@@ -30,7 +31,7 @@ struct Inner<Req> {
     question_type: u32,
     answer_type: u32,
     sender: MessageSender,
-    context: egui::Context,
+    context: Contexts,
     /// The number of the question held now; 0 for none. Changed only while
     /// the slot is locked.
     current: AtomicU32,
@@ -95,7 +96,7 @@ impl<Req, Resp> Query<Req, Resp> {
         question_type: u32,
         answer_type: u32,
         sender: MessageSender,
-        context: egui::Context,
+        context: impl Into<Contexts>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -104,7 +105,7 @@ impl<Req, Resp> Query<Req, Resp> {
                 question_type,
                 answer_type,
                 sender,
-                context,
+                context: context.into(),
                 current: AtomicU32::new(0),
                 slot: Mutex::new(Slot {
                     question: None,

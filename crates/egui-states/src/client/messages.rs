@@ -2,6 +2,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error, unbounded_channel};
 
 use crate::client::client::ClientCore;
+use crate::client::contexts::Repaint;
 use crate::client::states_creator::ValuesList;
 use crate::file_transfer::TransferLimits;
 use crate::protocol::data::{DataMultiTakeHeader, MultiDataHeader};
@@ -17,6 +18,7 @@ pub(crate) enum ChannelMessage {
     Signal(u64, u32, MessageData),
     Message(MessageData),
     Ack(u64),
+    SyncImage(u64),
     /// Acknowledges a transfer of one key of a keyed state.
     AckKey(u64, u32),
     /// Answers a mark of the server's low-priority lane.
@@ -82,6 +84,9 @@ fn parse_to_send(message: ChannelMessage, data: &mut FastVec<64>) {
             let header = ClientHeader::Signal(id, type_id, msg_data.len() as u32);
             serialize_to_data(&header, data).unwrap();
             data.extend_from_data(&msg_data);
+        }
+        ChannelMessage::SyncImage(id) => {
+            serialize_to_data(&ClientHeader::SyncImage(id), data).unwrap();
         }
         ChannelMessage::Ack(id) => {
             let header = ClientHeader::Ack(id);
@@ -308,33 +313,34 @@ pub(crate) async fn handle_message(
     message: ServerMessage,
     vals: &ValuesList,
     client: &ClientCore,
-) -> Result<(), String> {
+) -> Result<Repaint, String> {
     let (header, payload) = message;
+    let changed = header.changes_state();
     match header {
         ServerHeader::Update(t) => {
             client.update(t);
-            return Ok(());
+            return Ok(Repaint::None);
         }
         // Everything before the mark has been handled, so the server may
         // send that much more of its low-priority lane.
         ServerHeader::LaneMark => {
             client.lane_ack();
-            return Ok(());
+            return Ok(Repaint::None);
         }
         // The connection task reads it before the server accepts the client.
-        ServerHeader::ConnectPending(_) => return Ok(()),
+        ServerHeader::ConnectPending(_) => return Ok(Repaint::None),
         // The receive loop takes the timeout; a keep-alive only has to arrive.
-        ServerHeader::Heartbeat(_) | ServerHeader::KeepAlive => return Ok(()),
+        ServerHeader::Heartbeat(_) | ServerHeader::KeepAlive => return Ok(Repaint::None),
         // Every transfer frame of the connection comes after it.
         ServerHeader::TransferLimits(window, chunk) => {
             let limits = TransferLimits::new(u64::from(window), chunk as usize)?;
             vals.transfers.set_limits(limits);
-            return Ok(());
+            return Ok(Repaint::None);
         }
         // The engine never waits here: sinks that block have a worker.
         ServerHeader::Transfer(endpoint, frame, _) => {
             vals.transfers.handle_frame(endpoint, frame, payload);
-            return Ok(());
+            return Ok(Repaint::None);
         }
         ServerHeader::Value(id, type_id, ..) => match vals.value(id) {
             Some(value) => value.update_value(type_id, &payload)?,
@@ -380,7 +386,7 @@ pub(crate) async fn handle_message(
             }
         },
         ServerHeader::Image(id, header, _) => match vals.image(id) {
-            Some(image) => image.apply(header, &payload)?,
+            Some(image) => return image.apply(header, &payload),
             None => {
                 if header.requires_ack() {
                     client.send_ack(id);
@@ -445,13 +451,15 @@ pub(crate) async fn handle_message(
             }
         },
         ServerHeader::ImageMulti(id, header) => match vals.image_multi(id) {
-            Some(images) => match header {
-                ImageMultiHeader::Remove(index) => images.remove(index),
-                ImageMultiHeader::Reset => images.reset(),
-                ImageMultiHeader::Modify(index, header, _) => {
-                    images.apply(index, header, &payload)?
-                }
-            },
+            Some(images) => {
+                return match header {
+                    ImageMultiHeader::Remove(index) => Ok(images.remove(index)),
+                    ImageMultiHeader::Reset => Ok(images.reset()),
+                    ImageMultiHeader::Modify(index, header, _) => {
+                        images.apply(index, header, &payload)
+                    }
+                };
+            }
             None => {
                 if let Some(index) = header.ack_key() {
                     client.send_ack_key(id, index);
@@ -461,7 +469,7 @@ pub(crate) async fn handle_message(
         },
     }
 
-    Ok(())
+    Ok(if changed { Repaint::All } else { Repaint::None })
 }
 
 #[cfg(test)]
@@ -1079,7 +1087,8 @@ mod serializer_tests {
                 | ClientHeader::Request(_, _, _, size)
                 | ClientHeader::QueryAnswer(_, _, _, size)
                 | ClientHeader::QueryFailed(_, _, _, size) => size as usize,
-                ClientHeader::Ack(_)
+                ClientHeader::SyncImage(_)
+                | ClientHeader::Ack(_)
                 | ClientHeader::AckKey(..)
                 | ClientHeader::Handshake(..)
                 | ClientHeader::LaneAck

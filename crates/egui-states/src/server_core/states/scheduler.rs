@@ -267,6 +267,34 @@ impl Scheduler {
         }
     }
 
+    /// Serialize a snapshot with every producer. On a live connection all
+    /// preceding transfers (including split updates) must be acknowledged
+    /// first. Wait without a storage or scheduler mutex so a disconnect can
+    /// reset the scheduler and wake us. Keep the storage guard until the
+    /// snapshot is queued so a reset cannot invalidate our generation.
+    pub(super) fn lock_snapshot<'a, T>(
+        &'a self,
+        storage: &'a RwLock<T>,
+        refresh: Option<u64>,
+    ) -> Option<(AllLock<'a>, RwLockReadGuard<'a, T>)> {
+        let lock = self.lock_all();
+        if let Some(generation) = refresh {
+            if self.sendable() != Some(generation) {
+                return None;
+            }
+            let slots = self.slots.lock().values().cloned().collect::<Vec<_>>();
+            for slot in slots {
+                slot.event.wait();
+            }
+        }
+        let stored = storage.read();
+        let needed = match refresh {
+            Some(generation) => self.sendable() == Some(generation),
+            None => self.required(),
+        };
+        needed.then_some((lock, stored))
+    }
+
     /// Whether nothing is in flight and nothing waits, for every key, so a
     /// change would be sent at once. Also true while no client is
     /// synchronized, because a change is then only stored.

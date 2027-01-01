@@ -782,6 +782,21 @@ after a delay expressed in seconds.
 Native clients and servers each own a background thread and Tokio runtime.
 WASM clients run their synchronization future on the browser executor.
 
+`ClientBuilder::shared` starts with no egui contexts. Each call to
+`client.clone().for_context(ctx)` returns a handle for that runtime, sharing
+the connection and state tree. Handles for the same context share a
+registration. The last such handle to drop unregisters the runtime. Neither
+the synchronization task nor state handles keep a registration alive.
+Explicit server repaint requests, shared values, connection status, file
+transfers, requests and queries reach all registered contexts. A frame
+with only image changes repaints each affected owner once, skipping
+unbound images. After a local edit a widget can call `update_others(seconds)`
+once for a batch of edits.
+
+Mounting a widget leaves shared state and consumption flags unchanged.
+Initialize any local cache from the current data on the first frame, even
+when `take_changed()` returns false.
+
 ## Numeric and image data
 
 `Data` transports contiguous primitive numeric buffers (`u8` through `u64`,
@@ -813,8 +828,8 @@ carries its own format, and the client expands each to its RGBA texture, so
 the reconnect synchronization sends the stored format too and the client ends
 with the same pixels either way.
 
-The client creates each texture in the egui context passed to
-`ClientBuilder::new` when the first complete image for it arrives, so an image
+With `ClientBuilder::new`, the client creates each texture in the context
+passed to the builder when the first complete image for it arrives, so an image
 sent right after connecting is never lost. Until then the client handles
 report no texture, unless `Image::initialize` set a placeholder. A placeholder
 is only created while no texture exists, so it never replaces a server image.
@@ -825,6 +840,26 @@ such as one that was restarted and has not set the image yet, says so in the
 synchronization, and the client returns to no texture, or to the placeholder
 it showed, in the same texture. The keys of an `ImageMulti` are reset by
 every synchronization.
+
+With `ClientBuilder::shared`, bind an image or an entire image collection
+to one registered client handle. Dropping the registration frees its
+textures and partial buffers and wakes any contexts that tried to bind the
+same image. They can retry on their next UI pass. Unbound images still use
+bandwidth. The client discards incoming pixels and acknowledges each
+transfer. A widget that joins partway through a
+transfer also discards its tail. A single image starts with a new complete
+set, fill or reset. A collection starts with a reset followed by its keys.
+
+Binding on a live connection sends `SyncImage(id)`. A pre-connect bind is
+covered by initial synchronization. The client can also call `Image::sync`
+or `ImageMulti::sync` to request the same snapshot at any time while bound.
+The server waits for preceding transfers of that state, including split
+updates, while the socket reader continues processing acknowledgements.
+It serializes the snapshot with the state's producers, checks that the
+connection generation still matches, and sends the current pixels and
+headers through the state's usual priority lane. Other states, including
+one-shot values, are untouched. This uses the server's stored pixels and
+requires no permanent second copy of the complete image on the client.
 
 Every image dimension is limited to **65,536 pixels, inclusive**, for both `Image`
 and each entry in `ImageMulti`. Rust and Python inputs, server storage and

@@ -292,15 +292,25 @@ impl Acknowledge for Image {
 
 impl SyncTrait for Image {
     fn sync(&self) -> Result<(), ()> {
-        // Serialize reconnect synchronization with producers. A stale producer
-        // may hold this lock while waiting for reset() to set the event; taking
-        // the lock here prevents sync from clearing that wake-up before the
-        // producer consumes it and observes the new generation.
-        let lock = self.scheduler.lock_all();
-        let w = self.image.write();
-        if !self.scheduler.required() {
+        self.snapshot(None)
+    }
+}
+
+impl super::ImageSync for Image {
+    fn generation(&self) -> Option<u64> {
+        self.scheduler.sendable()
+    }
+
+    fn refresh(&self, generation: u64) -> Result<(), ()> {
+        self.snapshot(Some(generation))
+    }
+}
+
+impl Image {
+    fn snapshot(&self, refresh: Option<u64>) -> Result<(), ()> {
+        let Some((lock, w)) = self.scheduler.lock_snapshot(&self.image, refresh) else {
             return Ok(());
-        }
+        };
 
         let Some(stored) = w.as_ref() else {
             // The client may hold the image of an earlier connection, to
