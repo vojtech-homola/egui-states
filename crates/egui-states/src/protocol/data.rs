@@ -74,18 +74,6 @@ impl DataType {
     ];
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn data_types_are_listed_in_id_order() {
-        for (index, data_type) in DataType::ALL.iter().enumerate() {
-            assert_eq!(usize::from(data_type.id()), index);
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Copy)]
 pub(crate) enum TransportType {
     Set(u64),          // element count of data
@@ -306,5 +294,17 @@ impl DataMultiTakeHeader {
     pub(crate) fn serialize(self, id: u64) -> Result<FastVec<32>, ()> {
         let message = ServerHeader::DataMultiTake(id, self);
         serialize(&message).map_err(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_types_are_listed_in_id_order() {
+        for (index, data_type) in DataType::ALL.iter().enumerate() {
+            assert_eq!(usize::from(data_type.id()), index);
+        }
     }
 }
