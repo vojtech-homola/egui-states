@@ -6,7 +6,7 @@ use bytes::Bytes;
 
 use crate::event::Event;
 use crate::protocol::{ServerHeader, check_value_size};
-use crate::server_core::net::sender::MessageSender;
+use crate::server_core::net::sender::{MessageSender, SenderData};
 use crate::server_core::server::{Acknowledge, SyncTrait};
 use crate::server_core::signals::SignalsManager;
 
@@ -94,22 +94,29 @@ impl ValueCore {
         // checked even when disconnected, otherwise the value would be sent by sync()
         check_value_size(&self.name, value.len())?;
 
-        // Serialized before the lock is taken; a disconnected server skips it.
-        let message = match self.connected.load(Ordering::Acquire) {
-            true => Some(ServerHeader::serialize_value(
-                self.id,
-                self.type_id,
-                &value,
-            )?),
-            false => None,
-        };
+        let prepared = self
+            .connected
+            .load(Ordering::Acquire)
+            .then(|| ServerHeader::serialize_value(self.id, self.type_id, &value))
+            .transpose()?;
+        self.finish_set(value, set_signals, prepared)
+    }
 
+    fn finish_set(
+        &self,
+        value: Bytes,
+        set_signals: bool,
+        prepared: Option<SenderData>,
+    ) -> Result<(), String> {
         let mut w = self.value.write();
-        // A connection that has not synced this value yet gets it from the
-        // sync. Sending here as well would put two messages behind the one
-        // send the sync counts, so a change from the client would be
-        // accepted while the second is still on its way.
-        if let Some(message) = message.filter(|_| w.synced) {
+        // The connection check before locking only saves serialization work.
+        // If sync already sent the old value, this write needs its own send
+        // and acknowledgement. Otherwise sync will carry this write.
+        if w.synced && self.connected.load(Ordering::Acquire) {
+            let message = match prepared {
+                Some(message) => message,
+                None => ServerHeader::serialize_value(self.id, self.type_id, &value)?,
+            };
             w.pending += 1;
             // Sent before the value is stored, but under the same lock, so
             // the client and the signal consumers observe one order: message
@@ -253,16 +260,26 @@ impl ValueStaticCore {
         // checked even when disconnected, otherwise the value would be sent by sync()
         check_value_size(&self.name, value.len())?;
 
-        if self.connected.load(Ordering::Acquire) {
-            let message = ServerHeader::serialize_static(self.id, self.type_id, &value)?;
-            let mut w = self.value.write();
+        let prepared = self
+            .connected
+            .load(Ordering::Acquire)
+            .then(|| ServerHeader::serialize_static(self.id, self.type_id, &value))
+            .transpose()?;
+        self.finish_set(value, prepared)
+    }
 
-            *w = value;
+    fn finish_set(&self, value: Bytes, prepared: Option<SenderData>) -> Result<(), String> {
+        let mut w = self.value.write();
+        // A client may have connected and read the old value in sync()
+        // while the setter was waiting for this lock.
+        if self.connected.load(Ordering::Acquire) {
+            let message = match prepared {
+                Some(message) => message,
+                None => ServerHeader::serialize_static(self.id, self.type_id, &value)?,
+            };
             self.sender.send(message);
-        } else {
-            let mut w = self.value.write();
-            *w = value;
         }
+        *w = value;
         Ok(())
     }
 
@@ -491,6 +508,34 @@ mod tests {
         assert_eq!(value.get(), b("client"));
     }
 
+    #[test]
+    fn value_set_started_offline_is_sent_if_sync_wins_the_lock() {
+        let (value, signals, mut receiver) = value(false);
+        // The setter skipped serialization while disconnected. Before it can
+        // lock the value, the new connection synchronizes the old contents.
+        value.connected.store(true, Ordering::Release);
+        value.sync().unwrap();
+        value.finish_set(b("latest"), true, None).unwrap();
+
+        assert_eq!(next_message(&mut receiver).1, b"initial");
+        assert!(matches!(
+            next_message(&mut receiver),
+            (ServerHeader::Value(ID, TYPE_ID, 6), payload) if payload == b"latest"
+        ));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            signals.try_claim(None),
+            Some((ID, b("latest"), Some(b("initial"))))
+        );
+
+        value.acknowledge();
+        value.update_value(TYPE_ID, false, b("client")).unwrap();
+        assert_eq!(value.get(), b("latest"), "the set is still in flight");
+        value.acknowledge();
+        value.update_value(TYPE_ID, false, b("client")).unwrap();
+        assert_eq!(value.get(), b("client"));
+    }
+
     /// A disconnect ends the sync of its connection: the next one starts
     /// with a sync again, also when the reset is all that tells them apart.
     #[test]
@@ -569,26 +614,47 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    #[test]
-    fn disconnected_static_is_sent_by_the_next_sync() {
-        let (sender, mut receiver) = MessageSender::new();
-        let connected = Arc::new(AtomicBool::new(false));
+    fn disconnected_static() -> (Arc<ValueStaticCore>, MessageReceiver) {
+        let (sender, receiver) = MessageSender::new();
         let value = ValueStaticCore::new(
             "root.static".into(),
             42,
             TYPE_ID,
             b("initial"),
             sender,
-            connected.clone(),
+            Arc::new(AtomicBool::new(false)),
         );
+        (value, receiver)
+    }
+
+    #[test]
+    fn disconnected_static_is_sent_by_the_next_sync() {
+        let (value, mut receiver) = disconnected_static();
         value.set(b("latest")).unwrap();
         assert!(receiver.try_recv().is_err());
 
-        connected.store(true, Ordering::Release);
+        value.connected.store(true, Ordering::Release);
         value.sync().unwrap();
         assert!(matches!(
             next_message(&mut receiver),
             (ServerHeader::Static(42, TYPE_ID, 6), payload) if payload == b"latest"
         ));
+    }
+
+    #[test]
+    fn static_set_started_offline_is_sent_if_sync_wins_the_lock() {
+        let (value, mut receiver) = disconnected_static();
+        // As for Value, there was no connection to prepare a message for.
+        value.connected.store(true, Ordering::Release);
+        value.sync().unwrap();
+        value.finish_set(b("latest"), None).unwrap();
+
+        assert_eq!(next_message(&mut receiver).1, b"initial");
+        assert!(matches!(
+            next_message(&mut receiver),
+            (ServerHeader::Static(42, TYPE_ID, 6), payload) if payload == b"latest"
+        ));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(value.get(), b("latest"));
     }
 }

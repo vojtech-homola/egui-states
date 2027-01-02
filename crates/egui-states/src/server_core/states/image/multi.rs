@@ -334,20 +334,32 @@ impl Acknowledge for ImageMulti {
 
 impl SyncTrait for ImageMulti {
     fn sync(&self) -> Result<(), ()> {
-        let lock = self.transfer.lock_all();
-        let inner = self.inner.write();
-        if !self.transfer.required() {
+        self.snapshot(None)
+    }
+}
+
+impl super::ImageSync for ImageMulti {
+    fn generation(&self) -> Option<u64> {
+        self.transfer.sendable()
+    }
+
+    fn refresh(&self, generation: u64) -> Result<(), ()> {
+        self.snapshot(Some(generation))
+    }
+}
+
+impl ImageMulti {
+    fn snapshot(&self, refresh: Option<u64>) -> Result<(), ()> {
+        let Some((lock, inner)) = self.transfer.lock_snapshot(&self.inner, refresh) else {
             return Ok(());
-        }
+        };
 
         let reset = ImageMultiHeader::Reset
             .serialize(self.transfer.id)
             .map_err(|_| ())?;
-        self.transfer.sender.send(reset);
-
         let mut indices = inner.images.keys().copied().collect::<Vec<_>>();
         indices.sort_unstable();
-        let mut messages = Vec::new();
+        let mut messages = vec![(reset, false)];
         for &index in &indices {
             let image = inner.images.get(&index).ok_or(())?;
             // Sent in the stored format; the client expands it to RGBA.
@@ -1108,7 +1120,8 @@ mod header_tests {
         connected.store(true, Ordering::Release);
         images.sync().unwrap();
         let (sender, _client_receiver) = ClientSender::new();
-        let client = ClientImageMulti::<Meta>::new("images".into(), 1, sender, Default::default());
+        let client =
+            ClientImageMulti::<Meta>::new("images".into(), 1, sender, egui::Context::default());
         while let Ok(Some((message, _))) = receiver.try_recv() {
             let (_, (header, payload)) = MessagesParser::from_bytes(message.into_bytes()).unwrap();
             match header {
@@ -1117,7 +1130,7 @@ mod header_tests {
                     client.apply(index, header, &payload).unwrap()
                 }
                 _ => panic!("unexpected message"),
-            }
+            };
         }
         assert_eq!(client.header(3), Some((3, "m3".to_string())));
         assert_eq!(client.header(5), Some((5, "m5".to_string())));

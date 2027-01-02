@@ -14,6 +14,7 @@ pub(crate) enum ClientMessage {
     Value(u64, u32, bool, Bytes),
     Signal(u64, u32, Bytes),
     Ack(u64),
+    SyncImage(u64),
     /// Acknowledges one key of a keyed state.
     AckKey(u64, u32),
     Message(Bytes),
@@ -122,6 +123,7 @@ impl<S: FrameSource> SocketReader<S> {
                 ClientMessage::Value(id, type_id, signal, payload)
             }
             ClientHeader::Signal(id, type_id, _) => ClientMessage::Signal(id, type_id, payload),
+            ClientHeader::SyncImage(id) => ClientMessage::SyncImage(id),
             ClientHeader::Ack(id) => ClientMessage::Ack(id),
             ClientHeader::AckKey(id, key) => ClientMessage::AckKey(id, key),
             ClientHeader::LaneAck => ClientMessage::LaneAck,

@@ -1,8 +1,14 @@
 //! Client image state backed by an egui texture.
 
+mod target;
+
+use crate::Client;
+use crate::client::contexts::Repaint;
 use parking_lot::{Mutex, RwLock};
 use std::fmt::{self, Display};
 use std::sync::Arc;
+pub use target::ImageBindError;
+pub(crate) use target::ImageTarget;
 
 use egui::{ColorImage, ImageData, TextureHandle};
 
@@ -35,7 +41,7 @@ const DEFAULT_TEXTURE_OPTIONS: egui::TextureOptions = egui::TextureOptions::NEAR
 pub(crate) trait UpdateImage: Send + Sync {
     /// Applies one image message, whose payload holds its header bytes and
     /// then its pixels.
-    fn apply(&self, header: ImageHeader, payload: &[u8]) -> Result<(), String>;
+    fn apply(&self, header: ImageHeader, payload: &[u8]) -> Result<Repaint, String>;
     /// Drops a partial image transfer of a closed connection.
     fn disconnected(&self);
 }
@@ -44,15 +50,19 @@ pub(crate) trait UpdateImage: Send + Sync {
 pub(crate) trait UpdateImageMulti: Send + Sync {
     /// Applies one image message of `index`, whose payload holds its header
     /// bytes and then its pixels.
-    fn apply(&self, index: u32, header: ImageHeader, payload: &[u8]) -> Result<(), String>;
-    fn remove(&self, index: u32);
-    fn reset(&self);
+    fn apply(&self, index: u32, header: ImageHeader, payload: &[u8]) -> Result<Repaint, String>;
+    fn remove(&self, index: u32) -> Repaint;
+    fn reset(&self) -> Repaint;
     /// Drops every partial image transfer of a closed connection.
     fn disconnected(&self);
 }
 
 /// A server-controlled RGBA texture used by the egui client, with an
 /// optional typed header `H` that the server sends with the image.
+///
+/// With [`crate::ClientBuilder::shared`], call [`Self::bind`] to choose the
+/// receiving context. A shared client acknowledges and discards incoming
+/// pixels while this image is unbound.
 ///
 /// Each dimension is limited to 65,536 pixels, inclusive; renderer and memory
 /// limits may be smaller.
@@ -78,7 +88,7 @@ pub struct Image<H = ()> {
     name: Arc<String>,
     id: u64,
     header_type: Option<u32>,
-    context: egui::Context,
+    context: ImageTarget,
     sender: MessageSender,
     texture: Arc<RwLock<Option<Shown<H>>>>,
     /// The placeholder that was shown and its header, kept to show it again
@@ -93,19 +103,57 @@ impl<H: HeaderValue> Image<H> {
         name: String,
         id: u64,
         sender: MessageSender,
-        context: egui::Context,
+        context: impl Into<ImageTarget>,
     ) -> Self {
         Self {
             name: Arc::new(name),
             id,
             header_type: header_type_id::<H>(),
-            context,
+            context: context.into(),
             sender,
             texture: Arc::new(RwLock::new(None)),
             placeholder: Arc::new(Mutex::new(None)),
             buffer: Arc::new(Mutex::new(None)),
             options: Arc::new(Mutex::new(DEFAULT_TEXTURE_OPTIONS)),
         }
+    }
+
+    /// Binds this image to one runtime of a [shared client](crate::ClientBuilder::shared).
+    /// Store the handle returned by [`Client::for_context`] in the widget.
+    /// Passing a temporary handle releases the binding at the end of the
+    /// statement if no other handle owns that registration. Binding requests
+    /// the current image from the server. Until it arrives, [`Self::get`]
+    /// returns the placeholder or `None`. Use the texture only in this context.
+    ///
+    /// Repeating the same binding is harmless. Dropping the last handle for
+    /// the owning context releases the texture.
+    ///
+    /// # Errors
+    ///
+    /// [`ImageBindError::Owned`] means another context still owns the image.
+    /// The waiting context receives a repaint when the owner releases it.
+    /// Retry the bind then. Other errors indicate an incompatible handle.
+    pub fn bind(&self, client: &Client) -> Result<(), ImageBindError> {
+        let texture = self.texture.clone();
+        let buffer = self.buffer.clone();
+        self.context.bind(
+            client,
+            &self.sender,
+            self.id,
+            |ctx| self.reset(ctx),
+            move || {
+                texture.write().take();
+                buffer.lock().take();
+            },
+        )
+    }
+
+    /// Requests the current complete image and header from the server.
+    /// Does not wait for the server. While disconnected the next connection supplies
+    /// the image. An unbound image waits for [`Self::bind`]. No other state
+    /// is synchronized.
+    pub fn sync(&self) {
+        self.context.sync(&self.sender, self.id);
     }
 
     /// Sets how the texture is sampled when it is drawn larger or smaller
@@ -181,6 +229,8 @@ impl<H: HeaderValue> Image<H> {
 
     /// Shows `image` as a placeholder until the server sends an image.
     ///
+    /// In shared mode a placeholder supplied before [`Self::bind`] is kept
+    /// until a context is available. The getters return `None` until binding.
     /// Does nothing once the texture exists, so it never replaces an image
     /// from the server, whether it is called before or after connecting. The
     /// first image from the server replaces the placeholder. The getters then
@@ -221,18 +271,22 @@ impl<H: HeaderValue> Image<H> {
             ));
         }
         checked_image_bytes(size, 4)?;
-        let mut placeholder = self.placeholder.lock();
-        let mut texture = self.texture.write();
-        if texture.is_none() {
-            *texture = Some((self.create_texture(image.clone()), header.clone()));
-            *placeholder = Some((image, header));
-        }
+        self.context.with_context(|ctx| {
+            let mut placeholder = self.placeholder.lock();
+            let mut texture = self.texture.write();
+            if texture.is_none() {
+                if let Some(ctx) = ctx {
+                    *texture = Some((self.create_texture(ctx, image.clone()), header.clone()));
+                }
+                *placeholder = Some((image, header));
+            }
+        });
         Ok(())
     }
 
     /// Returns the image to what it was before the server sent one: the
     /// placeholder that was shown, in the same texture, or no texture.
-    fn reset(&self) {
+    fn reset(&self, ctx: &egui::Context) {
         self.buffer.lock().take();
         let placeholder = self.placeholder.lock();
         let mut texture = self.texture.write();
@@ -243,7 +297,7 @@ impl<H: HeaderValue> Image<H> {
                 *current = header.clone();
             }
             (Some((image, header)), None) => {
-                *texture = Some((self.create_texture(image.clone()), header.clone()));
+                *texture = Some((self.create_texture(ctx, image.clone()), header.clone()));
             }
             (None, _) => *texture = None,
         }
@@ -268,7 +322,12 @@ impl<H: HeaderValue> Image<H> {
 
     /// Shows a complete image, creating the texture for the first one. A
     /// given header replaces the current one.
-    fn set_texture(&self, image: ColorImage, header: Option<H>) -> Result<(), String> {
+    fn set_texture(
+        &self,
+        ctx: &egui::Context,
+        image: ColorImage,
+        header: Option<H>,
+    ) -> Result<(), String> {
         let mut texture = self.texture.write();
         let has_header = texture.as_ref().is_some_and(|(_, header)| header.is_some());
         let header = match header {
@@ -283,20 +342,21 @@ impl<H: HeaderValue> Image<H> {
                     *current = header;
                 }
             }
-            None => *texture = Some((self.create_texture(image), header)),
+            None => *texture = Some((self.create_texture(ctx, image), header)),
         }
         Ok(())
     }
 
-    fn create_texture(&self, image: ColorImage) -> Texture {
+    fn create_texture(&self, ctx: &egui::Context, image: ColorImage) -> Texture {
         let size = image.resolution();
         let name = format!("image_{}", self.id);
         let options = self.texture_options();
-        (load_texture(&self.context, name, image, options), size)
+        (load_texture(ctx, name, image, options), size)
     }
 
-    pub(crate) fn set_image(
+    fn set_image_in(
         &self,
+        ctx: &egui::Context,
         message: ImageSetHeader,
         image_type: ImageType,
         data: &[u8],
@@ -307,7 +367,7 @@ impl<H: HeaderValue> Image<H> {
                 let (header, data) = self.split(update, data)?;
                 let image_size = [size[0] as usize, size[1] as usize];
                 let c_image = create_color_image(&self.name, image_size, image_type, data)?;
-                self.set_texture(c_image, header)?;
+                self.set_texture(ctx, c_image, header)?;
             }
             ImageSetHeader::Start(size, pixels) => {
                 let partial = PartialImage::start(&self.name, size, pixels, image_type, data)?;
@@ -326,7 +386,7 @@ impl<H: HeaderValue> Image<H> {
                 };
                 let (header, data) = self.split(update, data)?;
                 let c_image = partial.finish(&self.name, pixels, image_type, data)?;
-                self.set_texture(c_image, header)?;
+                self.set_texture(ctx, c_image, header)?;
             }
         }
 
@@ -426,8 +486,9 @@ impl<H: HeaderValue> Image<H> {
         Ok(())
     }
 
-    pub(crate) fn fill_image(
+    fn fill_image_in(
         &self,
+        ctx: &egui::Context,
         size: [u32; 2],
         rgba: [u8; 4],
         update: HeaderUpdate,
@@ -453,7 +514,7 @@ impl<H: HeaderValue> Image<H> {
 
         let [red, green, blue, alpha] = rgba;
         let pixel = egui::Color32::from_rgba_premultiplied(red, green, blue, alpha);
-        self.set_texture(ColorImage::filled(image_size, pixel), header)
+        self.set_texture(ctx, ColorImage::filled(image_size, pixel), header)
     }
 
     /// Replaces the header alone; the image must exist.
@@ -469,19 +530,37 @@ impl<H: HeaderValue> Image<H> {
 }
 
 impl<H: HeaderValue> UpdateImage for Image<H> {
-    fn apply(&self, header: ImageHeader, payload: &[u8]) -> Result<(), String> {
-        match header {
-            ImageHeader::Set(set, image_type) => self.set_image(set, image_type, payload),
-            ImageHeader::Update(update, image_type) => {
-                self.update_image(update, image_type, payload)
-            }
-            ImageHeader::Fill(size, rgba, update) => self.fill_image(size, rgba, update, payload),
-            ImageHeader::Header(bytes) => self.replace_header(bytes, payload),
-            ImageHeader::Reset => {
-                self.reset();
-                Ok(())
-            }
-        }
+    fn apply(&self, header: ImageHeader, payload: &[u8]) -> Result<Repaint, String> {
+        let starts = matches!(
+            header,
+            ImageHeader::Set(ImageSetHeader::Start(..) | ImageSetHeader::All(..), _)
+                | ImageHeader::Fill(..)
+                | ImageHeader::Reset
+        );
+        self.context
+            .receive(starts, header.changes_state(), |ctx| match header {
+                ImageHeader::Set(set, image_type) => {
+                    self.set_image_in(ctx, set, image_type, payload)
+                }
+                ImageHeader::Update(update, image_type) => {
+                    self.update_image(update, image_type, payload)
+                }
+                ImageHeader::Fill(size, rgba, update) => {
+                    self.fill_image_in(ctx, size, rgba, update, payload)
+                }
+                ImageHeader::Header(bytes) => self.replace_header(bytes, payload),
+                ImageHeader::Reset => {
+                    self.reset(ctx);
+                    Ok(())
+                }
+            })
+            .map(|(result, repaint)| result.map(|()| repaint))
+            .unwrap_or_else(|| {
+                if header.requires_ack() {
+                    self.sender.send_ack(self.id);
+                }
+                Ok(Repaint::None)
+            })
     }
 
     fn disconnected(&self) {
@@ -509,6 +588,10 @@ impl<H> Clone for Image<H> {
 /// keys, each with an optional typed header `H` that the server sends with
 /// its image.
 ///
+/// With [`crate::ClientBuilder::shared`], call [`Self::bind`] to choose a
+/// single receiving context for all keys. While unbound the client
+/// acknowledges and discards incoming pixels.
+///
 /// Each image dimension is limited to 65,536 pixels, inclusive; renderer and
 /// memory limits may be smaller.
 ///
@@ -521,7 +604,7 @@ pub struct ImageMulti<H = ()> {
     name: Arc<String>,
     id: u64,
     header_type: Option<u32>,
-    context: egui::Context,
+    context: ImageTarget,
     images: Arc<RwLock<NoHashMap<u32, (Texture, H)>>>,
     buffers: Arc<Mutex<NoHashMap<u32, PartialImage>>>,
     sender: MessageSender,
@@ -533,18 +616,46 @@ impl<H: HeaderValue> ImageMulti<H> {
         name: String,
         id: u64,
         sender: MessageSender,
-        context: egui::Context,
+        context: impl Into<ImageTarget>,
     ) -> Self {
         Self {
             name: Arc::new(name),
             id,
             header_type: header_type_id::<H>(),
-            context,
+            context: context.into(),
             images: Arc::new(RwLock::new(NoHashMap::default())),
             buffers: Arc::new(Mutex::new(NoHashMap::default())),
             sender,
             options: Arc::new(Mutex::new(DEFAULT_TEXTURE_OPTIONS)),
         }
+    }
+
+    /// Binds the entire collection to one runtime and requests its current
+    /// contents. Ownership and errors are the same as for [`Image::bind`].
+    /// All keys use this one context. Keep the handle in the widget for
+    /// as long as it displays the collection.
+    pub fn bind(&self, client: &Client) -> Result<(), ImageBindError> {
+        let images = self.images.clone();
+        let buffers = self.buffers.clone();
+        self.context.bind(
+            client,
+            &self.sender,
+            self.id,
+            |_| {},
+            move || {
+                images.write().clear();
+                buffers.lock().clear();
+            },
+        )
+    }
+
+    /// Asks the server to reset and resend this collection with its headers.
+    /// Does not wait for the server. A reset releases all old texture IDs.
+    /// The collection can appear empty or incomplete while keys arrive.
+    /// While disconnected the next connection supplies the collection.
+    /// An unbound collection waits for [`Self::bind`].
+    pub fn sync(&self) {
+        self.context.sync(&self.sender, self.id);
     }
 
     /// Sets how the textures of every key are sampled, as
@@ -639,8 +750,9 @@ impl<H: HeaderValue> ImageMulti<H> {
         Ok((header, pixels))
     }
 
-    pub(crate) fn set_image(
+    fn set_image_in(
         &self,
+        ctx: &egui::Context,
         index: u32,
         message: ImageSetHeader,
         image_type: ImageType,
@@ -652,7 +764,7 @@ impl<H: HeaderValue> ImageMulti<H> {
                 let (header, data) = self.split(index, update, data)?;
                 let image_size = [size[0] as usize, size[1] as usize];
                 let image = create_color_image(&self.label(index), image_size, image_type, data)?;
-                self.set_texture(index, image, header)
+                self.set_texture(ctx, index, image, header)
             }
             ImageSetHeader::Start(size, pixels) => {
                 let label = self.label(index);
@@ -678,7 +790,7 @@ impl<H: HeaderValue> ImageMulti<H> {
                     .ok_or_else(|| self.no_buffer(index))?;
                 let (header, data) = self.split(index, update, data)?;
                 let image = partial.finish(&self.label(index), pixels, image_type, data)?;
-                self.set_texture(index, image, header)
+                self.set_texture(ctx, index, image, header)
             }
         }
     }
@@ -785,8 +897,9 @@ impl<H: HeaderValue> ImageMulti<H> {
         )
     }
 
-    pub(crate) fn fill_image(
+    fn fill_image_in(
         &self,
+        ctx: &egui::Context,
         index: u32,
         size: [u32; 2],
         rgba: [u8; 4],
@@ -811,13 +924,19 @@ impl<H: HeaderValue> ImageMulti<H> {
         checked_image_bytes(image_size, 4)?;
         let [red, green, blue, alpha] = rgba;
         let pixel = egui::Color32::from_rgba_premultiplied(red, green, blue, alpha);
-        self.set_texture(index, ColorImage::filled(image_size, pixel), header)
+        self.set_texture(ctx, index, ColorImage::filled(image_size, pixel), header)
     }
 
     /// Shows a complete image at `index`, creating its texture for a new
     /// key, which needs a header if the state has a header type. A given
     /// header replaces the current one.
-    fn set_texture(&self, index: u32, image: ColorImage, header: Option<H>) -> Result<(), String> {
+    fn set_texture(
+        &self,
+        ctx: &egui::Context,
+        index: u32,
+        image: ColorImage,
+        header: Option<H>,
+    ) -> Result<(), String> {
         let size = image.resolution();
         checked_image_bytes(size, 4)?;
         let mut images = self.images.write();
@@ -833,7 +952,7 @@ impl<H: HeaderValue> ImageMulti<H> {
 
         let header = created_header(self.header_type, header, self.label(index))?;
         let name = format!("image_multi_{}_{}", self.id, index);
-        let texture = load_texture(&self.context, name, image, options);
+        let texture = load_texture(ctx, name, image, options);
         images.insert(index, ((texture, size), header));
         Ok(())
     }
@@ -851,31 +970,49 @@ impl<H: HeaderValue> ImageMulti<H> {
 }
 
 impl<H: HeaderValue> UpdateImageMulti for ImageMulti<H> {
-    fn apply(&self, index: u32, header: ImageHeader, payload: &[u8]) -> Result<(), String> {
-        match header {
-            ImageHeader::Set(set, image_type) => self.set_image(index, set, image_type, payload),
-            ImageHeader::Update(update, image_type) => {
-                self.update_image(index, update, image_type, payload)
-            }
-            ImageHeader::Fill(size, rgba, update) => {
-                self.fill_image(index, size, rgba, update, payload)
-            }
-            ImageHeader::Header(bytes) => self.replace_header(index, bytes, payload),
-            ImageHeader::Reset => Err(format!(
-                "ImageMulti {} received the reset of a single image for index {}",
-                self.name, index
-            )),
-        }
+    fn apply(&self, index: u32, header: ImageHeader, payload: &[u8]) -> Result<Repaint, String> {
+        self.context
+            .receive(false, header.changes_state(), |ctx| match header {
+                ImageHeader::Set(set, image_type) => {
+                    self.set_image_in(ctx, index, set, image_type, payload)
+                }
+                ImageHeader::Update(update, image_type) => {
+                    self.update_image(index, update, image_type, payload)
+                }
+                ImageHeader::Fill(size, rgba, update) => {
+                    self.fill_image_in(ctx, index, size, rgba, update, payload)
+                }
+                ImageHeader::Header(bytes) => self.replace_header(index, bytes, payload),
+                ImageHeader::Reset => Err(format!(
+                    "ImageMulti {} received the reset of a single image for index {}",
+                    self.name, index
+                )),
+            })
+            .map(|(result, repaint)| result.map(|()| repaint))
+            .unwrap_or_else(|| {
+                if header.requires_ack() {
+                    self.sender.send_ack_key(self.id, index);
+                }
+                Ok(Repaint::None)
+            })
     }
 
-    fn remove(&self, index: u32) {
-        self.images.write().remove(&index);
-        self.buffers.lock().remove(&index);
+    fn remove(&self, index: u32) -> Repaint {
+        self.context
+            .receive(false, true, |_| {
+                self.images.write().remove(&index);
+                self.buffers.lock().remove(&index);
+            })
+            .map_or(Repaint::None, |(_, repaint)| repaint)
     }
 
-    fn reset(&self) {
-        self.images.write().clear();
-        self.buffers.lock().clear();
+    fn reset(&self) -> Repaint {
+        self.context
+            .receive(true, true, |_| {
+                self.images.write().clear();
+                self.buffers.lock().clear();
+            })
+            .map_or(Repaint::None, |(_, repaint)| repaint)
     }
 
     fn disconnected(&self) {
@@ -1101,6 +1238,54 @@ unsafe fn fill_c_image(
         )
     };
     to_rgba(image_type, source, target);
+}
+
+#[cfg(test)]
+impl<H: HeaderValue> Image<H> {
+    pub(crate) fn set_image(
+        &self,
+        header: ImageSetHeader,
+        kind: ImageType,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        self.apply(ImageHeader::Set(header, kind), bytes)
+            .map(|_| ())
+    }
+    pub(crate) fn fill_image(
+        &self,
+        size: [u32; 2],
+        rgba: [u8; 4],
+        update: HeaderUpdate,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        self.apply(ImageHeader::Fill(size, rgba, update), bytes)
+            .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+impl<H: HeaderValue> ImageMulti<H> {
+    pub(crate) fn set_image(
+        &self,
+        index: u32,
+        header: ImageSetHeader,
+        kind: ImageType,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        self.apply(index, ImageHeader::Set(header, kind), bytes)
+            .map(|_| ())
+    }
+    pub(crate) fn fill_image(
+        &self,
+        index: u32,
+        size: [u32; 2],
+        rgba: [u8; 4],
+        update: HeaderUpdate,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        self.apply(index, ImageHeader::Fill(size, rgba, update), bytes)
+            .map(|_| ())
+    }
 }
 
 #[cfg(test)]
@@ -1959,7 +2144,9 @@ mod header_tests {
 
     fn set(image: &Image<Meta>, update: HeaderUpdate, payload: &[u8]) -> Result<(), String> {
         let header = ImageSetHeader::All([2, 1], update);
-        image.apply(ImageHeader::Set(header, ImageType::Gray), payload)
+        image
+            .apply(ImageHeader::Set(header, ImageType::Gray), payload)
+            .map(|_| ())
     }
 
     #[test]

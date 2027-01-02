@@ -173,6 +173,12 @@ impl StatesList {
         let mut sync = Vec::new();
         for (id, state) in self.states.iter() {
             match state {
+                StateRef::Image(image) => {
+                    server_list.images.insert(*id, image.clone());
+                }
+                StateRef::ImageMulti(images) => {
+                    server_list.images.insert(*id, images.clone());
+                }
                 StateRef::Value(value) => {
                     server_list.values.insert(*id, value.clone());
                 }
@@ -229,6 +235,7 @@ pub(crate) struct ServerStatesList {
     pub(crate) requests: NoHashMap<u64, Arc<RequestCore>>,
     pub(crate) queries: NoHashMap<u64, Arc<QueryCore>>,
     pub(crate) ack: NoHashMap<u64, Arc<dyn Acknowledge>>,
+    pub(crate) images: NoHashMap<u64, Arc<dyn super::states::image::ImageSync>>,
     pub(crate) sync: Vec<Arc<dyn SyncTrait>>,
 }
 

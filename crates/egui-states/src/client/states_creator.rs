@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::State;
+use crate::client::contexts::Contexts;
 use crate::client::messages::MessageSender;
 use crate::client::states::atomics::Atomic;
 use crate::client::states::data::{
@@ -17,7 +18,7 @@ use crate::client::states::data_take::{
 };
 use crate::client::states::file_transfer::{Download, Upload};
 use crate::client::states::header::HeaderValue;
-use crate::client::states::image::{Image, ImageMulti, UpdateImage, UpdateImageMulti};
+use crate::client::states::image::{Image, ImageMulti, ImageTarget, UpdateImage, UpdateImageMulti};
 use crate::client::states::initial_value::InitialValue;
 use crate::client::states::map::{MapState, UpdateMap};
 use crate::client::states::query::{Query, UpdateQuery};
@@ -419,7 +420,7 @@ pub(crate) fn query_hash<Req: Typed, Resp: Typed>() -> u32 {
 pub struct StatesCreatorClient {
     val: ValuesList,
     sender: MessageSender,
-    context: egui::Context,
+    context: Contexts,
     parent: String,
     version_hasher: StableHasher,
     /// The queue capacity of the one-shot values created now, `None` for
@@ -428,12 +429,10 @@ pub struct StatesCreatorClient {
 }
 
 impl StatesCreatorClient {
-    pub(crate) fn new(sender: MessageSender, context: egui::Context, parent: String) -> Self {
+    pub(crate) fn new(sender: MessageSender, context: impl Into<Contexts>, parent: String) -> Self {
+        let context = context.into();
         let repaint_context = context.clone();
-        let repaint: Repaint = Arc::new(move |delay| match delay {
-            Some(delay) => repaint_context.request_repaint_after(delay),
-            None => repaint_context.request_repaint(),
-        });
+        let repaint: Repaint = Arc::new(move |delay| repaint_context.repaint(delay, None));
         let transfers = Engine::new(Side::Client, Some(repaint));
         let values = ValuesList::new(transfers, Arc::new(AtomicBool::new(false)));
         Self::with_values(sender, context, parent, values)
@@ -443,7 +442,7 @@ impl StatesCreatorClient {
     /// flag of `values`.
     fn with_values(
         sender: MessageSender,
-        context: egui::Context,
+        context: Contexts,
         parent: String,
         values: ValuesList,
     ) -> Self {
@@ -604,7 +603,12 @@ impl StatesCreator for StatesCreatorClient {
         let (name, id) = state_path(&self.parent, name);
         hash_image::<H>(&mut self.version_hasher, id);
 
-        let value = Image::new(name, id, self.sender.clone(), self.context.clone());
+        let value = Image::new(
+            name,
+            id,
+            self.sender.clone(),
+            ImageTarget::new(&self.context, self.val.connected.clone()),
+        );
 
         self.val
             .states
@@ -616,7 +620,12 @@ impl StatesCreator for StatesCreatorClient {
         let (name, id) = state_path(&self.parent, name);
         hash_image_multi::<H>(&mut self.version_hasher, id);
 
-        let value = ImageMulti::new(name, id, self.sender.clone(), self.context.clone());
+        let value = ImageMulti::new(
+            name,
+            id,
+            self.sender.clone(),
+            ImageTarget::new(&self.context, self.val.connected.clone()),
+        );
         self.val
             .states
             .insert(id, ClientState::ImageMulti(Arc::new(value.clone())));

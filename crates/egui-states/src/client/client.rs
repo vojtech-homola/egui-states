@@ -19,6 +19,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use crate::LOG_TARGET;
 use crate::PROTOCOL_VERSION;
 use crate::State;
+use crate::client::contexts::{Contexts, Registration, Repaint};
 use crate::client::messages::{
     ChannelMessage, MessageSender, MessagesSerializer, ReadError, ServerFrames, ServerMessage,
     ServerReader, handle_message,
@@ -666,22 +667,35 @@ async fn receive(
     sender: &MessageSender,
     mut message: ServerMessage,
 ) -> SessionEnd {
-    let mut repaint = false;
+    let mut repaint_all = false;
+    let mut image_owners = Vec::new();
     let mut heartbeat = None;
     let error = loop {
         if let ServerHeader::Heartbeat(millis) = message.0 {
             heartbeat = Some(Duration::from_millis(millis.into()));
         }
-        repaint |= message.0.changes_state();
-        if let Err(e) = handle_message(message, vals, client).await {
-            let error = format!("handling message from server failed: {:?}", e);
-            sender.send_message(&error);
-            log::error!(target: LOG_TARGET, "{error}");
-            // break; TODO: decide if we want to break the loop on error
+        match handle_message(message, vals, client).await {
+            Ok(Repaint::All) => repaint_all = true,
+            Ok(Repaint::One(ctx)) if !repaint_all && !image_owners.contains(&ctx) => {
+                image_owners.push(ctx);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let error = format!("handling message from server failed: {:?}", e);
+                sender.send_message(&error);
+                log::error!(target: LOG_TARGET, "{error}");
+            }
         }
-        if repaint && socket_read.frame_done() {
-            client.update(0.);
-            repaint = false;
+        if socket_read.frame_done() {
+            if repaint_all {
+                client.update(0.);
+                repaint_all = false;
+            } else {
+                for ctx in &image_owners {
+                    ctx.request_repaint();
+                }
+            }
+            image_owners.clear();
         }
         // Messages left in the current frame are ready; only waiting for a
         // new frame can take long.
@@ -936,7 +950,7 @@ struct Status {
 }
 
 struct ClientInner {
-    context: Context,
+    context: Contexts,
     connect_signal: Event,
     // Set once, when the last `Client` handle is dropped.
     shutdown: Event,
@@ -982,9 +996,9 @@ async fn until<F: Future>(future: F, stop: impl Future) -> Option<F::Output> {
 pub(crate) struct ClientCore(Arc<ClientInner>);
 
 impl ClientCore {
-    pub(crate) fn new(context: Context, sender: MessageSender) -> Self {
+    pub(crate) fn new(context: impl Into<Contexts>, sender: MessageSender) -> Self {
         let inner = ClientInner {
-            context,
+            context: context.into(),
             connect_signal: Event::new(),
             shutdown: Event::new(),
             status: RwLock::new(Status {
@@ -1002,12 +1016,9 @@ impl ClientCore {
 
     /// Requests an egui repaint immediately, or after `time` seconds if positive.
     pub(crate) fn update(&self, time: f32) {
-        let ctx = &self.0.context;
-        // The delay comes from the server and must not panic this task.
-        match Duration::try_from_secs_f32(time) {
-            Ok(delay) if !delay.is_zero() => ctx.request_repaint_after(delay),
-            _ => ctx.request_repaint(),
-        }
+        self.0
+            .context
+            .repaint(Duration::try_from_secs_f32(time).ok(), None);
     }
 
     pub(crate) async fn wait_connection(&self) {
@@ -1152,18 +1163,53 @@ impl Drop for ClientOwner {
 /// could not be written. The state tree returned by [`ClientBuilder::build`] stays
 /// usable but keeps its last values and no longer synchronizes.
 #[derive(Clone)]
-pub struct Client(Arc<ClientOwner>);
+pub struct Client {
+    owner: Arc<ClientOwner>,
+    pub(crate) registration: Option<Arc<Registration>>,
+}
 
 impl Client {
     fn new(core: ClientCore) -> Self {
-        Self(Arc::new(ClientOwner(core)))
+        Self {
+            owner: Arc::new(ClientOwner(core)),
+            registration: None,
+        }
     }
 
     fn core(&self) -> &ClientCore {
-        &self.0.0
+        &self.owner.0
     }
 
-    /// Requests an egui repaint immediately, or after `time` seconds if positive.
+    /// Registers a runtime with a [shared client](ClientBuilder::shared).
+    /// Use `client.clone().for_context(&cc.egui_ctx)` to keep the page's
+    /// handle. Clones for the same context share one registration. Dropping
+    /// its last handle removes the context and releases its image textures.
+    ///
+    /// # Panics
+    /// Panics for a client built with [`ClientBuilder::new`], which already
+    /// has a fixed context.
+    #[must_use]
+    pub fn for_context(mut self, context: &Context) -> Self {
+        let Contexts::Shared(registry) = &self.core().0.context else {
+            panic!("for_context requires ClientBuilder::shared");
+        };
+        self.registration = Some(registry.register(context));
+        self
+    }
+
+    /// Requests a repaint of every other registered runtime, for instance
+    /// after a local edit. On the shared page handle this updates all
+    /// runtimes. A fixed-context client has no other runtime.
+    pub fn update_others(&self, time: f32) {
+        let contexts = &self.core().0.context;
+        if let Contexts::Shared(_) = contexts {
+            let except = self.registration.as_ref().map(|r| &r.context);
+            contexts.repaint(Duration::try_from_secs_f32(time).ok(), except);
+        }
+    }
+
+    /// Requests an egui repaint of every registered runtime immediately,
+    /// or after `time` seconds if positive.
     ///
     /// A delay that is not finite or does not fit in a [`Duration`] requests an
     /// immediate repaint.
@@ -1254,7 +1300,7 @@ pub struct ClientBuilder<T> {
     rx: UnboundedReceiver<Option<ChannelMessage>>,
     host: Option<String>,
     port: u16,
-    context: Context,
+    context: Contexts,
     version: Option<u64>,
     token: Option<String>,
     connect_timeout: Duration,
@@ -1283,6 +1329,19 @@ where
     /// reconnect by itself. The derived [`State::new`]
     /// implementation runs during this call.
     pub fn new(context: Context, port: u16) -> Self {
+        Self::with_contexts(context.into(), port)
+    }
+
+    /// Builds one state tree and connection for independently mounted egui
+    /// runtimes. Keep the returned client at page scope and register each
+    /// runtime with [`Client::for_context`]. Bind each image or collection
+    /// to its single receiving runtime with [`crate::Image::bind`] or
+    /// [`crate::ImageMulti::bind`]. The client can run with no runtimes.
+    pub fn shared(port: u16) -> Self {
+        Self::with_contexts(Contexts::Shared(Arc::default()), port)
+    }
+
+    fn with_contexts(context: Contexts, port: u16) -> Self {
         let (sender, rx) = MessageSender::new();
 
         let mut creator =
@@ -1640,6 +1699,176 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    #[test]
+    fn shared_repaints_follow_the_last_registered_handle() {
+        fn context() -> Context {
+            let ctx = Context::default();
+            for _ in 0..3 {
+                run_pass(&ctx);
+            }
+            ctx
+        }
+        let (sender, _rx) = MessageSender::new();
+        let client = Client::new(ClientCore::new(Contexts::Shared(Arc::default()), sender));
+        let a = context();
+        let b = context();
+        let first = client.clone().for_context(&a);
+        let second = client.clone().for_context(&b);
+        let clone = second.clone();
+        drop(second);
+        client.update(0.0);
+        assert!(a.has_requested_repaint() && b.has_requested_repaint());
+        for _ in 0..3 {
+            run_pass(&a);
+            run_pass(&b);
+        }
+        first.update_others(0.0);
+        assert!(!a.has_requested_repaint());
+        assert!(b.has_requested_repaint());
+        for _ in 0..3 {
+            run_pass(&b);
+        }
+        drop(clone);
+        client.update(0.0);
+        assert!(a.has_requested_repaint());
+        assert!(!b.has_requested_repaint());
+    }
+
+    #[test]
+    fn rebind_mid_transfer_discards_old_chunks_and_keeps_placeholder() {
+        use crate::StatesCreator;
+        use crate::client::states::image::UpdateImage;
+        use crate::protocol::data::HeaderUpdate;
+        use crate::protocol::image::{ImageHeader, ImageSetHeader, ImageType};
+
+        let (sender, mut rx) = MessageSender::new();
+        let contexts = Contexts::Shared(Arc::default());
+        let mut creator = StatesCreatorClient::new(sender.clone(), contexts.clone(), "root".into());
+        let image = creator.image::<()>("camera");
+        let values = creator.get_values();
+        let client = Client::new(ClientCore::new(contexts, sender));
+        let a = Context::default();
+        let b = Context::default();
+        image
+            .initialize(egui::ColorImage::filled([1, 1], egui::Color32::RED))
+            .unwrap();
+        assert_eq!(image.get(), None);
+        let (other, _) = MessageSender::new();
+        let foreign =
+            Client::new(ClientCore::new(Contexts::Shared(Arc::default()), other)).for_context(&a);
+        assert_eq!(
+            image.bind(&foreign),
+            Err(crate::ImageBindError::OtherClient)
+        );
+        let fixed = crate::Image::<()>::new("fixed".into(), 1, MessageSender::new().0, a.clone());
+        assert_eq!(
+            fixed.bind(&foreign),
+            Err(crate::ImageBindError::FixedContext)
+        );
+        let widget = client.clone().for_context(&a);
+        image.bind(&widget).unwrap();
+        assert_eq!(image.get_size(), Some([1, 1]));
+        image.sync();
+        assert!(
+            rx.try_recv().is_err(),
+            "initial sync covers a pre-connect bind"
+        );
+        values.connected();
+        image
+            .apply(
+                ImageHeader::Set(ImageSetHeader::Start([2, 1], 1), ImageType::Gray),
+                &[10],
+            )
+            .unwrap();
+        drop(widget);
+        assert_eq!(image.get(), None);
+        image.sync();
+        assert!(rx.try_recv().is_err(), "no receiver");
+        let replacement = client.for_context(&b);
+        image.bind(&replacement).unwrap();
+        image.bind(&replacement).unwrap();
+        let Some(ChannelMessage::SyncImage(id)) = rx.try_recv().unwrap() else {
+            panic!("no refresh")
+        };
+        // The last chunk belongs to the old owner, but still needs one ack.
+        image
+            .apply(
+                ImageHeader::Set(ImageSetHeader::End(1, HeaderUpdate::Keep), ImageType::Gray),
+                &[11],
+            )
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Some(ChannelMessage::Ack(got))) if got == id));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(image.get_size(), Some([1, 1]));
+        image
+            .apply(
+                ImageHeader::Set(
+                    ImageSetHeader::All([2, 1], HeaderUpdate::Keep),
+                    ImageType::Gray,
+                ),
+                &[10, 11],
+            )
+            .unwrap();
+        assert_eq!(image.get_size(), Some([2, 1]));
+        drop(replacement);
+        assert_eq!(image.get(), None);
+    }
+
+    #[test]
+    fn rebinding_a_collection_waits_for_reset_and_acknowledges_partial_keys() {
+        use crate::StatesCreator;
+        use crate::client::states::image::UpdateImageMulti;
+        use crate::protocol::data::HeaderUpdate;
+        use crate::protocol::image::{ImageHeader, ImageSetHeader, ImageType};
+
+        let (sender, mut rx) = MessageSender::new();
+        let contexts = Contexts::Shared(Arc::default());
+        let mut creator = StatesCreatorClient::new(sender.clone(), contexts.clone(), "root".into());
+        let images = creator.image_multi::<()>("frames");
+        let client = Client::new(ClientCore::new(contexts, sender));
+        let old = client.clone().for_context(&Context::default());
+        images.bind(&old).unwrap();
+        images.reset();
+        let start = ImageHeader::Set(ImageSetHeader::Start([1024, 513], 524288), ImageType::Gray);
+        let end = ImageHeader::Set(
+            ImageSetHeader::End(1024, HeaderUpdate::Keep),
+            ImageType::Gray,
+        );
+        images.apply(5, start, &vec![1; 524288]).unwrap();
+        drop(old);
+        let next = client.for_context(&Context::default());
+        images.bind(&next).unwrap();
+        let repaint = images.apply(5, end, &[2; 1024]).unwrap();
+        assert!(matches!(repaint, Repaint::None));
+        let key = ImageHeader::Fill([2, 1], [1; 4], HeaderUpdate::Keep);
+        images.apply(8, key, &[]).unwrap();
+        assert!(images.is_empty());
+        for index in [5, 8] {
+            assert!(matches!(rx.try_recv(), Ok(Some(ChannelMessage::AckKey(_,k))) if k == index));
+        }
+        assert!(rx.try_recv().is_err());
+        images.reset();
+        images.apply(8, key, &[]).unwrap();
+        assert_eq!(images.indices(), vec![8]);
+    }
+
+    #[test]
+    fn fixed_context_can_request_an_image_snapshot() {
+        use crate::StatesCreator;
+        let (sender, mut rx) = MessageSender::new();
+        let mut creator = StatesCreatorClient::new(sender, Context::default(), "root".into());
+        let image = creator.image::<()>("camera");
+        let values = creator.get_values();
+        values.connected();
+        image.sync();
+        assert!(
+            matches!(rx.try_recv(), Ok(Some(ChannelMessage::SyncImage(id))) if values.image(id).is_some())
+        );
+        values.disconnected();
+        image.sync();
+        assert!(rx.try_recv().is_err());
+    }
+
     /// Frames queued in advance; each read first runs an egui pass, as the
     /// UI would between frames, so every repaint request is observable.
     /// `in_pass` is set during the pass, whose own repaint requests (egui
@@ -1719,6 +1948,76 @@ mod tests {
         });
         assert_eq!(*seen.lock(), [2, 3]);
         assert_eq!(status.get(), 3);
+    }
+
+    #[test]
+    fn image_frames_repaint_only_owners_and_wake_a_waiting_replacement() {
+        use crate::client::states_creator::state_path;
+        use crate::protocol::data::HeaderUpdate;
+        use crate::protocol::image::ImageHeader;
+        use crate::{ImageBindError, StatesCreator, Typed};
+
+        let (sender, _rx) = MessageSender::new();
+        let contexts = Contexts::Shared(Arc::default());
+        let mut creator = StatesCreatorClient::new(sender.clone(), contexts.clone(), "root".into());
+        let image = creator.image::<()>("camera");
+        let _status = creator.add_static("status", 0_i32);
+        let values = creator.get_values();
+        let client = Client::new(ClientCore::new(contexts, sender.clone()));
+        let a = Context::default();
+        let b = Context::default();
+        let first = client.clone().for_context(&a);
+        let second = client.clone().for_context(&b);
+        let drain = || {
+            for _ in 0..3 {
+                run_pass(&a);
+                run_pass(&b);
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let frame = |shared: bool| {
+            let header = ServerHeader::Image(
+                state_path("root", "camera").1,
+                ImageHeader::Fill([1, 1], [1, 2, 3, 255], HeaderUpdate::Keep),
+                0,
+            );
+            let mut bytes = postcard::to_stdvec(&header).unwrap();
+            if shared {
+                let id = state_path("root", "status").1;
+                let ty = i32::get_type().get_hash();
+                bytes.extend(postcard::to_stdvec(&ServerHeader::Static(id, ty, 1)).unwrap());
+                bytes.push(0);
+            }
+            let mut reader = ServerReader::new(FramesBetweenPasses {
+                context: Context::default(),
+                in_pass: Arc::default(),
+                frames: [bytes::Bytes::from(bytes)].into(),
+            });
+            runtime.block_on(async {
+                let message = reader.read().await.unwrap();
+                receive(reader, &values, client.core(), &sender, message).await;
+            });
+        };
+        drain();
+        frame(false);
+        assert!(!a.has_requested_repaint() && !b.has_requested_repaint());
+        image.bind(&first).unwrap();
+        frame(false);
+        assert!(a.has_requested_repaint() && !b.has_requested_repaint());
+        drain();
+        frame(true);
+        assert!(a.has_requested_repaint() && b.has_requested_repaint());
+        drain();
+        assert_eq!(image.bind(&second), Err(ImageBindError::Owned));
+        assert!(!b.has_requested_repaint());
+        drop(first);
+        assert!(b.has_requested_repaint());
+        image.bind(&second).unwrap();
+        drain();
+        frame(false);
+        assert!(!a.has_requested_repaint() && b.has_requested_repaint());
     }
 
     /// Frames that each arrive after a wait; `None` closes the connection.

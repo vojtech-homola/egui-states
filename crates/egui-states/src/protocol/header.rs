@@ -85,6 +85,8 @@ pub(crate) enum ClientHeader {
     /// A question the client could not answer: state id, question number,
     /// why, payload length.
     QueryFailed(u64, u32, QueryFailure, u32),
+    /// Requests the current complete Image or ImageMulti by state id.
+    SyncImage(u64),
 }
 
 #[cfg(test)]
@@ -188,6 +190,7 @@ mod tests {
             ClientHeader::RequestCancel(1, 3),
             ClientHeader::QueryAnswer(1, 2, 3, 0),
             ClientHeader::QueryFailed(1, 3, QueryFailure::TooLarge, 0),
+            ClientHeader::SyncImage(1),
         ];
         for (index, header) in client.iter().enumerate() {
             let data: FastVec<32> = serialize(header).unwrap();

@@ -723,6 +723,50 @@ fn tokens_match(client_token: &str, server_token: &str) -> bool {
     std::hint::black_box(difference) == 0
 }
 
+/// One worker per requested state in this session. A second request while
+/// a worker runs schedules one more snapshot, even if the previous one was
+/// just queued for a widget that has already gone away.
+#[derive(Default)]
+struct ImageRequests(Arc<Mutex<crate::hashing::NoHashMap<u64, bool>>>);
+
+impl ImageRequests {
+    fn request(&self, id: u64, values: &ServerStatesList, signals: &SignalsManager) {
+        let Some(image) = values.images.get(&id) else {
+            signals.error(format_args!("unknown image state {id}"));
+            return;
+        };
+        let Some(generation) = image.generation() else {
+            return;
+        };
+        let mut active = self.0.lock();
+        if let Some(again) = active.get_mut(&id) {
+            *again = true;
+            return;
+        }
+        active.insert(id, false);
+        drop(active);
+
+        // A producer can be waiting for this very reader to process an Ack.
+        // Never acquire the producer gate or wait for idle on the reader.
+        let active = self.0.clone();
+        let image = image.clone();
+        let signals = signals.clone();
+        tokio::task::spawn_blocking(move || {
+            loop {
+                if image.refresh(generation).is_err() {
+                    signals.error(format_args!("failed to synchronize image {id}"));
+                }
+                let mut active = active.lock();
+                if active.get(&id) != Some(&true) {
+                    active.remove(&id);
+                    break;
+                }
+                active.insert(id, false);
+            }
+        });
+    }
+}
+
 /// Reads the client's frames. Answers to the marks of the low-priority lane go
 /// to the writer through `answers`.
 async fn reader<S: FrameSource>(
@@ -738,6 +782,7 @@ async fn reader<S: FrameSource>(
         transfers,
         ..
     } = session;
+    let images = ImageRequests::default();
     loop {
         // read the message
         let result_message = socket_rx.next().await;
@@ -758,6 +803,7 @@ async fn reader<S: FrameSource>(
                 signals.reset();
                 break;
             }
+            Ok(ClientMessage::SyncImage(id)) => images.request(id, &values, &signals),
             Ok(ClientMessage::Ack(id)) => match values.ack.get(&id) {
                 Some(val) => val.acknowledge(),
                 None => signals.error(format_args!(

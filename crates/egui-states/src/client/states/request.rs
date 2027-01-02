@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::client::contexts::Contexts;
 use crate::client::messages::{ChannelMessage, MessageSender};
 use crate::protocol::request::RequestFailure;
 use crate::protocol::{check_value_size, deserialize, to_message};
@@ -91,7 +92,7 @@ struct Inner<Resp> {
     sender: MessageSender,
     /// Whether the client has a connection, kept by its connection task.
     connected: Arc<AtomicBool>,
-    context: egui::Context,
+    context: Contexts,
     /// The status kind, read without a lock. Every change is made while the
     /// slot is locked, and stored after the error it reports.
     status: AtomicU8,
@@ -167,7 +168,7 @@ impl<Req, Resp> Request<Req, Resp> {
         resp_type: u32,
         sender: MessageSender,
         connected: Arc<AtomicBool>,
-        context: egui::Context,
+        context: impl Into<Contexts>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -177,7 +178,7 @@ impl<Req, Resp> Request<Req, Resp> {
                 resp_type,
                 sender,
                 connected,
-                context,
+                context: context.into(),
                 status: AtomicU8::new(IDLE),
                 slot: Mutex::new(Slot {
                     answer: None,

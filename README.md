@@ -565,6 +565,66 @@ local files; any site open in your browser can then connect too, so set a
 `token` with it. The option is `allowed_origins` in the Rust `ServerOptions`
 and the Python server's constructor.
 
+### Sharing a client across egui runtimes
+
+For several canvases on a Leptos page, create one state tree and keep the
+client alive at page scope. The widgets must share the same WASM instance.
+
+```rust
+let (states, client) = ClientBuilder::<AppState>::shared(8091).build();
+let states = std::sync::Arc::new(states);
+```
+
+In the creation callback of each egui app, register its context and keep
+the returned client in the app. For example, the camera widget can use
+the following code.
+
+```rust
+let widget_client = client.clone().for_context(&cc.egui_ctx);
+states.camera.bind(&widget_client)?;
+let widget = CameraWidget {
+    states: states.clone(),
+    client: widget_client,
+};
+```
+
+Each `Image` and each entire `ImageMulti` belongs to one context at a time.
+Use its texture IDs only there. Call `client.connect()` once at page scope.
+Bind before connecting when convenient to receive the initial images only
+once. An already connected client discards unbound pixels and requests the
+latest copy on binding. Until it arrives, `get()` returns `None` or the
+configured placeholder. Call `states.camera.sync()` to request a fresh copy
+later. For an `ImageMulti`, a refresh clears the collection and loads the
+keys again, so it may briefly appear empty.
+
+If a new widget can mount before the old one exits, defer binding to the UI
+and retry only while another context holds the image. Keep the registered
+client in the widget. Releasing the old binding wakes the waiting context.
+
+```rust
+if !self.bound {
+    match self.states.camera.bind(&self.client) {
+        Ok(()) => self.bound = true,
+        Err(egui_states::ImageBindError::Owned) => return,
+        Err(error) => {
+            ui.label(error.to_string());
+            return;
+        }
+    }
+}
+```
+
+Server changes to shared values repaint all registered contexts. Image-only
+updates repaint just their owners. After a local edit, call
+`self.client.update_others(0.0)` to repaint the other widgets.
+`self.client.update(0.0)` includes the caller. All widgets share the same
+`take()` values and `take_changed()` flags. The first caller consumes them.
+
+Destroy the widget's `WebRunner` on unmount. Dropping the last handle for
+its context unregisters it and releases its textures. A replacement widget
+can then bind the same images. The page client stays connected even while
+there are no widgets.
+
 ## Network access
 
 By default the server listens only on `127.0.0.1`, so only clients on the same

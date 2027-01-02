@@ -2445,6 +2445,130 @@ mod connection_tests {
         }
     }
 
+    #[test]
+    fn shared_images_restore_on_rebind_and_refresh_independently() {
+        use crate::server::{Data, Image, ImageFormat, ImageMulti};
+        use crate::test_support::texture_updates;
+        if crate::test_support::isolated() {
+            return;
+        }
+
+        struct Page {
+            image: crate::Image<u32>,
+            images: crate::ImageMulti<u32>,
+            samples: crate::Data<u8>,
+        }
+        impl crate::State for Page {
+            const NAME: &'static str = "Page";
+            fn new(c: &mut impl crate::StatesCreator) -> Self {
+                Self {
+                    image: c.image("image"),
+                    images: c.image_multi("images"),
+                    samples: c.data("samples"),
+                }
+            }
+        }
+
+        let server = StateServer::new().unwrap();
+        let image = Image::<u32>::new(&server, "root.image", false).unwrap();
+        let images = ImageMulti::<u32>::new(&server, "root.images", true).unwrap();
+        let samples = Data::<u8>::new(&server, "root.samples", false).unwrap();
+        let gray = ImageFormat::Gray;
+        image
+            .set_with_header(&[1, 2, 3, 4], [2, 2], gray, &10, false)
+            .unwrap();
+        images
+            .set_with_header(7, &[9], [1, 1], gray, &20, false)
+            .unwrap();
+        samples.set(&[5, 6, 7], false).unwrap();
+        server.finalize().unwrap();
+        let port = free_port();
+        server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+
+        let (page, client) = ClientBuilder::<Page>::shared(port).build();
+        let a = egui::Context::default();
+        let b = egui::Context::default();
+        // Discard the initial font texture of each fresh context.
+        texture_updates(&a);
+        texture_updates(&b);
+        let first = client.clone().for_context(&a);
+        let second = client.clone().for_context(&b);
+        assert_eq!(
+            page.image.bind(&client),
+            Err(crate::ImageBindError::NotRegistered)
+        );
+        page.image.bind(&first).unwrap();
+        assert_eq!(page.image.bind(&second), Err(crate::ImageBindError::Owned));
+        let again = client.clone().for_context(&a);
+        page.image.bind(&again).unwrap();
+        drop(first);
+
+        client.connect();
+        wait("initial snapshot and unbound key ack", || {
+            page.image.header() == Some(10) && page.samples.get().is_some() && images.is_idle()
+        });
+        assert!(page.images.is_empty());
+        assert!(page.samples.take_changed());
+        assert!(texture_updates(&a).contains_key(&page.image.get_id().unwrap()));
+        assert!(texture_updates(&b).is_empty());
+
+        // The connection stays open when the collection first acquires an owner.
+        page.images.bind(&second).unwrap();
+        wait("late low priority bind", || {
+            page.images.header(7) == Some(20)
+        });
+        assert!(texture_updates(&b).contains_key(&page.images.get_id(7).unwrap()));
+        page.image.sync();
+        let id = page.image.get_id().unwrap();
+        wait("manual image sync", || {
+            texture_updates(&a).contains_key(&id)
+        });
+        assert!(texture_updates(&b).is_empty());
+        page.images.sync();
+        wait("manual collection sync", || {
+            let uploads = texture_updates(&b);
+            page.images
+                .get_id(7)
+                .is_some_and(|id| uploads.contains_key(&id))
+        });
+        assert!(!page.samples.take_changed());
+
+        drop(again);
+        drop(second);
+        assert!(page.image.get().is_none());
+        assert!(page.images.is_empty());
+        // Acknowledge a split partial update without an owner. The next
+        // binding must recover both the old pixels and the new rectangle.
+        image
+            .update_with_header(&[8, 9], [0, 1], [2, 1], gray, &11, false, Some(1), true)
+            .unwrap();
+        images.remove_index(7).unwrap();
+        images
+            .set_with_header(13, &[2, 4], [1, 2], gray, &21, true)
+            .unwrap();
+        assert_eq!(client.get_state(), ConnectionState::Connected);
+        let c = egui::Context::default();
+        let third = client.clone().for_context(&c);
+        page.image.bind(&third).unwrap();
+        page.images.bind(&third).unwrap();
+        wait("restored snapshots", || {
+            page.image.header() == Some(11) && page.images.header(13) == Some(21)
+        });
+        assert_eq!(page.images.indices(), vec![13]);
+        assert_eq!(page.images.get_size(13), Some([2, 1]));
+        let uploads = texture_updates(&c);
+        let delta = &uploads[&page.image.get_id().unwrap()][0];
+        assert_eq!(delta.pos, None);
+        let egui::ImageData::Color(pixels) = &delta.image;
+        assert_eq!(
+            pixels.pixels().iter().map(|p| p.r()).collect::<Vec<_>>(),
+            [1, 8, 3, 9]
+        );
+        assert!(!page.samples.take_changed());
+        assert_eq!(page.samples.get().unwrap(), [5, 6, 7]);
+        server.stop();
+    }
+
     /// A server with one `i32` value, started on a free port.
     fn server(
         options: ServerOptions,
@@ -2482,6 +2606,7 @@ mod connection_tests {
         while !rest.is_empty() {
             let (header, size) = ServerHeader::deserialize(rest).unwrap();
             let payload = match &header {
+                ServerHeader::Image(_, header, length) => (*length + header.header_len()) as usize,
                 ServerHeader::Value(.., length) | ServerHeader::Static(.., length) => {
                     *length as usize
                 }
@@ -2583,6 +2708,83 @@ mod connection_tests {
                 Event::Closed(_) | Event::Silent
             ) {}
         }
+    }
+
+    #[test]
+    fn image_sync_waits_for_split_update_and_does_not_block_acks_or_reconnect() {
+        use crate::protocol::image::ImageHeader;
+        use crate::server::{Image, ImageFormat};
+
+        if crate::test_support::isolated() {
+            return;
+        }
+
+        let server = StateServer::new().unwrap();
+        let image = Image::<()>::new(&server, "root.camera", false).unwrap();
+        image
+            .set(&[1, 2], [2, 1], ImageFormat::Gray, false)
+            .unwrap();
+        server.finalize().unwrap();
+        let port = free_port();
+        server.start(port, Some(Ipv4Addr::LOCALHOST), None).unwrap();
+
+        let mut peer = Peer::connect(port, None);
+        let mut id = 0;
+        peer.wait_for("initial image", |header, bytes| {
+            let ServerHeader::Image(state, ImageHeader::Set(..), _) = header else {
+                return false;
+            };
+            id = *state;
+            assert_eq!(bytes, [1, 2]);
+            true
+        });
+        peer.send(ClientHeader::Ack(id), &[]);
+        image
+            .update(
+                &[3, 4],
+                [0, 0],
+                [2, 1],
+                ImageFormat::Gray,
+                false,
+                Some(1),
+                false,
+            )
+            .unwrap();
+        peer.wait_for("first row", |header, bytes| {
+            matches!(header, ServerHeader::Image(_, ImageHeader::Update(..), _)) && bytes == [3]
+        });
+        peer.send(ClientHeader::SyncImage(id), &[]);
+        // If the reader waited for the snapshot itself it would never
+        // process this ack and send the second row.
+        peer.send(ClientHeader::Ack(id), &[]);
+        peer.wait_for("second row", |header, bytes| {
+            matches!(header, ServerHeader::Image(_, ImageHeader::Update(..), _)) && bytes == [4]
+        });
+        peer.send(ClientHeader::Ack(id), &[]);
+        let snapshot = |header: &ServerHeader, bytes: &[u8]| {
+            matches!(header, ServerHeader::Image(_, ImageHeader::Set(..), _)) && bytes == [3, 4]
+        };
+        peer.wait_for("complete refresh", snapshot);
+        // Leave that snapshot unacknowledged, request another and disconnect.
+        peer.send(ClientHeader::SyncImage(id), &[]);
+        peer.close();
+        wait("disconnect", || !server.is_connected());
+        let mut next = Peer::connect(port, None);
+        next.wait_for("new connection", snapshot);
+        next.send(ClientHeader::Ack(id), &[]);
+        wait("new connection ack", || image.is_idle());
+        image
+            .set(&[5, 6], [2, 1], ImageFormat::Gray, false)
+            .unwrap();
+        next.wait_for("new image", |header, bytes| {
+            if let ServerHeader::Image(..) = header {
+                assert_eq!(bytes, [5, 6], "snapshot from a stale session");
+                return true;
+            }
+            false
+        });
+        next.send(ClientHeader::Ack(id), &[]);
+        server.stop();
     }
 
     #[test]
